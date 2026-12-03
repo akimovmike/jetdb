@@ -1,0 +1,103 @@
+# Jet4 / ACE on-disk format notes for writing
+
+Facts the write path relies on beyond what the read code already decodes.
+Page size 4096 (Jet4 and every ACE version). Little-endian unless marked BE.
+
+Sources: mdbtools `HACKING.md`; Jackcess (Apache-2.0) `JetFormat.java`
+(`Jet4Format`), `IndexData.java`, `IndexPageCache.java`, `UsageMap.java`,
+`PageChannel.java`, `TableImpl.java`, `IndexCodes.java`. **Verified** = checked
+on the test files in `testdata/` (V2003, V2007, V2010, V2019: 1347 data pages,
+~2064 indexes, ~836k leaf entries) on 2026-12-03.
+
+## Data page (type 0x01) — verified
+| Offset | Field |
+|---|---|
+| 0 | 0x01 |
+| 1 | 0x01 |
+| 2..3 | free space (u16) |
+| 4..7 | owning tdef page (u32) |
+| 8..11 | unknown |
+| 12..13 | row count (u16) |
+| 14.. | row offset table, 2 bytes per row |
+
+- Row offset entry: `& 0x1FFF` row start; flags in the top bits (corpus census: 0x4000-only 1124, 0x8000-only 1124, 0xC000 5066):
+  - `0x4000` stub: the row holds a 4-byte `pg_row` to the moved row. Index entries point at the stub slot.
+  - `0x8000` alone: the moved (overflow target) row — flagged like deleted so scans skip it; reached only through its stub.
+  - `0xC000`: deleted.
+  - The read crate names these `DELETE_FLAG = 0x4000`, `LOOKUP_FLAG = 0x8000` (`format.rs:549-551`); it reads correctly but the names don't match the meaning.
+- Rows grow down from byte 4096; row 0 ends at 4096, row *i* ends at the start of row *i-1*. A deleted row keeps its slot and bytes.
+- **Free space = (lowest row start) − (14 + 2·row count)**; matched the stored field on all 1347 pages.
+- The owner field equals the tdef page on every owned page; on pages that hold usage-map rows it is 0 in Jackcess-created files.
+- Row pointer (`pg_row`, 4 bytes): page in the upper 3 bytes (`ptr >> 8`), row in the low byte.
+
+## Usage maps
+- **LVAL pages are not in the table's owned map.** Each memo/OLE column has its own owned and free-space maps, listed in the tdef after the index names: `u16 col_num, owned pg_row, free pg_row` per column, ended by `0xFFFF` (free `pg_row` may be 0 in Jet4).
+- tdef +55 → owned-pages map, tdef +59 → free-space-pages map; each a `pg_row` to a map row on a data page. In ACE files the free-space pointer may be 0 while the owned pointer is set.
+- **Type 0 (inline):** `[0x00][start page u32][bitmap]`; bit *j* of byte *i* = page `start + 8i + j`. Bitmap length = row length − 5.
+- **Type 1 (reference):** `[0x01][u32 page pointers...]`, up to (row length − 1)/4 pointers; pointer *i* covers pages `i·32736 ..`. Each points to a **type-0x05 page**: `[0x05][0x01][2 unused][bitmap 4092 bytes = 32736 bits]`.
+- Inline→reference promotion (Jackcess `addOrRemovePageNumberOutsideRange`): when a page falls outside the inline range and moving the start page cannot absorb it. Exact capacity thresholds not confirmed.
+- **Global map (page 1, row 0): a set bit means the page is FREE** (verified; mdbtools wording suggests the opposite). Pages beyond the map's range count as allocated. Type-0x08 pages are always in the free set.
+- Access files contain allocated-but-unowned pages (leaks) → a checker reports them as warnings, not errors.
+- Unverified: real Access layout of a reference-type global map (`testRefGlobalV2000.mdb` page 1 row 0 is type 1 with 24 zero pointers and a trailing `80 ff ff ff`, read here as padding); Access's rule for adding/removing pages in a table's free-space map.
+
+## Index pages — verified
+Types: **0x03 node, 0x04 leaf**.
+| Offset | Field |
+|---|---|
+| 0, 1 | type, 0x01 |
+| 2..3 | free space |
+| 4..7 | owner tdef page |
+| 8..11 | unknown (stamp-like) |
+| 12..15 | prev page |
+| 16..19 | next page |
+| 20..23 | child-tail page (nodes: rightmost child, which has no node entry) |
+| 24..25 | prefix (compressed) byte count |
+| 26 | level |
+| 27..479 | entry mask (453 bytes) |
+| 480 (0x1E0) | first entry |
+
+- Mask: bit *b* (LSB-first from byte 27) set ⇔ an entry ends *b* bytes after 0x1E0; entry = `body[prev_b .. b]`.
+- **Free space = 4096 − (0x1E0 + last set bit)**; bytes after the last entry are not always zero (don't require zero residue).
+- Leaf entry: key bytes + data page (3 bytes **BE**) + row (1 byte). Node entry: same + child page (4 bytes **BE**); a node entry equals the last entry of its child.
+- Prefix compression: first entry on a page is full; entries 2..n omit the first *prefix count* bytes. The count may be less than the true common prefix (even 0) → check `count ≤ common prefix`.
+- Leaf chain: prev/next across the whole index, 0 at both ends.
+- An index's usage map lists every page of its tree (nodes and leaves) — matched the walked trees.
+- Observed in an IndexCodes test file: a node used as the tail (level 2) — Jackcess says only leaves can be tails. mdbtools says the root may be a data page (not seen).
+
+## Index key encoding — non-text (verified on numeric/date/GUID/bool keys)
+Per column: 1 flag byte, then the value if not null.
+- Ascending: `0x7F` non-null, `0x00` null. Descending: `0x80` non-null, `0xFF` null. Null = flag only.
+- Descending inverts every value byte after the flag.
+- Byte: 1 byte as stored.
+- Integer, Long, Currency, BigInt, complex autonumber: BE value with the sign bit flipped.
+- Single, Double, DateTime: BE; non-negative → flip sign bit; negative → invert all bytes (descending: the opposite rule).
+- Boolean: flag 0x7F + one value byte; ascending true = 0x00, false = 0xFF; descending swapped.
+- GUID, Binary: Jackcess `writeGeneralBinaryEntry` (8-byte segments, a marker per segment) — marker bytes not yet copied; **derive before relying on it**.
+- Numeric (Fixed/LegacyFixedPoint), ExtDateTime: not verified.
+
+## Index key encoding — text (General collation)
+Start flag, one inline code per character from per-character tables, end-of-text marker, then a trailing section of extra bytes (accents, case, specials). Key limit 510 bytes (truncated with a CRC digest). Jackcess `GeneralLegacyIndexCodes` (Jet4 "General legacy") and `GeneralIndexCodes` (ACE 2010+ "General"); other sort orders have their own tables. To be ported in P3b under `write/collate/` (Apache-2.0).
+
+## tdef (Jet4) — offsets from the start of the tdef buffer
+| Offset | Field |
+|---|---|
+| 4..7 | next tdef page (continuation chain) |
+| 8..11 | tdef length |
+| 16 | row count |
+| 20 | autonumber (next value − 1; incremented on insert, never on delete) |
+| 28 | complex autonumber (ACE) |
+| 45..46 | column count |
+| 47..50 | logical index count |
+| 51..54 | real index count |
+| 55 | owned-pages map `pg_row` |
+| 59 | free-space-pages map `pg_row` |
+| 63 | per-real-index count blocks, 12 bytes each |
+
+- Count block: +0 u32 (mostly the live row count), +4 u32 (unique-entry count: incremented on unique add, never decremented; matched entries in ~99.6%), +8 always 0 seen. **Loose statistics — don't enforce.**
+- Row count equals live rows in ~99.8% of files → enforce for our outputs, report for the corpus.
+- Order after count blocks: 25-byte column entries, column names, 52-byte real-index sections, 28-byte logical-index sections, index names, LVAL column usage-map list.
+- The read model keeps only as many real-index sections as there are non-FK logical indexes (`table.rs:327-333`); a checker must parse all `num_real_idxs` itself.
+- Real-index section: +0..3 tag, +4..33 ten column slots (u16 column number, 0xFFFF unused, + 1 order byte), **+34 index usage-map `pg_row`**, **+38 root page**, +42..45 unknown, +46 flags, +47 unknown, +48..51 unknown.
+
+## Bookkeeping on insert/delete (Jackcess behaviour)
+Data page free space, row count, offset table; owned and free-space maps; global map via allocate/deallocate; tdef row count and autonumber; index pages (rebuilt at save in this fork); owner tdef field on every new page.
