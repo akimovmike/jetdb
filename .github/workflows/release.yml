@@ -20,7 +20,8 @@ env:
 jobs:
   version:
     name: Version
-    if: github.event_name == 'push'
+    # Publishing belongs to the upstream repository only; forks never release.
+    if: github.repository == 'dominion525/jetdb' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -138,6 +139,7 @@ jobs:
   release:
     name: Release
     needs: build
+    if: github.repository == 'dominion525/jetdb'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -161,6 +163,7 @@ jobs:
   publish:
     name: Publish
     needs: release
+    if: github.repository == 'dominion525/jetdb'
     runs-on: ubuntu-latest
     # Trusted Publishing: the OIDC token minted here is exchanged for a
     # short-lived crates.io token, so no registry token is stored in the
@@ -210,7 +213,7 @@ jobs:
     # After the GitHub release of a tag, beside the crates; alone when run by
     # hand.
     needs: release
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
+    if: ${{ github.repository == 'dominion525/jetdb' && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
     runs-on: ubuntu-latest
     # Trusted Publishing, as for crates.io: npm exchanges the OIDC token for a
     # short-lived one, against the configuration of the package on npmjs.com,
@@ -285,7 +288,7 @@ jobs:
     # After the GitHub release of a tag that is not a prerelease, so that brew
     # installs only the version the release marks as the latest.
     needs: release
-    if: ${{ !contains(github.ref_name, '-') && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
+    if: ${{ github.repository == 'dominion525/jetdb' && !contains(github.ref_name, '-') && !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

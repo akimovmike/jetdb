@@ -148,7 +148,7 @@ ACE15 is the name of the version byte 0x04, after Access 2013. Access 2013 write
 
 ## Limitations
 
-- Read-only (no write support)
+- Read-only (no write support) upstream. This fork (`akimovmike/jetdb`, branch `feat/write`) is adding write support behind the `write` cargo feature; it is not published to crates.io or npm — install it with `cargo install --git https://github.com/akimovmike/jetdb jetdb-cli`
 - No index-based lookups (full table scan only)
 - Password-protected .accdb files require `PageReader::open_with_password` (Agile, RC4 CryptoAPI, Standard/NonStandard AES)
 - Replication databases (.mda) are untested
