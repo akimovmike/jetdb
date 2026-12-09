@@ -148,7 +148,7 @@ ACE15 は、Access 2013 にちなんだ版の値 0x04 の名前です。Access 2
 
 ## 制限事項
 
-- 読み取り専用（書き込みには対応していない）。このフォーク（`akimovmike/jetdb`、ブランチ `feat/write`）では `write` cargo フィーチャーとして書き込み対応を開発中。crates.io と npm には公開しない。インストールは `cargo install --git https://github.com/akimovmike/jetdb jetdb-cli`
+- 読み取り専用（書き込みには対応していない）。このフォーク（`akimovmike/jetdb`、ブランチ `feat/write`）では `write` cargo フィーチャーとして書き込み対応を開発中。crates.io と npm には公開しない。インストールは `cargo install --git https://github.com/akimovmike/jetdb jetdb-cli`。書き込んだファイルの検証は Microsoft Access 2010 でのみ行っている。Access 2016 以降を必要とするファイル（大きい数値型・拡張日付/時刻型の列を持つもの）は**未検証**で、書き込みは拒否する
 - インデックスを使った検索は非対応（順次スキャンのみ）
 - パスワード保護された .accdb ファイルは `PageReader::open_with_password` が必要 (Agile, RC4 CryptoAPI, Standard/NonStandard AES)
 - レプリケーションデータベース (.mda) は未テスト

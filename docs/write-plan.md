@@ -119,7 +119,7 @@ inspected = verified at cited file:line by exploration/review agents (file.rs, t
 
 ## Open questions (answer before the phase that needs it)
 1. Parallels edition (user unsure): P0V step-0 probe runs `prlctl --version` + test `prlctl exec`; Standard edition → shared-folder watcher. Access version + bitness also from the probe. **Before P0V.**
-2. Which ACE cohorts are must-have (all, or e.g. ACE16/17 + Jet4 2002-03)? Default: all in matrix, enabled cohort-by-cohort as VM gates pass. **Before P6.**
+2. ~~Which ACE cohorts are must-have?~~ **Answered 2026-12-09 (user):** no Access 2016+ in the VM for now — the oracle is Access 2010. Files needing Access 2016+ (BigInt, ExtDateTime) are documented as **not tested** (README EN+JA) and stay refused in the capability matrix. Revisit when a newer Access is installed in the VM.
 3. Collations in user's real DBs (General only?). Default: General. **Before P3b.**
 4. Open an upstream issue about write interest? Default: no (outward-facing; user decides).
 
