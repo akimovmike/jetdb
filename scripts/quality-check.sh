@@ -54,7 +54,7 @@ if [ "$HAS_WASM" = true ] && has_cmd wasm-bindgen && has_cmd jq && has_cmd npm; 
     HAS_WASM_PACKAGE=true
 fi
 
-TOTAL=7
+TOTAL=8
 STEP=0
 ERRORS=0
 
@@ -73,8 +73,10 @@ echo "${BOLD}=== jetdb quality check ===${RESET}"
 echo ""
 
 # --- 1. Test ---
+# The write module is behind the `write` feature, so it is tested a second time
+# with the feature on.
 header "Test"
-test_output=$(cargo test 2>&1) || {
+test_output=$( { cargo test && cargo test -p jetdb --features write; } 2>&1) || {
     printf " $(fail)\n"
     echo "$test_output" | tail -20
     echo ""
@@ -88,7 +90,8 @@ printf " $(pass) (%s passed)\n" "${test_passed:-?}"
 
 # --- 2. Clippy ---
 header "Clippy"
-clippy_output=$(cargo clippy --all-targets -- -D warnings 2>&1) || {
+clippy_output=$( { cargo clippy --all-targets -- -D warnings \
+    && cargo clippy -p jetdb --all-targets --features write -- -D warnings; } 2>&1) || {
     printf " $(fail)\n"
     echo "$clippy_output" | tail -20
     echo ""
@@ -101,7 +104,8 @@ printf " $(pass)\n"
 # The whole library test suite runs on WASI, where it can open the files under
 # testdata/. The browser target has no filesystem, so tests/wasm_browser.rs
 # embeds its databases and runs on Node.js; it embeds nwind.mdb, so the test data
-# is fetched first. Then the jetdb-wasm npm package is built and tested as npm
+# is fetched first. The library is also tested on WASI and built for the browser
+# with the `write` feature on. Then the jetdb-wasm npm package is built and tested as npm
 # installs it. On failure the whole output is shown.
 header "Wasm"
 if [ "$HAS_WASM" = true ]; then
@@ -109,6 +113,9 @@ if [ "$HAS_WASM" = true ]; then
         scripts/fetch-testdata.sh \
             && CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $PROJECT_DIR" \
                 cargo test --target wasm32-wasip1 -p jetdb \
+            && CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $PROJECT_DIR" \
+                cargo test --target wasm32-wasip1 -p jetdb --features write \
+            && cargo build --target wasm32-unknown-unknown -p jetdb --features write \
             && echo "--- browser ---" \
             && CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
                 cargo test --target wasm32-unknown-unknown -p jetdb --test wasm_browser \
@@ -156,7 +163,8 @@ fi
 # --- 5. Doc ---
 header "Doc"
 # Warnings, such as public documentation linking to a private item, fail it.
-doc_output=$(RUSTDOCFLAGS="-D warnings" cargo doc --workspace 2>&1) && {
+doc_output=$( { RUSTDOCFLAGS="-D warnings" cargo doc --workspace \
+    && RUSTDOCFLAGS="-D warnings" cargo doc -p jetdb --features write; } 2>&1) && {
     printf " $(pass)\n"
 } || {
     printf " $(fail)\n"
@@ -207,6 +215,26 @@ if [ "$HAS_RCA" = true ]; then
 else
     printf " $(skip) (rust-code-analysis-cli not installed)\n"
 fi
+
+# --- 8. Golden master ---
+# The read-only CLI output over every test database must not change, whether the
+# library is built without or with the `write` feature (scripts/golden-0j.sh).
+header "Golden"
+golden_output=$( {
+    scripts/fetch-testdata.sh \
+        && cargo build --release -p jetdb-cli \
+        && bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default \
+        && bash scripts/golden-0j.sh --check target/golden-0j-default \
+        && cargo build --release -p jetdb-cli --features jetdb/write \
+        && bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write \
+        && bash scripts/golden-0j.sh --check target/golden-0j-write
+} 2>&1 ) && {
+    printf " $(pass) (matches the manifest without and with write)\n"
+} || {
+    printf " $(fail)\n"
+    echo "$golden_output" | tail -20
+    ERRORS=$((ERRORS + 1))
+}
 
 # --- Detail sections ---
 if [ -n "$coverage_summary" ]; then

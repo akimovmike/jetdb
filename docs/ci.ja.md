@@ -21,12 +21,19 @@ cargo test -p jetdb-cli      # CLI のみ
 
 一部のテストデータはリポジトリに同梱していない。`scripts/fetch-testdata.sh` を 1 回実行して取得する。未取得の間、該当テストはスキップされる。CI は `cargo test` の前にこのスクリプトを実行する。`testdata/SOURCES.md` を参照。
 
+ライブラリの書き込みモジュールは `write` フィーチャーの下にあり、素の `cargo test` ではビルドされない。フィーチャーを有効にして、テスト・リント・ドキュメント生成をもう一度行う。`scripts/quality-check.sh` も CI も同じようにする:
+
+```bash
+cargo test -p jetdb --features write
+```
+
 ### 2. cargo clippy — リント
 
 Rust の静的解析ツール。警告をエラーとして扱い、コードの品質を保つ。
 
 ```bash
 cargo clippy --all-targets -- -D warnings
+cargo clippy -p jetdb --all-targets --features write -- -D warnings
 ```
 
 インストール（rustup に含まれていない場合）:
@@ -48,10 +55,14 @@ rustup component add clippy
 ```bash
 scripts/fetch-testdata.sh
 CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $(pwd)" cargo test --target wasm32-wasip1 -p jetdb
+CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $(pwd)" cargo test --target wasm32-wasip1 -p jetdb --features write
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --target wasm32-unknown-unknown -p jetdb --test wasm_browser
+cargo build --target wasm32-unknown-unknown -p jetdb --features write
 scripts/build-wasm-package.sh
 scripts/test-wasm-package.sh
 ```
+
+2 回目の WASI 実行と 2 回目のブラウザ用ビルドは `write` フィーチャーを有効にしているので、書き込みモジュールも両方のターゲットでコンパイルとテストを行う。
 
 WASI では、テストがテストデータのパスをリポジトリの絶対パスから組み立てるので、wasmtime にも同じディレクトリを見せる。`std::env::temp_dir()` は WASI では使えずパニックするので、ディスク上の一時ファイルが必要なテストは `target/tmp/` に書き込む。
 
@@ -98,6 +109,7 @@ cargo install cargo-audit
 
 ```bash
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc -p jetdb --features write
 ```
 
 生成されたドキュメントは `target/doc/jetdb/index.html` に出力される。
@@ -154,6 +166,22 @@ CI では、Coverage のジョブが、テストデータを取ってから同�
 
 未カバー行の多くは、エラーマッピングクロージャ (`.map_err`)、カラム欠損時の `.ok_or()` エラーパス、XMLパースのエラー分岐、不正データ時の `continue` 分岐など、正常なデータベースでは到達しない異常系パスである。llvm-cov はクロージャを独立した関数としてカウントするため、関数カバレッジは行カバレッジより低く見える。ファイルごとのカバレッジは、CI の Coverage のジョブの表で見られる。
 
+### 8. ゴールデンマスター — 読み取りの挙動が変わらないこと
+
+`scripts/golden-0j.sh` は、`testdata/` 配下のすべてのデータベースに対して、読み取り専用の CLI コマンドをすべて実行し、標準出力・標準エラー・終了ステータスを記録する。`scripts/golden-0j.sh --check` はその記録を、コミット済みのマニフェスト `scripts/golden-0j.sha256` と比べるので、ライブラリの読み取りの挙動が変わると失敗する。CLI は、ライブラリの `write` フィーチャーなしとありの 2 通りでビルドし、それぞれを記録して確かめる。書き込み対応を足しても CLI の読み取り結果が変わらないことを保証するためである。先にテストデータを取得する。
+
+```bash
+scripts/fetch-testdata.sh
+cargo build --release -p jetdb-cli
+bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default
+bash scripts/golden-0j.sh --check target/golden-0j-default
+cargo build --release -p jetdb-cli --features jetdb/write
+bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write
+bash scripts/golden-0j.sh --check target/golden-0j-write
+```
+
+CI では、専用の Golden master のジョブで実行する。
+
 ## 品質チェックスクリプト
 
 `scripts/quality-check.sh` がすべてのチェックを順番に実行し、合否を報告する。手動で個別に実行するのではなく、常にこのスクリプトを使用すること。
@@ -162,18 +190,19 @@ CI では、Coverage のジョブが、テストデータを取ってから同�
 scripts/quality-check.sh
 ```
 
-テストまたは clippy が失敗した場合はその場で中断する。その他のチェック（wasm、audit、doc、coverage、complexity）は失敗しても続行する。wasm、audit、coverage、complexity は、必要なツールがインストールされていなければスキップする。
+テストまたは clippy が失敗した場合はその場で中断する。その他のチェック（wasm、audit、doc、coverage、complexity、golden）は失敗しても続行する。wasm、audit、coverage、complexity は、必要なツールがインストールされていなければスキップする。
 
 ## 実行順序
 
 品質チェックスクリプトは以下の順序でチェックを実行する:
 
-1. `cargo test` — まず既存テストが通ることを確認
-2. `cargo clippy --all-targets -- -D warnings` — コード品質のチェック
-3. Wasm — WASI でライブラリのテストを、Node.js 上でブラウザ用テストを実行し、npm パッケージをビルドしてテスト
+1. `cargo test`、続けて `cargo test -p jetdb --features write` — まず既存テストが通ることを確認
+2. `cargo clippy --all-targets -- -D warnings`、続けて `jetdb` に `--features write` を付けた同じ実行 — コード品質のチェック
+3. Wasm — WASI でライブラリのテストを（`--features write` ありでも）、Node.js 上でブラウザ用テストを実行し、ブラウザ用のライブラリを `--features write` ありでビルドし、npm パッケージをビルドしてテスト
 4. `cargo audit` — セキュリティ上の問題がないか確認
-5. `cargo doc --workspace` — ドキュメントが警告なしで正しく生成されるか確認
+5. `cargo doc --workspace`、続けて `cargo doc -p jetdb --features write` — ドキュメントが警告なしで正しく生成されるか確認
 6. `cargo llvm-cov --workspace` — テストカバレッジを計測（`jetdb-wasm/src/js.rs` を除く）
 7. `rust-code-analysis-cli` — コードの複雑度を計測
+8. ゴールデンマスター — CLI の読み取り出力が、`jetdb/write` なしとありのビルドで変わらないことを確認
 
 テストと clippy は致命的 — いずれかが失敗するとスクリプトは中断する。カバレッジと複雑度は実行時間が長いため最後に実行する。

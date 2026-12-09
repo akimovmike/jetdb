@@ -23,6 +23,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      # The write module is behind the `write` feature, which nothing above builds.
+      - run: cargo clippy -p jetdb --all-targets --features write -- -D warnings
 
   audit:
     name: Audit
@@ -40,6 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.87
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
+      - run: cargo check -p jetdb --features write
 
   test:
     name: Test (${{ matrix.os }})
@@ -55,6 +58,7 @@ jobs:
       - name: Fetch test data
         uses: ./.github/actions/fetch-testdata
       - run: cargo test
+      - run: cargo test -p jetdb --features write
 
   # The library tests open files under testdata/, which WASI can do, so the
   # whole suite runs there. Tests build test-data paths from the absolute
@@ -75,6 +79,7 @@ jobs:
       - name: Fetch test data
         uses: ./.github/actions/fetch-testdata
       - run: cargo test --target wasm32-wasip1 -p jetdb
+      - run: cargo test --target wasm32-wasip1 -p jetdb --features write
 
   # The browser target and WASI are separate builds, and dependencies can
   # compile different code on each (web-time pulls in js-sys only for the
@@ -103,6 +108,7 @@ jobs:
       - name: Fetch test data
         uses: ./.github/actions/fetch-testdata
       - run: cargo test --target wasm32-unknown-unknown -p jetdb --test wasm_browser
+      - run: cargo build --target wasm32-unknown-unknown -p jetdb --features write
 
   # Builds the jetdb-wasm npm package and tests it as npm installs it, through
   # both its Node.js build and its web build. The wasm-bindgen CLI that
@@ -206,3 +212,26 @@ jobs:
       - run: cargo doc --workspace
         env:
           RUSTDOCFLAGS: -D warnings
+      - run: cargo doc -p jetdb --features write
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The read-only CLI output over every test database (scripts/golden-0j.sh)
+  # must match the committed manifest whether the library is built without or
+  # with the `write` feature.
+  golden:
+    name: Golden master
+    needs: [clippy, audit, msrv]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch test data
+        uses: ./.github/actions/fetch-testdata
+      - run: cargo build --release -p jetdb-cli
+      - run: bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default
+      - run: bash scripts/golden-0j.sh --check target/golden-0j-default
+      - run: cargo build --release -p jetdb-cli --features jetdb/write
+      - run: bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write
+      - run: bash scripts/golden-0j.sh --check target/golden-0j-write

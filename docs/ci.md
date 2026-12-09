@@ -21,12 +21,19 @@ cargo test -p jetdb-cli      # CLI only
 
 Some test data is not stored in the repository. Run `scripts/fetch-testdata.sh` once to download it; tests that need it are skipped while it is absent. CI runs the script before `cargo test`. See `testdata/SOURCES.md`.
 
+The write module of the library is behind the `write` feature, which a plain `cargo test` does not build. It is tested, linted and documented a second time with the feature on, and `scripts/quality-check.sh` and CI both do so:
+
+```bash
+cargo test -p jetdb --features write
+```
+
 ### 2. cargo clippy — Linting
 
 Rust static analysis tool. Treats warnings as errors to maintain code quality.
 
 ```bash
 cargo clippy --all-targets -- -D warnings
+cargo clippy -p jetdb --all-targets --features write -- -D warnings
 ```
 
 Installation (if not already included with rustup):
@@ -48,10 +55,14 @@ Run from the repository root. The browser tests embed `testdata/V1997/nwind.mdb`
 ```bash
 scripts/fetch-testdata.sh
 CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $(pwd)" cargo test --target wasm32-wasip1 -p jetdb
+CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir $(pwd)" cargo test --target wasm32-wasip1 -p jetdb --features write
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --target wasm32-unknown-unknown -p jetdb --test wasm_browser
+cargo build --target wasm32-unknown-unknown -p jetdb --features write
 scripts/build-wasm-package.sh
 scripts/test-wasm-package.sh
 ```
+
+The second WASI run and the second browser-target build have the `write` feature on, so the write module is compiled and tested for both targets too.
 
 On WASI, tests build test-data paths from the absolute path of the repository, so wasmtime is given that same directory. `std::env::temp_dir()` is not available on WASI and panics there; a test that needs a scratch file on disk writes it under `target/tmp/` instead.
 
@@ -98,6 +109,7 @@ Generate API documentation for the entire workspace. Detects broken links and do
 
 ```bash
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc -p jetdb --features write
 ```
 
 Generated documentation is output to `target/doc/jetdb/index.html`.
@@ -154,6 +166,22 @@ CI measures the same in its Coverage job, after fetching the test data, and show
 
 Most uncovered lines are error paths that valid database files do not reach: error-mapping closures (`.map_err`), `.ok_or()` error paths for missing columns, XML parse error branches, and `continue` branches for malformed data. llvm-cov counts each closure as a separate function, which makes the function coverage look lower than the line coverage. The coverage of each file is in the table of the Coverage job of CI.
 
+### 8. Golden master — Read Path Unchanged
+
+`scripts/golden-0j.sh` runs every read-only CLI command over every database under `testdata/` and records stdout, stderr and exit status. `scripts/golden-0j.sh --check` compares such a capture with the committed manifest `scripts/golden-0j.sha256`, so a change in the read behavior of the library fails it. The CLI is built twice, without and with the `write` feature of the library, and each build is captured and checked, so adding write support cannot change what the CLI reads. The test data is fetched first.
+
+```bash
+scripts/fetch-testdata.sh
+cargo build --release -p jetdb-cli
+bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default
+bash scripts/golden-0j.sh --check target/golden-0j-default
+cargo build --release -p jetdb-cli --features jetdb/write
+bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write
+bash scripts/golden-0j.sh --check target/golden-0j-write
+```
+
+CI runs it in its own Golden master job.
+
 ## Quality Check Script
 
 `scripts/quality-check.sh` runs all checks in sequence with pass/fail reporting. Always use this script instead of running checks manually.
@@ -162,18 +190,19 @@ Most uncovered lines are error paths that valid database files do not reach: err
 scripts/quality-check.sh
 ```
 
-The script stops immediately on test or clippy failure. Other checks (wasm, audit, doc, coverage, complexity) report failures but continue to run. The wasm, audit, coverage and complexity checks are skipped when their tools are not installed.
+The script stops immediately on test or clippy failure. Other checks (wasm, audit, doc, coverage, complexity, golden) report failures but continue to run. The wasm, audit, coverage and complexity checks are skipped when their tools are not installed.
 
 ## Execution Order
 
 The quality check script runs checks in the following order:
 
-1. `cargo test` — Verify existing tests pass first
-2. `cargo clippy --all-targets -- -D warnings` — Check code quality
-3. Wasm — Run the library tests on WASI and the browser tests on Node.js, and build and test the npm package
+1. `cargo test`, then `cargo test -p jetdb --features write` — Verify existing tests pass first
+2. `cargo clippy --all-targets -- -D warnings`, then the same for `jetdb` with `--features write` — Check code quality
+3. Wasm — Run the library tests on WASI (also with `--features write`) and the browser tests on Node.js, build the library for the browser with `--features write`, and build and test the npm package
 4. `cargo audit` — Check for security issues
-5. `cargo doc --workspace` — Verify documentation builds correctly, without warnings
+5. `cargo doc --workspace`, then `cargo doc -p jetdb --features write` — Verify documentation builds correctly, without warnings
 6. `cargo llvm-cov --workspace` — Measure test coverage, without `jetdb-wasm/src/js.rs`
 7. `rust-code-analysis-cli` — Measure code complexity
+8. Golden master — Check that the CLI read output is unchanged, built without and with `jetdb/write`
 
 Tests and clippy are fatal — the script aborts if either fails. Coverage and complexity run last because they take the longest.
