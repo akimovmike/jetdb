@@ -1,5 +1,5 @@
 ---
-contract-version: 3
+contract-version: 4
 parent: docs/write-plan.md (phase PC)
 ---
 # Phase PC — strict consistency checker (fsck) and index reader
@@ -26,13 +26,14 @@ pub enum Severity { Error, Warning, Unchecked }
 /// fingerprint (severity, kind, object, page, detail) in the source report,
 /// attached to an object, and none of that object's pages (object_pages in
 /// either report) is in `touched`. Object-less Warning/Unchecked never pass.
-pub fn gate(output: &FsckReport, source: &FsckReport, touched: &BTreeSet<u32>) -> Result<(), Vec<Finding>>;
+pub(crate) fn gate(output: &FsckReport, source: &FsckReport, touched: &BTreeSet<u32>) -> Result<(), Vec<Finding>>;
 ```
+- `touched` is never caller bookkeeping: P1's save path builds it itself from the overlay's authoritative state (every dirty page number ∪ every appended page) at gate time, and `gate` is `pub(crate)` so nothing outside the save path can hand it a smaller set. P1 owes a test that mutates a warned object's page while its own touched-page tracking is bypassed and asserts the save is refused.
 - `FileError` only when the file can't be checked at all (header, page 0, catalog unreadable). A failure inside one object (bad tdef, `PageOutOfRange`, usage-map type 2) becomes an `Error` finding for that object and checking continues.
 - Findings capped at 10 000 (then one `Error` "too many findings").
 
 ## PC-1 — pages, tables, rows (first dispatch)
-1. **File:** size is a multiple of 4096 (else Error). Page census: type byte of every page 1..page_count.
+1. **File:** size is a multiple of 4096 (else Error). **Page 0:** re-parse the header from the bytes `read_page(0)` returns (P1 makes that the overlay view), never from `PageReader::header()` cached at open: signature, version is Jet4/ACE, `DbHeader::from_page0` on those (already header-decrypted) bytes yields the same version/format/page size as at open, `db_key == 0` and no Office encryption info (else `Unchecked` + `save_eligible = false` — write refuses these files anyway); any mismatch → Error. Page census: type byte of every page 1..page_count.
 2. **Global map** (page 1 row 0): inline type → free set. Reference type or unparsed → one `Unchecked`, `save_eligible = false` (gate rejects unconditionally).
 3. **Strict catalog:** MSysObjects rows read with the strict row walk (step 6); every live row must decode (Id, ParentId, Name, Type, Flags), else Error; table entries seed the tdef traversal.
 4. **Raw tdef** (`write/tdef_raw.rs`): tdef chain (+4 next) with visited set; header counts; all `num_real_idxs` real-index sections (10 column slots by `col_num`, +34 usage-map `pg_row`, +38 root, +46 flags) with the logical→real mapping; owned map (+55), free-space map (+59, may be 0); the per-LVAL-column usage-map list after the index names (`u16 col_num, owned pg_row, free pg_row`, ended by `0xFFFF`; free `pg_row` may be 0). Unparseable → Error for the table.
@@ -57,7 +58,7 @@ pub fn gate(output: &FsckReport, source: &FsckReport, touched: &BTreeSet<u32>) -
 
 ## Verification
 - `cargo test -p jetdb --features write` green incl. corpus test; `cargo test -p jetdb` (no feature) green.
-- **Teeth** (each: fixture copy in memory via `PageReader::open_reader(Cursor<Vec<u8>>)`; assert baseline clean, then after corruption exactly the expected `FindingKind` as Error): global-map bit on an owned page; data-page free space; data-page owner field; row offset overlap; stub retargeted to another table's page; second stub to the same target; tdef row count (→ Warning only); LVAL chain pointer to another column's page; LVAL cycle; double owner; leaf entry dropped (rewrite mask); two equal-length leaf entries swapped; leaf prev/next broken; node entry ≠ child's last entry; prefix count > common prefix; usage-map bit removed from an index page; one numeric key byte changed; file truncated to a non-multiple of 4096; B-tree child pointer cycle; catalog row corrupted so the lenient reader would drop it.
+- **Teeth** (each: fixture copy in memory via `PageReader::open_reader(Cursor<Vec<u8>>)`; assert baseline clean, then after corruption exactly the expected `FindingKind` as Error): global-map bit on an owned page; data-page free space; data-page owner field; row offset overlap; stub retargeted to another table's page; second stub to the same target; tdef row count (→ Warning only); LVAL chain pointer to another column's page; LVAL cycle; double owner; leaf entry dropped (rewrite mask); two equal-length leaf entries swapped; leaf prev/next broken; node entry ≠ child's last entry; prefix count > common prefix; usage-map bit removed from an index page; one numeric key byte changed; file truncated to a non-multiple of 4096; page-0 signature byte changed and page-0 version byte changed (PC-1 has no overlay, so page 0 can't change after open: the page-0 check is a separate function over a `&[u8]` page plus the open-time header, and its teeth feed it corrupted copies of `read_page(0)`); B-tree child pointer cycle; catalog row corrupted so the lenient reader would drop it.
 - **Flip sweep:** on one small fixture, 2 000 seeded single-byte flips; each must give a non-clean report or leave catalog + decoded rows identical (no panic, no hang).
 - `gate` unit tests: inherited Warning passes; new Warning, new Unchecked, object-less finding, `save_eligible = false`, or inherited finding on an object with a touched page fails.
 - `cargo clippy --all-targets --features write -- -D warnings`; `scripts/quality-check.sh`.
@@ -68,4 +69,13 @@ PC-1: M (~4–6 beads). PC-2: L (~4–6 beads). Prototypes in `target/proto/` (a
 
 ## Review log
 - R1 (2026-12-03): codex terra high — PC-01 save gate needs no-Unchecked, PC-02 own strict row/LVAL walk, PC-03 row count is a Warning, PC-04 unresolved formats → Unchecked, PC-05 index slots by `col_num`, PC-06 bounded walks; blind Sonnet — F1 (P0) LVAL pages live in per-column usage maps, F2 page roles, F3 row-flag model (0x4000 stub / 0x8000 target / 0xC000 deleted; `format.rs:549-551` names differ), F4 index entries point at stubs, F5 gate vs inherited leaks, F6 = PC-02, F7 `table.rs:327-333` truncates real-index sections → raw tdef parse, F8 per-object failures as findings, F9 floors + baseline, F10 teeth by exact kind + flip sweep, F11 keys from raw bytes, F12 UNIQUE/file size/root type, F13 = PC-06. All folded into v2.
-- R2 (2026-12-03): fresh codex terra high on v2 — PC-01 (P0) gate can't map pages to objects, global-map Unchecked must block → `object_pages`, `save_eligible`, full fingerprint; PC-02 `read_catalog` drops rows → strict MSysObjects walk; PC-03 IGNORE_NULLS cardinality → Unchecked until fixtures; PC-04 data-page index root → Unchecked. All folded into v3. **R3 fresh gate owed before PC-1 dispatch.**
+- R2 (2026-12-03): fresh codex terra high on v2 — PC-01 (P0) gate can't map pages to objects, global-map Unchecked must block → `object_pages`, `save_eligible`, full fingerprint; PC-02 `read_catalog` drops rows → strict MSysObjects walk; PC-03 IGNORE_NULLS cardinality → Unchecked until fixtures; PC-04 data-page index root → Unchecked. All folded into v3.
+- R3 (2026-12-09): fresh codex terra high on v3 — P0-1 gate trusted caller-supplied `touched` → `touched` built by the save path from overlay dirty ∪ appended pages, `gate` `pub(crate)`, P1 bypass test; P0-2 no page-0 validation though P1 makes page 0 writable → step 1 re-parses page 0 from `read_page(0)` + page-0 teeth. Both folded into v4.
+
+## Review verdict
+- verdict: NO-P0 after fold — hard cap reached (3/3 rounds); R3's 2 P0 folded into v4 and checked by a narrow fold-verification (fresh codex terra high, not a discovery round): P0-1 RESOLVED, P0-2 RESOLVED, no new P0
+- gated-by: fresh codex `task --fresh` gpt-5.6-terra high (R3)
+- contract-version: 4
+- date: 2026-12-09
+- comprehension-probe: not run for this sub-plan
+- open P2 backlog: none
