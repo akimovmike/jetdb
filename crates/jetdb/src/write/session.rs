@@ -1,8 +1,194 @@
 //! The write session: the page overlay of a database and its output.
 
-use crate::file::{mask_header, PageReader};
+use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+#[cfg(any(unix, windows))]
+use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+use super::caps;
+use super::fsck::{fsck, gate, FsckReport};
 use super::WriteError;
+use crate::file::{mask_header, FileError, PageReader, MAX_PAGES};
+
+/// The most bytes a database can have (2 GiB).
+const MAX_BYTES: u64 = MAX_PAGES as u64 * 4096;
+
+/// Where a session's bytes came from, to tell the source file from a
+/// destination later.
+#[cfg(any(unix, windows))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "its only reader is the save path of phase P1")
+)]
+struct SourceId {
+    canonical: PathBuf,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+/// A database opened for writing: a private in-memory copy of its bytes, with
+/// the changes staged over it. The source is never modified, and edits made
+/// to it after the session opened do not reach the output.
+pub struct WriteSession {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its first reader is the allocator of phase P1")
+    )]
+    reader: PageReader,
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only reader is the save path of phase P1")
+    )]
+    source: Option<SourceId>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only reader is the save path of phase P1")
+    )]
+    source_report: FsckReport,
+}
+
+impl WriteSession {
+    /// Open the database at `path` for writing.
+    ///
+    /// Reads the whole file once into memory (it is read twice and compared,
+    /// so a file that changes under the read is refused) and keeps no handle.
+    /// Refuses a database that Access may have open (its `.ldb` or `.laccdb`
+    /// lock file sits next to it), and any that [`from_bytes`](Self::from_bytes)
+    /// refuses.
+    #[cfg(any(unix, windows))]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, WriteError> {
+        let path = path.as_ref();
+        if let Some(lock) = lock_path(path) {
+            if lock.exists() {
+                return Err(WriteError::Locked(lock));
+            }
+        }
+        // Before `File::open`, which waits on a FIFO until something writes to it.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(WriteError::Unsupported(
+                "a path that is not a regular file".into(),
+            ));
+        }
+        let mut file = std::fs::File::open(path)?;
+        let m1 = file.metadata()?;
+        if !m1.is_file() {
+            return Err(WriteError::Unsupported(
+                "a path that is not a regular file".into(),
+            ));
+        }
+        if m1.len() > MAX_BYTES {
+            return Err(WriteError::Unsupported(
+                "a file over 2 GiB, the most Access allows".into(),
+            ));
+        }
+        let bytes = snapshot(&mut file)?;
+        let m2 = file.metadata()?;
+        if m1.len() != m2.len() || m1.modified().ok() != m2.modified().ok() {
+            return Err(WriteError::SourceChanged);
+        }
+        drop(file);
+        let source = SourceId {
+            canonical: std::fs::canonicalize(path)?,
+            #[cfg(unix)]
+            dev_ino: {
+                use std::os::unix::fs::MetadataExt;
+                (m2.dev(), m2.ino())
+            },
+        };
+        Self::start(bytes, Some(source))
+    }
+
+    /// Start a session over the bytes of a database.
+    ///
+    /// Refuses, with [`WriteError::Unsupported`], a database with Office
+    /// encryption or a page key, and any version but Jet4, ACE12 and ACE14.
+    /// Refuses with [`WriteError::Refused`] a database whose own consistency
+    /// check has findings that no save could ever get past.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, WriteError> {
+        Self::start(
+            bytes,
+            #[cfg(any(unix, windows))]
+            None,
+        )
+    }
+
+    fn start(
+        bytes: Vec<u8>,
+        #[cfg(any(unix, windows))] source: Option<SourceId>,
+    ) -> Result<Self, WriteError> {
+        let mut reader = PageReader::open_reader(Cursor::new(bytes)).map_err(|e| match e {
+            FileError::PasswordRequired | FileError::UnsupportedEncryption { .. } => {
+                WriteError::Unsupported("a database with Office encryption".into())
+            }
+            e => WriteError::File(e),
+        })?;
+        let header = reader.header();
+        if header.version.is_jet3() {
+            return Err(WriteError::Unsupported(
+                "a Jet3 (Access 97) database".into(),
+            ));
+        }
+        if header.db_key != 0 {
+            return Err(WriteError::Unsupported("a database with a page key".into()));
+        }
+        caps::cohort(header.version)?;
+        let source_report = fsck(&mut reader)?;
+        gate(&source_report, &source_report, &BTreeSet::new()).map_err(WriteError::Refused)?;
+        Ok(Self {
+            reader,
+            #[cfg(any(unix, windows))]
+            source,
+            source_report,
+        })
+    }
+}
+
+/// The lock file Access keeps next to a database: `.ldb` for .mdb, `.laccdb`
+/// for .accdb, with the same stem. `None` for any other extension.
+#[cfg(any(unix, windows))]
+fn lock_path(path: &Path) -> Option<PathBuf> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let lock = match ext.as_str() {
+        "mdb" => "ldb",
+        "accdb" => "laccdb",
+        _ => return None,
+    };
+    Some(path.with_extension(lock))
+}
+
+/// All the bytes of `r`, read twice: once into memory and once more to hash,
+/// so a source that changes between the passes is `SourceChanged`. Neither
+/// pass reads more than the 2 GiB Access allows.
+fn snapshot(r: &mut (impl Read + Seek)) -> Result<Vec<u8>, WriteError> {
+    let mut bytes = Vec::new();
+    r.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(WriteError::Unsupported(
+            "a file over 2 GiB, the most Access allows".into(),
+        ));
+    }
+    let first = Sha256::digest(&bytes);
+    r.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut limited = r.by_ref().take(MAX_BYTES + 1);
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != bytes.len() as u64 || hasher.finalize() != first {
+        return Err(WriteError::SourceChanged);
+    }
+    Ok(bytes)
+}
 
 /// The bytes of the database as `reader` now reads, overlay included, in
 /// their stored form: page 0 with its header encrypted again, the others raw
@@ -45,6 +231,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::super::tests::{load, reader};
+    use super::super::FindingKind;
     use super::*;
     use crate::file::FileError;
     use crate::format::JetVersion;
@@ -174,5 +361,230 @@ mod tests {
             serialize(&mut keyed),
             Err(WriteError::Unsupported(_))
         ));
+    }
+
+    const CLEAN_JET4: &str = "V2000/testPromotionV2000.mdb";
+    const CLEAN_ACE12: &str = "V2007/testV2007.accdb";
+    const CLEAN_ACE14: &str = "V2010/testV2010.accdb";
+
+    fn unsupported(r: Result<WriteSession, WriteError>, what: &str) {
+        match r {
+            Err(WriteError::Unsupported(m)) => assert!(m.contains(what), "{m}"),
+            Err(e) => panic!("expected Unsupported({what}), got {e}"),
+            Ok(_) => panic!("expected Unsupported({what}), got a session"),
+        }
+    }
+
+    #[test]
+    fn open_refuses_jet3() {
+        unsupported(
+            WriteSession::from_bytes(load("V1997/testV1997.mdb")),
+            "Access 97",
+        );
+    }
+
+    #[test]
+    fn open_refuses_office_encryption() {
+        unsupported(
+            WriteSession::from_bytes(load("db2007-enc.accdb")),
+            "Office encryption",
+        );
+    }
+
+    #[test]
+    fn open_refuses_db_key() {
+        let mut bytes = load(CLEAN_JET4);
+        mask_header(&mut bytes[..PS], JetVersion::Jet4);
+        bytes[crate::format::db_header::DB_KEY] = 1;
+        mask_header(&mut bytes[..PS], JetVersion::Jet4);
+        // The explicit check answers before fsck could refuse the garbled pages.
+        unsupported(WriteSession::from_bytes(bytes), "page key");
+    }
+
+    #[test]
+    fn open_refuses_ace16_cohort() {
+        unsupported(
+            WriteSession::from_bytes(load("V2016/bigIntTestV2016.accdb")),
+            "Ace16",
+        );
+        unsupported(
+            WriteSession::from_bytes(load("V2019/extDateTestV2019.accdb")),
+            "Ace17",
+        );
+    }
+
+    #[test]
+    fn open_rejects_unknown_version_byte() {
+        let mut bytes = load(CLEAN_JET4);
+        bytes[crate::format::db_header::VERSION] = 0xFF;
+        assert!(matches!(
+            WriteSession::from_bytes(bytes),
+            Err(WriteError::File(_))
+        ));
+    }
+
+    #[test]
+    fn open_refuses_ref_global_map() {
+        let Err(WriteError::Refused(findings)) =
+            WriteSession::from_bytes(load("V2000/testRefGlobalV2000.mdb"))
+        else {
+            panic!("expected Refused");
+        };
+        assert!(findings
+            .iter()
+            .any(|f| f.kind == FindingKind::NotSaveEligible));
+    }
+
+    #[test]
+    fn from_bytes_accepts_clean_and_leak_files() {
+        for name in [CLEAN_JET4, CLEAN_ACE12, CLEAN_ACE14] {
+            let s = WriteSession::from_bytes(load(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(s.source_report.save_eligible, "{name}");
+        }
+        // testV2003.mdb carries inherited PageLeak warnings that belong to no object.
+        // B4 flips this to Ok.
+        let Err(WriteError::Refused(findings)) =
+            WriteSession::from_bytes(load("V2003/testV2003.mdb"))
+        else {
+            panic!("expected Refused");
+        };
+        assert!(!findings.is_empty());
+        assert!(findings.iter().all(|f| f.kind == FindingKind::PageLeak));
+    }
+
+    /// A `Read + Seek` over `inner` that lets `change` edit the bytes once the
+    /// first pass has reached the end.
+    struct ChangesAtEof {
+        inner: Cursor<Vec<u8>>,
+        change: Option<fn(&mut Vec<u8>)>,
+    }
+
+    impl Read for ChangesAtEof {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if n == 0 {
+                if let Some(change) = self.change.take() {
+                    change(self.inner.get_mut());
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    impl Seek for ChangesAtEof {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn snapshot_detects_change_between_passes() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        let mut stable = ChangesAtEof {
+            inner: Cursor::new(data.clone()),
+            change: None,
+        };
+        assert!(snapshot(&mut stable).unwrap() == data);
+        let edits: [fn(&mut Vec<u8>); 2] = [|d| d[0] ^= 1, |d| d.push(0)];
+        for change in edits {
+            let mut r = ChangesAtEof {
+                inner: Cursor::new(data.clone()),
+                change: Some(change),
+            };
+            assert!(matches!(snapshot(&mut r), Err(WriteError::SourceChanged)));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_refuses_lock_file_ldb_and_laccdb() {
+        let dir = tmp_dir("lock");
+        for (fixture, file, lock) in [
+            (CLEAN_JET4, "a.mdb", "a.ldb"),
+            (CLEAN_ACE12, "b.accdb", "b.laccdb"),
+            (CLEAN_JET4, "C.MDB", "C.ldb"),
+        ] {
+            let path = dir.join(file);
+            std::fs::write(&path, load(fixture)).unwrap();
+            let lock = dir.join(lock);
+            std::fs::write(&lock, b"").unwrap();
+            match WriteSession::open(&path) {
+                Err(e @ WriteError::Locked(_)) => {
+                    let WriteError::Locked(p) = &e else {
+                        unreachable!()
+                    };
+                    assert_eq!(p, &lock);
+                    assert!(e.to_string().contains("stale"), "{e}");
+                }
+                _ => panic!("{file}: expected Locked"),
+            }
+            std::fs::remove_file(&lock).unwrap();
+            assert!(WriteSession::open(&path).is_ok(), "{file} without its lock");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_refuses_a_path_that_is_not_a_file() {
+        let dir = tmp_dir("notfile");
+        unsupported(WriteSession::open(&dir), "regular file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn session_isolates_source_edits_after_open() {
+        let dir = tmp_dir("isolate");
+        let original = load(CLEAN_JET4);
+        let path = dir.join("a.mdb");
+        std::fs::write(&path, &original).unwrap();
+        let mut s = WriteSession::open(&path).unwrap();
+        let id = s.source.as_ref().unwrap();
+        assert_eq!(id.canonical, std::fs::canonicalize(&path).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(&path).unwrap();
+            assert_eq!(id.dev_ino, (m.dev(), m.ino()));
+        }
+        std::fs::write(&path, vec![0xAB; original.len()]).unwrap();
+        assert!(serialize(&mut s.reader).unwrap() == original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn source_hash_unchanged_by_session() {
+        let dir = tmp_dir("hash");
+        let path = dir.join("a.accdb");
+        std::fs::write(&path, load(CLEAN_ACE12)).unwrap();
+        let before = (
+            Sha256::digest(std::fs::read(&path).unwrap()),
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+        let mut s = WriteSession::open(&path).unwrap();
+        let mut p = s.reader.read_page_copy(5).unwrap();
+        p[10] ^= 0xFF;
+        s.reader.begin();
+        s.reader.write_page(5, p).unwrap();
+        s.reader.commit();
+        assert!(serialize(&mut s.reader).unwrap() != std::fs::read(&path).unwrap());
+        let after = (
+            Sha256::digest(std::fs::read(&path).unwrap()),
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+        assert!(before == after);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

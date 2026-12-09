@@ -12,7 +12,7 @@ use super::pages::{Pages, FLAG_STUB, FLAG_TARGET, PAGE_SIZE};
 use super::rows::{self, Cell};
 use super::tdef_raw::{self, RawTdef};
 use super::umap::{self, UsageMap};
-use crate::file::{DbHeader, FileError, PageReader};
+use crate::file::{DbHeader, FileError, PageReader, MAX_PAGES};
 use crate::format::{db_header, JetVersion, ObjectType};
 use crate::table::{read_table_def, TableDef};
 
@@ -152,9 +152,6 @@ pub(super) struct Defect {
 type CatalogRows = Vec<(u32, u16, Vec<Cell>)>;
 
 const MAX_FINDINGS: usize = 10_000;
-/// Access refuses files over 2 GiB; a bigger claim is refused before any
-/// memory is sized by it.
-const MAX_PAGES: u32 = 524_288;
 /// The catalog is the table definition on page 2.
 const CATALOG_PAGE: u32 = 2;
 /// Owner field of an LVAL page: the ASCII bytes "LVAL".
@@ -1169,10 +1166,6 @@ impl Checker<'_> {
 /// when the same one (severity, kind, object, page, detail) is in `source`,
 /// it belongs to an object, and none of the pages of that object, in either
 /// report, is in `touched`. A finding with no object never passes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its only caller is the save path of phase P1")
-)]
 pub(crate) fn gate(
     output: &FsckReport,
     source: &FsckReport,

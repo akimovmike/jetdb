@@ -443,8 +443,8 @@ impl EncryptionState {
 pub trait DataSource: Read + Seek + Send + Sync + UnwindSafe + RefUnwindSafe {}
 impl<T: Read + Seek + Send + Sync + UnwindSafe + RefUnwindSafe + ?Sized> DataSource for T {}
 
-/// Access refuses files over 2 GiB. Equal to `MAX_PAGES` of `write/fsck.rs`,
-/// which a test keeps in step.
+/// Access refuses files over 2 GiB; a bigger claim is refused before any
+/// memory is sized by it.
 #[cfg(feature = "write")]
 pub(crate) const MAX_PAGES: u32 = 524_288;
 
@@ -2043,16 +2043,6 @@ mod tests {
             assert_eq!(r.page_count(), MAX_PAGES);
             assert!(r.append_page(vec![0; PS]).is_err());
             r.rollback();
-        }
-
-        #[test]
-        fn max_pages_matches_fsck() {
-            let line = include_str!("write/fsck.rs")
-                .lines()
-                .find_map(|l| l.strip_prefix("const MAX_PAGES: u32 = "))
-                .expect("fsck.rs declares MAX_PAGES");
-            let value: u32 = line.trim_end_matches(';').replace('_', "").parse().unwrap();
-            assert_eq!(value, MAX_PAGES);
         }
 
         #[test]

@@ -3,6 +3,7 @@
 //! may be saved. See docs/write-plan.md and docs/write-plan-pc.md.
 
 mod btree;
+mod caps;
 mod fsck;
 mod keys;
 mod lval;
@@ -13,6 +14,7 @@ mod tdef_raw;
 mod umap;
 
 pub use fsck::{fsck, Finding, FindingKind, FsckReport, FsckStats, Severity};
+pub use session::WriteSession;
 
 use std::fmt;
 use std::path::PathBuf;
