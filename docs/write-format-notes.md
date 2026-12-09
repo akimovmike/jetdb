@@ -101,3 +101,12 @@ Start flag, one inline code per character from per-character tables, end-of-text
 
 ## Bookkeeping on insert/delete (Jackcess behaviour)
 Data page free space, row count, offset table; owned and free-space maps; global map via allocate/deallocate; tdef row count and autonumber; index pages (rebuilt at save in this fork); owner tdef field on every new page.
+
+## Corpus facts found by the PC-1 checker (2026-12-09, 103 Jet4/ACE files)
+- **LVAL pages:** type 0x01, byte 1 0x01, but +4..7 hold ASCII `LVAL` (`0x4C41564C`), not the tdef page. Rows use the data-page offset table. A multi-page chunk row starts with the 4-byte next `pg_row` (0 = last); a single-page long value is the bare row.
+- **Page 1** (global usage-map host) has owner field `1`.
+- **Deleted slots:** raw `0xD000` = `0xC000` deleted + start `0x1000`. A deleted slot may be empty: its start equals the previous start (or 4096). The start field is 13 bits and can exceed the page size — bound it before slicing.
+- **Page type 0x09** occurs in Jet4 and ACE files: byte 1 0x01, data-page layout, 264 of 271 `LVAL`-tagged, 267 of 271 free in the global map. Hypothesis: a freed former LVAL page. Never seen in a live role.
+- **tdef row count lags system tables** Access writes: MSysACEs 61 vs 64 (testV2000), MSysQueries 82 vs 90 (queryTestV2000/V2003), MSysAccessStorage 221 vs 517 (controlPropertyTestV2007), and one user table (calcFieldTestV2010 `Table1` 3 vs 4).
+- **Allocated but unowned pages are common:** 7 of 103 files, 1 446 pages. They include whole orphan tables (tdef + data + index pages, `odbcLinkerTestV2007` 127–133), ~223 LVAL chains in testV2000/V2003, and zeroed runs at the end of the file. Zeroing them changes no CLI output. Orphan tdef pages may be bare continuation pages whose header fields are garbage.
+- **Global map** inline row = `[00][start u32][bits]`, set bit = free. All 102 inline maps in the corpus have start 0 and **set (free) bits past the file end** (bitmap padding, e.g. `adox_jet4.mdb`: 16 pages, free bits 16–511). fsck drops them; the P1 allocator must bound every free bit by `page_count`. `testRefGlobalV2000.mdb` has a type-1 row whose last pointer is `0xFFFFFF80` — layout not understood, reported Unchecked.

@@ -222,7 +222,7 @@ pub struct DbHeader {
 impl DbHeader {
     /// The header of `page0`, page 0 of a database of `version` with its
     /// header region decrypted.
-    fn from_page0(page0: &[u8], version: JetVersion) -> Self {
+    pub(crate) fn from_page0(page0: &[u8], version: JetVersion) -> Self {
         let u16_at = |pos: usize| u16::from_le_bytes([page0[pos], page0[pos + 1]]);
         let lang_id_offset = if version.is_jet3() {
             db_header::LANG_ID_JET3
@@ -605,6 +605,12 @@ impl PageReader {
     /// Return the format constants for this database version.
     pub fn format(&self) -> &'static JetFormat {
         self.header.format
+    }
+
+    /// The size of the file in bytes; `page_count` rounds it down.
+    #[cfg(feature = "write")]
+    pub(crate) fn file_size(&self) -> u64 {
+        self.file_size
     }
 
     /// Return the total number of pages in the file.

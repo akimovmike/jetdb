@@ -12,6 +12,10 @@ categories = ["database", "parser-implementations"]
 rust-version = "1.87"
 exclude = ["testdata/", "AGENTS*", "CLAUDE*", ".claude/"]
 
+[features]
+# Strict consistency checker and, later, write support (docs/write-plan.md).
+write = []
+
 [dependencies]
 aes = "0.8"
 base64 = "0.22"

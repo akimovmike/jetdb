@@ -32,6 +32,8 @@ pub(crate) fn gate(output: &FsckReport, source: &FsckReport, touched: &BTreeSet<
 - `FileError` only when the file can't be checked at all (header, page 0, catalog unreadable). A failure inside one object (bad tdef, `PageOutOfRange`, usage-map type 2) becomes an `Error` finding for that object and checking continues.
 - Findings capped at 10 000 (then one `Error` "too many findings").
 
+- **Open for P1 (found by PC-1, 2026-12-09):** 7 corpus files carry object-less `PageLeak` Warnings (orphan pages, see the format notes), so the gate as written refuses every save from them. Proposed P1 rule, to be reviewed with the P1 plan: an inherited object-less finding passes only if it names a page and that page ∉ `touched`. It is safe because the P1 allocator reuses only pages the global map marks free, and leaked pages are allocated, so the save never writes them.
+
 ## PC-1 — pages, tables, rows (first dispatch)
 1. **File:** size is a multiple of 4096 (else Error). **Page 0:** re-parse the header from the bytes `read_page(0)` returns (P1 makes that the overlay view), never from `PageReader::header()` cached at open: signature, version is Jet4/ACE, `DbHeader::from_page0` on those (already header-decrypted) bytes yields the same version/format/page size as at open, `db_key == 0` and no Office encryption info (else `Unchecked` + `save_eligible = false` — write refuses these files anyway); any mismatch → Error. Page census: type byte of every page 1..page_count.
 2. **Global map** (page 1 row 0): inline type → free set. Reference type or unparsed → one `Unchecked`, `save_eligible = false` (gate rejects unconditionally).

@@ -146,6 +146,7 @@ inspected = verified at cited file:line by exploration/review agents (file.rs, t
   - ⇒ Creating any object (P4 tables, P5 relationships, P7b forms) inserts into a text-keyed index → depends on P3b, as planned. Editing an existing form's Blob (P7a) touches only MSysAccessStorage's non-key `Lv` column → P2 is enough.
   - Column sort-order field: not exposed by the CLI; read it in P3b from the tdef.
 - **2026-12-09 P0V step 0 — probe (kill gate passed for Jet4, ACE12, ACE14).** Report: `docs/vm-runs/2026-12-09-p0v-probe.md`; runner `scripts/vm/vmrun.sh`, probe `scripts/vm/probe.ps1`.
+- **2026-12-09 PC-1 — strict checker for pages, tables, rows (`jetdb::write::fsck`, feature `write`).** 0 Errors on 103 Jet4/ACE corpus files; 1 446 orphan-page and 7 row-count Warnings in `crates/jetdb/tests/fsck_baseline.txt`; 21 teeth/sweep/gate tests; Codex terra code review (3 P1: global-map bounds, type-0x09 profile, memory cap) fixed. Corpus facts in `docs/write-format-notes.md`. Next: PC-2 (index B-trees).
   - Open question 1 answered: Parallels Pro/Business (`prlctl exec` works) — no shared-folder watcher needed. Oracle = Access 2010 RTM 32-bit on Windows 11 ARM64.
   - Access 2010 refuses files with Access 2016+ features (`extDateTestV2019.accdb`) ⇒ the ACE16/17-feature cohort can't be VM-verified with this VM and stays refused until a newer Access is installed (open question 2).
   - Access-side mutation uses DAO (`CurrentDb().Execute`): with `ForceDisable`, `DoCmd.RunSQL` is cancelled.

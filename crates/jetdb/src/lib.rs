@@ -41,6 +41,8 @@ pub(crate) mod storage;
 pub mod table;
 pub mod timestamp;
 pub mod vba;
+#[cfg(feature = "write")]
+pub mod write;
 
 pub use catalog::{find_table, read_catalog, table_names, CatalogEntry};
 pub use complex::{
