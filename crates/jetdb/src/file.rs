@@ -1,5 +1,7 @@
 //! Page-level I/O, RC4 decryption, and database header parsing.
 
+#[cfg(feature = "write")]
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -193,6 +195,20 @@ fn decrypt_header(page0: &mut [u8], version: JetVersion) {
     if page0.len() >= end {
         rc4_transform(&HEADER_RC4_KEY, &mut page0[db_header::ENCRYPTED_START..end]);
     }
+}
+
+/// Apply the header cipher of page 0 to its encrypted region, from decrypted
+/// to stored form or back (RC4 is symmetric).
+#[cfg(feature = "write")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "its only caller is `serialize`, used by the save path of phase P1"
+    )
+)]
+pub(crate) fn mask_header(page0: &mut [u8], version: JetVersion) {
+    decrypt_header(page0, version);
 }
 
 /// Decrypt a data page (page >= 1) if the database has an encryption key.
@@ -427,6 +443,41 @@ impl EncryptionState {
 pub trait DataSource: Read + Seek + Send + Sync + UnwindSafe + RefUnwindSafe {}
 impl<T: Read + Seek + Send + Sync + UnwindSafe + RefUnwindSafe + ?Sized> DataSource for T {}
 
+/// Access refuses files over 2 GiB. Equal to `MAX_PAGES` of `write/fsck.rs`,
+/// which a test keeps in step.
+#[cfg(feature = "write")]
+pub(crate) const MAX_PAGES: u32 = 524_288;
+
+/// In-memory writes over the pages of the source, which stay unchanged.
+///
+/// `pages` holds the decrypted bytes of every page written or appended
+/// (page 0 in its header-decrypted form). A write needs an open scope
+/// (`begin`); the first write to a page in a scope logs its prior state, so
+/// `rollback` restores it.
+#[cfg(feature = "write")]
+#[derive(Default)]
+struct Overlay {
+    pages: HashMap<u32, Vec<u8>>,
+    /// Pages added after the end of the source.
+    appended: u32,
+    /// Open `begin`s; the nested ones join the outermost scope.
+    depth: u32,
+    /// Prior overlay state of each page touched in the scope (`None`: it was
+    /// not in the overlay), in first-touch order.
+    undo: Vec<(u32, Option<Vec<u8>>)>,
+    undo_seen: HashSet<u32>,
+    /// `appended` when the outermost scope began.
+    undo_appended: u32,
+    /// Test hook: the write after this many more succeed fails.
+    #[cfg(test)]
+    fail_after: Option<u32>,
+}
+
+#[cfg(feature = "write")]
+fn write_refused(why: &'static str) -> FileError {
+    FileError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, why))
+}
+
 /// Page-level reader for Jet/ACE database files.
 ///
 /// Opens a database file, reads and decrypts the header, and provides
@@ -439,6 +490,8 @@ pub struct PageReader {
     page_buf: Vec<u8>,
     cached_page: Option<u32>,
     encryption: Option<EncryptionState>,
+    #[cfg(feature = "write")]
+    overlay: Overlay,
 }
 
 impl PageReader {
@@ -582,6 +635,8 @@ impl PageReader {
             page_buf,
             cached_page: None,
             encryption: None,
+            #[cfg(feature = "write")]
+            overlay: Overlay::default(),
         })
     }
 
@@ -607,15 +662,24 @@ impl PageReader {
         self.header.format
     }
 
-    /// The size of the file in bytes; `page_count` rounds it down.
+    /// The size of the file in bytes, with the pages appended in the
+    /// overlay; `page_count` rounds it down.
     #[cfg(feature = "write")]
     pub(crate) fn file_size(&self) -> u64 {
-        self.file_size
+        self.file_size + u64::from(self.overlay.appended) * self.header.format.page_size as u64
+    }
+
+    /// The number of pages of the source.
+    fn source_page_count(&self) -> u32 {
+        (self.file_size / self.header.format.page_size as u64) as u32
     }
 
     /// Return the total number of pages in the file.
     pub fn page_count(&self) -> u32 {
-        (self.file_size / self.header.format.page_size as u64) as u32
+        let pages = self.source_page_count();
+        #[cfg(feature = "write")]
+        let pages = pages.saturating_add(self.overlay.appended);
+        pages
     }
 
     /// Read and decrypt a page, returning a borrowed slice.
@@ -623,6 +687,13 @@ impl PageReader {
     /// Page 0 is always returned from the cached header buffer.
     /// Other pages are read on demand with a single-page cache.
     pub fn read_page(&mut self, page: u32) -> Result<&[u8], FileError> {
+        // The overlay comes before the page-0 short-circuit and the cache,
+        // which only ever hold bytes of the source.
+        #[cfg(feature = "write")]
+        if self.overlay.pages.contains_key(&page) {
+            return Ok(&self.overlay.pages[&page]);
+        }
+
         if page == 0 {
             return Ok(&self.page0_buf);
         }
@@ -631,9 +702,12 @@ impl PageReader {
             return Ok(&self.page_buf);
         }
 
-        let max_page = self.page_count().saturating_sub(1);
-        if page > max_page {
-            return Err(FileError::PageOutOfRange { page, max_page });
+        // Pages from the end of the source on exist only in the overlay.
+        if page >= self.source_page_count() {
+            return Err(FileError::PageOutOfRange {
+                page,
+                max_page: self.page_count().saturating_sub(1),
+            });
         }
 
         let page_size = self.header.format.page_size;
@@ -670,6 +744,149 @@ impl PageReader {
         let (start, size) = find_row(self.header.format, &page_data, page_num, row_num)?;
 
         Ok(page_data[start..start + size].to_vec())
+    }
+}
+
+/// Write operations over the overlay: no byte of the source changes.
+#[cfg(feature = "write")]
+impl PageReader {
+    /// No `Office` encryption state and no Jet page key: the pages of the
+    /// source are stored as they read.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.header.db_key == 0 && self.encryption.is_none()
+    }
+
+    /// Whether a staging scope is open.
+    pub(crate) fn in_scope(&self) -> bool {
+        self.overlay.depth > 0
+    }
+
+    /// The pages written or appended since the open, committed or not.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the save path of phase P1")
+    )]
+    pub(crate) fn dirty_pages(&self) -> BTreeSet<u32> {
+        self.overlay.pages.keys().copied().collect()
+    }
+
+    /// Open a staging scope; one inside another joins it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the staging of phase P1")
+    )]
+    pub(crate) fn begin(&mut self) {
+        let o = &mut self.overlay;
+        if o.depth == 0 {
+            o.undo_appended = o.appended;
+        }
+        o.depth += 1;
+    }
+
+    /// Close one `begin`; the outermost one keeps the writes of the scope for
+    /// good.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the staging of phase P1")
+    )]
+    pub(crate) fn commit(&mut self) {
+        let o = &mut self.overlay;
+        assert!(o.depth > 0, "commit without begin");
+        o.depth -= 1;
+        if o.depth == 0 {
+            o.undo.clear();
+            o.undo_seen.clear();
+        }
+    }
+
+    /// Undo every write and append of the outermost scope and close it, however
+    /// deep the nesting. With no scope open there is nothing to undo.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the staging of phase P1")
+    )]
+    pub(crate) fn rollback(&mut self) {
+        let o = &mut self.overlay;
+        for (page, prior) in o.undo.drain(..).rev() {
+            match prior {
+                Some(bytes) => o.pages.insert(page, bytes),
+                None => o.pages.remove(&page),
+            };
+        }
+        o.undo_seen.clear();
+        if o.depth > 0 {
+            o.appended = o.undo_appended;
+        }
+        o.depth = 0;
+    }
+
+    /// Set the overlay page `page`, logging its prior state at its first
+    /// touch in the scope.
+    fn overlay_set(&mut self, page: u32, bytes: Vec<u8>) {
+        let o = &mut self.overlay;
+        if o.undo_seen.insert(page) {
+            o.undo.push((page, o.pages.get(&page).cloned()));
+        }
+        o.pages.insert(page, bytes);
+    }
+
+    /// The checks every write makes: an open scope, a whole page, the test
+    /// hook.
+    fn check_write(&mut self, bytes: &[u8]) -> Result<(), FileError> {
+        if !self.in_scope() {
+            return Err(write_refused("write outside a staging scope"));
+        }
+        if bytes.len() != self.header.format.page_size {
+            return Err(write_refused("a page write is not one whole page"));
+        }
+        #[cfg(test)]
+        if let Some(n) = self.overlay.fail_after {
+            if n == 0 {
+                return Err(write_refused("injected write fault"));
+            }
+            self.overlay.fail_after = Some(n - 1);
+        }
+        Ok(())
+    }
+
+    /// Replace the decrypted bytes of an existing page.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the allocator of phase P1")
+    )]
+    pub(crate) fn write_page(&mut self, page: u32, bytes: Vec<u8>) -> Result<(), FileError> {
+        self.check_write(&bytes)?;
+        let count = self.page_count();
+        if page >= count {
+            return Err(FileError::PageOutOfRange {
+                page,
+                max_page: count.saturating_sub(1),
+            });
+        }
+        self.overlay_set(page, bytes);
+        Ok(())
+    }
+
+    /// Add a page after the last one and give its number.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its only caller is the allocator of phase P1")
+    )]
+    pub(crate) fn append_page(&mut self, bytes: Vec<u8>) -> Result<u32, FileError> {
+        self.check_write(&bytes)?;
+        let page = self.page_count();
+        if page >= MAX_PAGES {
+            return Err(write_refused("the file is at the page limit of Access"));
+        }
+        self.overlay_set(page, bytes);
+        self.overlay.appended += 1;
+        Ok(page)
+    }
+
+    /// Insert without the undo log, as a write that bypasses the scope would.
+    #[cfg(test)]
+    pub(crate) fn raw_overlay_insert(&mut self, page: u32, bytes: Vec<u8>) {
+        self.overlay.pages.insert(page, bytes);
     }
 }
 
@@ -1673,5 +1890,198 @@ mod tests {
         use crate::data::Value;
         assert!(matches!(&result.rows[0][0], Value::Long(1)));
         assert!(matches!(&result.rows[0][1], Value::Text(s) if s == "test"));
+    }
+
+    // -- overlay (write feature) ------------------------------------------------
+
+    #[cfg(feature = "write")]
+    mod overlay {
+        use super::*;
+
+        const PS: usize = 4096;
+
+        fn open() -> Option<PageReader> {
+            let path = test_data_path("V2003/testV2003.mdb")?;
+            let bytes = std::fs::read(path).expect("read fixture");
+            Some(PageReader::open_reader(std::io::Cursor::new(bytes)).expect("open"))
+        }
+
+        macro_rules! reader {
+            () => {
+                match open() {
+                    Some(r) => r,
+                    None => {
+                        eprintln!("SKIP: test data not found");
+                        return;
+                    }
+                }
+            };
+        }
+
+        #[test]
+        fn overlay_read_after_write_skips_cache() {
+            let mut r = reader!();
+            // The cache holds page 3 of the source.
+            let src = r.read_page_copy(3).unwrap();
+            r.begin();
+            r.write_page(3, vec![0xAB; PS]).unwrap();
+            assert_eq!(r.read_page(3).unwrap(), &[0xAB; PS][..]);
+            // Another page takes the cache; the overlay still wins for page 3.
+            r.read_page(4).unwrap();
+            assert_eq!(r.read_page(3).unwrap(), &[0xAB; PS][..]);
+            r.rollback();
+            assert_eq!(r.read_page(3).unwrap(), &src[..]);
+        }
+
+        #[test]
+        fn overlay_serves_page0() {
+            let mut r = reader!();
+            let src = r.read_page_copy(0).unwrap();
+            let mut new = src.clone();
+            new[0x200] ^= 0xFF;
+            r.begin();
+            r.write_page(0, new.clone()).unwrap();
+            assert_eq!(r.read_page(0).unwrap(), &new[..]);
+            r.rollback();
+            assert_eq!(r.read_page(0).unwrap(), &src[..]);
+        }
+
+        #[test]
+        fn append_grows_page_count_and_file_size() {
+            let mut r = reader!();
+            let (n, size) = (r.page_count(), r.file_size());
+            r.begin();
+            assert_eq!(r.append_page(vec![7; PS]).unwrap(), n);
+            assert_eq!(r.page_count(), n + 1);
+            assert_eq!(r.file_size(), size + PS as u64);
+            assert_eq!(r.read_page(n).unwrap(), &[7; PS][..]);
+            assert!(matches!(
+                r.read_page(n + 1),
+                Err(FileError::PageOutOfRange { page, max_page }) if page == n + 1 && max_page == n
+            ));
+            assert!(r.dirty_pages().contains(&n));
+            r.commit();
+        }
+
+        #[test]
+        fn rollback_restores_dirty_bytes_and_appended_count() {
+            let mut r = reader!();
+            let (n, size) = (r.page_count(), r.file_size());
+            r.begin();
+            r.write_page(5, vec![1; PS]).unwrap();
+            r.commit();
+            r.begin();
+            r.write_page(5, vec![2; PS]).unwrap();
+            r.write_page(6, vec![3; PS]).unwrap();
+            let a = r.append_page(vec![4; PS]).unwrap();
+            r.write_page(a, vec![5; PS]).unwrap();
+            r.rollback();
+            assert_eq!(r.read_page(5).unwrap(), &[1; PS][..]);
+            assert_eq!(r.page_count(), n);
+            assert_eq!(r.file_size(), size);
+            assert!(r.read_page(a).is_err());
+            assert_eq!(r.dirty_pages(), BTreeSet::from([5]));
+            assert!(!r.in_scope());
+            // Page 6 fell back to the source, not to a stale cache.
+            let mut fresh = reader!();
+            assert_eq!(r.read_page(6).unwrap(), fresh.read_page(6).unwrap());
+        }
+
+        #[test]
+        fn nested_begin_joins_outer() {
+            let mut r = reader!();
+            r.begin();
+            r.write_page(3, vec![1; PS]).unwrap();
+            r.begin();
+            r.write_page(4, vec![2; PS]).unwrap();
+            r.commit();
+            // The inner commit keeps the scope open and its writes undoable.
+            assert!(r.in_scope());
+            r.rollback();
+            assert!(!r.in_scope());
+            assert!(r.dirty_pages().is_empty());
+            // A commit at the outermost level is final.
+            r.begin();
+            r.begin();
+            r.write_page(3, vec![9; PS]).unwrap();
+            r.commit();
+            r.commit();
+            r.rollback();
+            assert_eq!(r.read_page(3).unwrap(), &[9; PS][..]);
+        }
+
+        #[test]
+        fn write_outside_scope_refused() {
+            let mut r = reader!();
+            let n = r.page_count();
+            assert!(r.write_page(3, vec![1; PS]).is_err());
+            assert!(r.append_page(vec![1; PS]).is_err());
+            assert_eq!(r.page_count(), n);
+            assert!(r.dirty_pages().is_empty());
+        }
+
+        #[test]
+        fn writes_check_page_and_length() {
+            let mut r = reader!();
+            let n = r.page_count();
+            r.begin();
+            assert!(r.write_page(3, vec![1; PS - 1]).is_err());
+            assert!(r.append_page(vec![1; PS + 1]).is_err());
+            assert!(matches!(
+                r.write_page(n, vec![1; PS]),
+                Err(FileError::PageOutOfRange { .. })
+            ));
+            assert!(r.dirty_pages().is_empty());
+        }
+
+        #[test]
+        fn append_refuses_beyond_the_page_limit() {
+            let mut r = reader!();
+            r.begin();
+            // The overlay claims the file already has the most pages Access allows.
+            r.overlay.appended = MAX_PAGES - r.source_page_count();
+            assert_eq!(r.page_count(), MAX_PAGES);
+            assert!(r.append_page(vec![0; PS]).is_err());
+            r.rollback();
+        }
+
+        #[test]
+        fn max_pages_matches_fsck() {
+            let line = include_str!("write/fsck.rs")
+                .lines()
+                .find_map(|l| l.strip_prefix("const MAX_PAGES: u32 = "))
+                .expect("fsck.rs declares MAX_PAGES");
+            let value: u32 = line.trim_end_matches(';').replace('_', "").parse().unwrap();
+            assert_eq!(value, MAX_PAGES);
+        }
+
+        #[test]
+        fn injected_fault_fails_the_nth_write_and_rollback_recovers() {
+            let mut r = reader!();
+            let n = r.page_count();
+            r.begin();
+            r.overlay.fail_after = Some(1);
+            r.write_page(3, vec![1; PS]).unwrap();
+            assert!(r.append_page(vec![2; PS]).is_err());
+            r.rollback();
+            assert_eq!(r.page_count(), n);
+            assert!(r.dirty_pages().is_empty());
+        }
+
+        #[test]
+        fn raw_insert_is_served_and_dirty_but_not_undone() {
+            let mut r = reader!();
+            r.raw_overlay_insert(3, vec![6; PS]);
+            assert_eq!(r.read_page(3).unwrap(), &[6; PS][..]);
+            assert!(r.dirty_pages().contains(&3));
+            r.begin();
+            r.rollback();
+            assert!(r.dirty_pages().contains(&3));
+        }
+
+        #[test]
+        fn is_plain_for_a_plain_database() {
+            assert!(reader!().is_plain());
+        }
     }
 }
