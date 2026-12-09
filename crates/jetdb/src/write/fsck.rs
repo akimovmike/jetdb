@@ -16,6 +16,8 @@ use crate::file::{DbHeader, FileError, PageReader};
 use crate::format::{db_header, JetVersion, ObjectType};
 use crate::table::{read_table_def, TableDef};
 
+mod indexes;
+
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -70,6 +72,26 @@ pub enum FindingKind {
     LvalCycle,
     LvalMalformed,
     LvalLength,
+    // Indexes.
+    IndexRootUnchecked,
+    IndexLimit,
+    IndexPageMalformed,
+    IndexFreeSpace,
+    IndexPrefixCount,
+    IndexLevel,
+    IndexOrder,
+    IndexNodeEntry,
+    IndexLeafChain,
+    IndexChildPointer,
+    IndexPagesMismatch,
+    IndexUsageMapMissing,
+    IndexRowPointer,
+    IndexCardinality,
+    IndexCardinalityUnchecked,
+    IndexUnique,
+    IndexUniqueUnchecked,
+    IndexKeyMismatch,
+    IndexKeyUnchecked,
     // The report itself.
     TooManyFindings,
     NotSaveEligible,
@@ -94,6 +116,19 @@ pub struct FsckStats {
     pub data_pages: u32,
     pub live_rows: u64,
     pub stubs: u64,
+    /// Real indexes in the file.
+    pub indexes: u32,
+    /// Indexes whose tree was walked (the root is an index page).
+    pub indexes_walked: u32,
+    /// Indexes whose leaf keys were compared with the rows.
+    pub indexes_key_checked: u32,
+    /// Indexes with checkable keys but nothing to compare, because the table
+    /// has no row the index must hold (no rows, or every row skipped by an
+    /// index that ignores all-null rows).
+    pub indexes_verified_empty: u32,
+    /// Leaf entries read, and those whose key was compared with a row.
+    pub index_entries: u64,
+    pub index_entries_key_checked: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +147,9 @@ pub(super) struct Defect {
     pub kind: FindingKind,
     pub detail: String,
 }
+
+/// The `(page, row, cells)` of decoded rows.
+type CatalogRows = Vec<(u32, u16, Vec<Cell>)>;
 
 const MAX_FINDINGS: usize = 10_000;
 /// Access refuses files over 2 GiB; a bigger claim is refused before any
@@ -211,6 +249,8 @@ struct TableInfo {
     owned: Option<UsageMap>,
     /// The long-value pages of each memo / OLE column, by column number.
     lval_pages: BTreeMap<u16, BTreeSet<u32>>,
+    /// The pages of the usage map of each real index, by index number.
+    index_pages: BTreeMap<usize, BTreeSet<u32>>,
 }
 
 struct Checker<'a> {
@@ -227,6 +267,8 @@ struct Checker<'a> {
     /// maps they hold (0 for the global map).
     hosts: BTreeMap<u32, BTreeSet<u32>>,
     names: BTreeMap<u32, String>,
+    /// Index pages entered by the tree walks so far.
+    walked: BTreeSet<u32>,
     map_serial: u32,
     object_pages: BTreeMap<String, BTreeSet<u32>>,
     stats: FsckStats,
@@ -286,6 +328,7 @@ pub fn fsck(reader: &mut PageReader) -> Result<FsckReport, FileError> {
         roles: BTreeMap::new(),
         hosts: BTreeMap::new(),
         names: BTreeMap::new(),
+        walked: BTreeSet::new(),
         map_serial: 0,
         object_pages: BTreeMap::new(),
         stats: FsckStats {
@@ -575,7 +618,8 @@ impl Checker<'_> {
     fn run_tables(&mut self) {
         self.analyze_table("MSysObjects", CATALOG_PAGE);
         let catalog = Rc::clone(&self.tables[0]);
-        let rows = self.walk_rows(&catalog, true);
+        let (rows, live) = self.walk_rows(&catalog, true);
+        self.check_indexes(&catalog, live);
         let seeds = self.catalog_tables(&catalog, &rows);
         let mut seen = BTreeSet::from([CATALOG_PAGE]);
         for (name, page) in seeds {
@@ -640,6 +684,7 @@ impl Checker<'_> {
             def: None,
             owned: None,
             lval_pages: BTreeMap::new(),
+            index_pages: BTreeMap::new(),
         };
         match tdef_raw::parse(&mut self.pc, page) {
             Ok(raw) => t.raw = Some(raw),
@@ -736,6 +781,13 @@ impl Checker<'_> {
         }
         for (i, idx) in raw.real_idxs.iter().enumerate() {
             if idx.usage_map == 0 {
+                self.add(
+                    Severity::Error,
+                    FindingKind::IndexUsageMapMissing,
+                    Some(&t.name),
+                    Some(idx.root),
+                    format!("index {i} has no usage map pointer"),
+                );
                 continue;
             }
             let what = format!("usage map of index {i}");
@@ -744,6 +796,7 @@ impl Checker<'_> {
                 for &p in &m.pages {
                     self.add_role(p, table, RoleKind::Index(i));
                 }
+                t.index_pages.insert(i, m.pages.clone());
                 if !m.pages.contains(&idx.root) {
                     self.add(
                         Severity::Error,
@@ -953,14 +1006,16 @@ impl Checker<'_> {
 
     fn walk_all_rows(&mut self) {
         for t in self.tables.clone().iter().skip(1) {
-            self.walk_rows(t, false);
+            let (_, live) = self.walk_rows(t, false);
+            self.check_indexes(t, live);
         }
     }
 
     /// Walk the rows of the table with the strict slot model: stubs and
     /// their targets, then a strict decode of every live row. Gives the
-    /// decoded rows when `collect` is set.
-    fn walk_rows(&mut self, t: &Rc<TableInfo>, collect: bool) -> Vec<(u32, u16, Vec<Cell>)> {
+    /// decoded rows when `collect` is set, and the number of live rows
+    /// (`None` when the rows could not be walked).
+    fn walk_rows(&mut self, t: &Rc<TableInfo>, collect: bool) -> (CatalogRows, Option<u64>) {
         let mut out = Vec::new();
         let (Some(def), Some(owned)) = (&t.def, &t.owned) else {
             self.add(
@@ -970,7 +1025,7 @@ impl Checker<'_> {
                 Some(t.page),
                 "the table model or its owned map is unreadable, rows not checked",
             );
-            return out;
+            return (out, None);
         };
         let mut stubs = Vec::new();
         let mut targets = BTreeSet::new();
@@ -1083,7 +1138,7 @@ impl Checker<'_> {
             }
         }
         self.stats.live_rows += live;
-        out
+        (out, Some(live))
     }
 
     fn decode_row(

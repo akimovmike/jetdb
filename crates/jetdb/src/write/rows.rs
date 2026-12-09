@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fsck::{Defect, FindingKind};
+use super::keys::Raw;
 use super::lval;
 use super::pages::Pages;
 use crate::encoding::{self, TextEncoding};
@@ -171,6 +172,56 @@ pub(super) fn decode(
         cells.push(cell);
     }
     Ok(cells)
+}
+
+/// The raw content of the fixed-size `cols` of the live row `row`, for key
+/// encoding. A boolean is its null-mask bit. A numeric column that a file
+/// stores as a variable column is read from its variable data.
+pub(super) fn key_columns<'r>(
+    row: &'r [u8],
+    has_var_cols: bool,
+    cols: &[&ColumnDef],
+) -> Result<Vec<Raw<'r>>, Defect> {
+    let cracked = crack(row, has_var_cols)?;
+    let mut out = Vec::with_capacity(cols.len());
+    for col in cols {
+        let present = cracked.present(col.col_num);
+        out.push(if col.col_type == ColumnType::Boolean {
+            Raw::Boolean(present)
+        } else if !present {
+            Raw::Null
+        } else if col.is_fixed {
+            let start = 2 + usize::from(col.fixed_offset);
+            let end = start + fixed_len(col);
+            if end > cracked.fixed_end {
+                return Err(bad(format!(
+                    "fixed column {} needs bytes {start}..{end}, the fixed data ends at {}",
+                    col.name, cracked.fixed_end
+                )));
+            }
+            Raw::Bytes(&row[start..end])
+        } else {
+            let k = usize::from(col.var_col_num);
+            if k + 1 >= cracked.var_offsets.len() {
+                return Err(bad(format!(
+                    "variable column {} has no offset entry",
+                    col.name
+                )));
+            }
+            Raw::Bytes(&row[cracked.var_offsets[k]..cracked.var_offsets[k + 1]])
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the null mask of `row` marks each of the columns `col_nums` absent.
+pub(super) fn null_columns(
+    row: &[u8],
+    has_var_cols: bool,
+    col_nums: &[u16],
+) -> Result<Vec<bool>, Defect> {
+    let cracked = crack(row, has_var_cols)?;
+    Ok(col_nums.iter().map(|&c| !cracked.present(c)).collect())
 }
 
 fn fixed_cell(cracked: &Cracked, col: &ColumnDef) -> Result<Cell, Defect> {

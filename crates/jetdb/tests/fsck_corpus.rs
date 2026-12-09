@@ -104,6 +104,8 @@ fn fsck_matches_baseline() {
     let mut skipped = Vec::new();
     let mut opened: BTreeSet<String> = BTreeSet::new();
     let mut dump = String::new();
+    let mut coverage: BTreeMap<&str, [u64; 7]> = BTreeMap::new();
+    let mut unchecked_indexes: BTreeMap<(String, String), usize> = BTreeMap::new();
     for path in &files {
         let rel = path
             .strip_prefix(&root)
@@ -124,7 +126,38 @@ fn fsck_matches_baseline() {
         *cohorts.entry(name).or_default() += 1;
         opened.insert(rel.clone());
         let report = fsck(&mut reader).unwrap_or_else(|e| panic!("{rel}: fsck failed: {e}"));
+        let st = &report.stats;
+        let c = coverage.entry(name).or_default();
+        for (slot, n) in c.iter_mut().zip([
+            u64::from(st.indexes),
+            u64::from(st.indexes_walked),
+            u64::from(st.indexes_key_checked),
+            u64::from(st.indexes_verified_empty),
+            st.index_entries,
+            st.index_entries_key_checked,
+            1,
+        ]) {
+            *slot += n;
+        }
         for f in &report.findings {
+            if f.severity == Severity::Unchecked && format!("{:?}", f.kind).starts_with("Index") {
+                // The reason is the part of the detail after "index N: ".
+                let reason = f.detail.split_once(": ").map_or(&f.detail[..], |x| x.1);
+                let reason = if reason.starts_with("the index ignores nulls") {
+                    "cardinality of an index that ignores nulls".to_string()
+                } else if reason.starts_with("keys are not checked") {
+                    reason.to_string()
+                } else {
+                    reason
+                        .split(|c: char| c.is_ascii_digit())
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                };
+                *unchecked_indexes
+                    .entry((name.to_string(), format!("{:?}: {reason}", f.kind)))
+                    .or_default() += 1;
+            }
             let sev = severity_name(f.severity);
             *by_kind.entry(format!("{sev} {:?}", f.kind)).or_default() += 1;
             writeln!(
@@ -151,6 +184,14 @@ fn fsck_matches_baseline() {
     println!("fsck corpus: {cohorts:?}, skipped {}", skipped.len());
     for s in &skipped {
         println!("  skipped {s}");
+    }
+    println!("  index coverage per cohort: indexes, walked, keys compared, verified empty, entries, entries compared, files");
+    for (name, c) in &coverage {
+        println!("    {name}: {c:?}");
+    }
+    println!("  unchecked index findings per cohort:");
+    for ((cohort, what), n) in &unchecked_indexes {
+        println!("    {cohort:9} {n:5} {what}");
     }
     for (k, n) in &by_kind {
         println!("  {n:6} {k}");

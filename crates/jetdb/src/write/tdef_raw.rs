@@ -34,6 +34,8 @@ pub(super) struct RawRealIdx {
     pub cols: Vec<(u16, u8)>,
     pub usage_map: u32,
     pub root: u32,
+    /// The flag byte: 0x01 unique, 0x02 nulls are not indexed.
+    pub flags: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +151,7 @@ pub(super) fn parse(pc: &mut Pages, tdef_page: u32) -> Result<RawTdef, String> {
             cols,
             usage_map: u32_at(sec, 34),
             root: u32_at(sec, 38),
+            flags: sec[46],
         });
     }
 

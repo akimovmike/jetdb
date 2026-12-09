@@ -9,46 +9,66 @@ use super::*;
 use crate::file::{DbHeader, PageReader};
 use crate::format::db_header;
 
-const PS: usize = 4096;
+pub(super) const PS: usize = 4096;
 /// A small fixture with two moved rows (stubs) and long values.
 const OVERFLOW: &str = "V2000/overflowTestV2000.mdb";
 /// A small fixture with deleted rows and many live rows in a user table.
 const DELETED: &str = "V2000/delTestV2000.mdb";
-const E: Severity = Severity::Error;
+pub(super) const E: Severity = Severity::Error;
 
-fn load(name: &str) -> Vec<u8> {
+pub(super) fn load(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata")
         .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn reader(bytes: Vec<u8>) -> PageReader {
+pub(super) fn reader(bytes: Vec<u8>) -> PageReader {
     PageReader::open_reader(Cursor::new(bytes)).expect("open")
 }
 
-fn run(bytes: &[u8]) -> FsckReport {
+/// The report with the Unchecked notes about indexes left out: a clean
+/// fixture carries them and its corrupted copies do too, so the PC-1 teeth
+/// compare without them. The PC-2 teeth that need them use `run_all`.
+pub(super) fn strip(mut rep: FsckReport) -> FsckReport {
+    rep.findings.retain(|f| {
+        !(f.severity == Severity::Unchecked
+            && matches!(
+                f.kind,
+                FindingKind::IndexKeyUnchecked
+                    | FindingKind::IndexCardinalityUnchecked
+                    | FindingKind::IndexRootUnchecked
+            ))
+    });
+    rep
+}
+
+pub(super) fn run_all(bytes: &[u8]) -> FsckReport {
     fsck(&mut reader(bytes.to_vec())).expect("fsck")
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
+pub(super) fn run(bytes: &[u8]) -> FsckReport {
+    strip(run_all(bytes))
+}
+
+pub(super) fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-fn put_u16(b: &mut [u8], o: usize, v: u16) {
+pub(super) fn put_u16(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_u32(b: &mut [u8], o: usize, v: u32) {
+pub(super) fn put_u32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 /// Absolute byte range of row `row` of data page `page`.
-fn row_range(b: &[u8], page: u32, row: u16) -> (usize, usize) {
+pub(super) fn row_range(b: &[u8], page: u32, row: u16) -> (usize, usize) {
     let base = page as usize * PS;
     let start = base + usize::from(u16_at(b, base + 14 + 2 * usize::from(row)) & 0x1FFF);
     let end = if row == 0 {
@@ -73,7 +93,7 @@ fn is_lval_page(b: &[u8], page: u32) -> bool {
 
 /// The data pages of `object`: those that carry its tdef page as owner (the
 /// LVAL pages and the pages that merely host a usage-map row do not).
-fn data_pages(b: &[u8], rep: &FsckReport, object: &str) -> Vec<u32> {
+pub(super) fn data_pages(b: &[u8], rep: &FsckReport, object: &str) -> Vec<u32> {
     let tdef = tdef_page(b, rep, object);
     rep.object_pages[object]
         .iter()
@@ -82,7 +102,7 @@ fn data_pages(b: &[u8], rep: &FsckReport, object: &str) -> Vec<u32> {
         .collect()
 }
 
-fn tdef_page(b: &[u8], rep: &FsckReport, object: &str) -> u32 {
+pub(super) fn tdef_page(b: &[u8], rep: &FsckReport, object: &str) -> u32 {
     *rep.object_pages[object]
         .iter()
         .find(|&&p| b[p as usize * PS] == 2)
@@ -103,18 +123,18 @@ fn stubs(b: &[u8], rep: &FsckReport, object: &str) -> Vec<(u32, u16)> {
 }
 
 /// The `(severity, kind)` pairs of a report.
-fn kinds(rep: &FsckReport) -> BTreeSet<(Severity, FindingKind)> {
+pub(super) fn kinds(rep: &FsckReport) -> BTreeSet<(Severity, FindingKind)> {
     rep.findings.iter().map(|f| (f.severity, f.kind)).collect()
 }
 
 #[track_caller]
-fn assert_kinds(rep: &FsckReport, expected: &[(Severity, FindingKind)]) {
+pub(super) fn assert_kinds(rep: &FsckReport, expected: &[(Severity, FindingKind)]) {
     let want: BTreeSet<_> = expected.iter().copied().collect();
     assert_eq!(kinds(rep), want, "findings: {:#?}", rep.findings);
 }
 
 #[track_caller]
-fn assert_clean(b: &[u8]) -> FsckReport {
+pub(super) fn assert_clean(b: &[u8]) -> FsckReport {
     let rep = run(b);
     assert!(rep.findings.is_empty(), "baseline: {:#?}", rep.findings);
     assert!(rep.save_eligible);
@@ -176,11 +196,16 @@ fn row_offset_overlap() {
         "{:#?}",
         rep.findings
     );
-    // The overlap makes the rows of the page undecodable too; nothing else.
+    // The overlap makes the rows of the page undecodable too, and the index
+    // entries that name them point at rows with a broken offset; nothing else.
     assert!(
         rep.findings.iter().all(|f| matches!(
             f.kind,
-            FindingKind::RowOffsetInvalid | FindingKind::RowDecode | FindingKind::RowCountMismatch
+            FindingKind::RowOffsetInvalid
+                | FindingKind::RowDecode
+                | FindingKind::RowCountMismatch
+                | FindingKind::IndexRowPointer
+                | FindingKind::IndexCardinality
         )),
         "{:#?}",
         rep.findings
@@ -541,7 +566,7 @@ fn file_over_2_gib_is_refused_before_anything_is_sized_by_it() {
     let head = load(DELETED);
     let len = (1u64 << 31) + 4096;
     let mut r = PageReader::open_reader(Sparse { head, len, pos: 0 }).expect("open");
-    let rep = fsck(&mut r).expect("fsck");
+    let rep = strip(fsck(&mut r).expect("fsck"));
     assert_kinds(&rep, &[(E, FindingKind::FileTooLarge)]);
     assert!(!rep.save_eligible);
 }
@@ -599,7 +624,7 @@ fn flip_sweep() {
         let mut b = original.clone();
         b[pos] ^= mask;
         let clean = match PageReader::open_reader(Cursor::new(b.clone())) {
-            Ok(mut r) => fsck(&mut r).is_ok_and(|rep| rep.findings.is_empty()),
+            Ok(mut r) => fsck(&mut r).is_ok_and(|rep| strip(rep).findings.is_empty()),
             Err(_) => false,
         };
         if !clean {

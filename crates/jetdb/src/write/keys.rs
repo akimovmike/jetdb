@@ -1,0 +1,268 @@
+//! Index keys of the fixed-size column types, encoded from the raw bytes a
+//! row stores (never from a decoded `Value`, so the checker and the later
+//! writer agree on every byte). Format: docs/write-format-notes.md, "Index
+//! key encoding — non-text".
+
+use crate::format::ColumnType;
+
+/// The column types whose keys are encoded here. Text, GUID, binary, decimal
+/// and extended date-time keys are not, and the checker reports them as
+/// unchecked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyType {
+    Byte,
+    Int,
+    Long,
+    Money,
+    BigInt,
+    Float,
+    Double,
+    Timestamp,
+    Boolean,
+}
+
+impl KeyType {
+    pub fn of(ty: &ColumnType) -> Option<Self> {
+        Some(match ty {
+            ColumnType::Byte => Self::Byte,
+            ColumnType::Int => Self::Int,
+            ColumnType::Long => Self::Long,
+            ColumnType::Money => Self::Money,
+            ColumnType::BigInt => Self::BigInt,
+            ColumnType::Float => Self::Float,
+            ColumnType::Double => Self::Double,
+            ColumnType::Timestamp => Self::Timestamp,
+            ColumnType::Boolean => Self::Boolean,
+            _ => return None,
+        })
+    }
+
+    /// Bytes of the value in a row; a boolean lives in the null mask.
+    pub fn size(self) -> usize {
+        match self {
+            Self::Boolean => 0,
+            Self::Byte => 1,
+            Self::Int => 2,
+            Self::Long | Self::Float => 4,
+            Self::Money | Self::BigInt | Self::Double | Self::Timestamp => 8,
+        }
+    }
+}
+
+/// One column of an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyColumn {
+    pub ty: KeyType,
+    pub ascending: bool,
+}
+
+/// The raw content of one column of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Raw<'a> {
+    Null,
+    /// A boolean, which a row keeps as a bit of the null mask.
+    Boolean(bool),
+    /// The little-endian bytes as stored in the row.
+    Bytes(&'a [u8]),
+}
+
+const ASC_NOT_NULL: u8 = 0x7F;
+const ASC_NULL: u8 = 0x00;
+const DESC_NOT_NULL: u8 = 0x80;
+const DESC_NULL: u8 = 0xFF;
+const ASC_TRUE: u8 = 0x00;
+const ASC_FALSE: u8 = 0xFF;
+
+/// Append the key of one column to `out`.
+fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), String> {
+    let (not_null, null) = if col.ascending {
+        (ASC_NOT_NULL, ASC_NULL)
+    } else {
+        (DESC_NOT_NULL, DESC_NULL)
+    };
+    let value = match (raw, col.ty) {
+        (Raw::Null, _) => {
+            out.push(null);
+            return Ok(());
+        }
+        (Raw::Boolean(v), KeyType::Boolean) => vec![if v { ASC_TRUE } else { ASC_FALSE }],
+        (Raw::Bytes(b), ty) if ty != KeyType::Boolean => {
+            if b.len() != ty.size() {
+                return Err(format!(
+                    "{ty:?} value is {} bytes, expected {}",
+                    b.len(),
+                    ty.size()
+                ));
+            }
+            let mut v: Vec<u8> = b.iter().rev().copied().collect();
+            match ty {
+                KeyType::Int | KeyType::Long | KeyType::Money | KeyType::BigInt => v[0] ^= 0x80,
+                KeyType::Float | KeyType::Double | KeyType::Timestamp => {
+                    if v[0] & 0x80 == 0 {
+                        v[0] ^= 0x80;
+                    } else {
+                        v.iter_mut().for_each(|x| *x = !*x);
+                    }
+                }
+                _ => {}
+            }
+            v
+        }
+        (raw, ty) => return Err(format!("{raw:?} is not a value of a {ty:?} column")),
+    };
+    out.push(not_null);
+    if col.ascending {
+        out.extend_from_slice(&value);
+    } else {
+        out.extend(value.iter().map(|b| !b));
+    }
+    Ok(())
+}
+
+/// The key bytes of a row: one `(flag, value)` group per column.
+pub(super) fn encode(cols: &[KeyColumn], values: &[Raw]) -> Result<Vec<u8>, String> {
+    if cols.len() != values.len() {
+        return Err(format!(
+            "{} values for an index of {} columns",
+            values.len(),
+            cols.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for (&col, &raw) in cols.iter().zip(values) {
+        encode_column(&mut out, col, raw)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn col(ty: KeyType, ascending: bool) -> KeyColumn {
+        KeyColumn { ty, ascending }
+    }
+
+    fn one(ty: KeyType, ascending: bool, raw: Raw) -> Vec<u8> {
+        encode(&[col(ty, ascending)], &[raw]).expect("encode")
+    }
+
+    #[test]
+    fn integers_flip_the_sign_bit() {
+        let k = |v: i32| one(KeyType::Long, true, Raw::Bytes(&v.to_le_bytes()));
+        assert_eq!(k(0), [0x7F, 0x80, 0, 0, 0]);
+        assert_eq!(k(-1), [0x7F, 0x7F, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(k(i32::MIN), [0x7F, 0, 0, 0, 0]);
+        assert!(k(-5) < k(-4) && k(-1) < k(0) && k(0) < k(1));
+        assert_eq!(
+            one(KeyType::Int, true, Raw::Bytes(&300i16.to_le_bytes())),
+            [0x7F, 0x81, 0x2C]
+        );
+        assert_eq!(one(KeyType::Byte, true, Raw::Bytes(&[200])), [0x7F, 200]);
+        assert_eq!(
+            one(KeyType::Money, true, Raw::Bytes(&(-1i64).to_le_bytes())),
+            [0x7F, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn floats_follow_the_sign_rule() {
+        let k = |v: f64| one(KeyType::Double, true, Raw::Bytes(&v.to_le_bytes()));
+        assert_eq!(k(1.0), [0x7F, 0xBF, 0xF0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k(-1.0),
+            [0x7F, 0x40, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        // Zero keeps the sign it has in the row: -0.0 sorts below +0.0.
+        assert_eq!(k(0.0), [0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k(-0.0),
+            [0x7F, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        assert!(k(-0.0) < k(0.0) && k(-2.5) < k(-1.5) && k(1.5) < k(2.5));
+        // A NaN is keyed by its bits; the sign rule applies as for any value.
+        let nan = f64::from_bits(0x7FF8_0000_0000_0000);
+        assert_eq!(k(nan), [0x7F, 0xFF, 0xF8, 0, 0, 0, 0, 0, 0]);
+        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0000);
+        assert_eq!(
+            k(neg_nan),
+            [0x7F, 0x00, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        let s = one(KeyType::Float, true, Raw::Bytes(&(-1.0f32).to_le_bytes()));
+        assert_eq!(s, [0x7F, 0x40, 0x7F, 0xFF, 0xFF]);
+        assert_eq!(
+            one(KeyType::Timestamp, true, Raw::Bytes(&2.0f64.to_le_bytes())),
+            [0x7F, 0xC0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn nulls_are_a_flag_only() {
+        assert_eq!(one(KeyType::Long, true, Raw::Null), [0x00]);
+        assert_eq!(one(KeyType::Long, false, Raw::Null), [0xFF]);
+        assert_eq!(one(KeyType::Boolean, true, Raw::Null), [0x00]);
+    }
+
+    #[test]
+    fn descending_inverts_the_value_and_the_flags() {
+        assert_eq!(
+            one(KeyType::Long, false, Raw::Bytes(&1i32.to_le_bytes())),
+            [0x80, 0x7F, 0xFF, 0xFF, 0xFE]
+        );
+        let k = |v: f64| one(KeyType::Double, false, Raw::Bytes(&v.to_le_bytes()));
+        let asc = |v: f64| one(KeyType::Double, true, Raw::Bytes(&v.to_le_bytes()));
+        for v in [-3.5, -0.0, 0.0, 7.25] {
+            let inverted: Vec<u8> = asc(v)[1..].iter().map(|b| !b).collect();
+            assert_eq!(k(v)[0], 0x80);
+            assert_eq!(k(v)[1..], inverted[..]);
+        }
+        assert!(k(1.0) > k(2.0));
+    }
+
+    #[test]
+    fn booleans_come_from_the_null_mask() {
+        assert_eq!(
+            one(KeyType::Boolean, true, Raw::Boolean(true)),
+            [0x7F, 0x00]
+        );
+        assert_eq!(
+            one(KeyType::Boolean, true, Raw::Boolean(false)),
+            [0x7F, 0xFF]
+        );
+        assert_eq!(
+            one(KeyType::Boolean, false, Raw::Boolean(true)),
+            [0x80, 0xFF]
+        );
+        assert_eq!(
+            one(KeyType::Boolean, false, Raw::Boolean(false)),
+            [0x80, 0x00]
+        );
+    }
+
+    #[test]
+    fn columns_are_concatenated_with_their_own_order() {
+        let cols = [
+            col(KeyType::Byte, true),
+            col(KeyType::Int, false),
+            col(KeyType::Long, true),
+        ];
+        let key = encode(
+            &cols,
+            &[
+                Raw::Bytes(&[9]),
+                Raw::Null,
+                Raw::Bytes(&(-2i32).to_le_bytes()),
+            ],
+        )
+        .expect("encode");
+        assert_eq!(key, [0x7F, 9, 0xFF, 0x7F, 0x7F, 0xFF, 0xFF, 0xFE]);
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_size_or_kind_is_refused() {
+        assert!(encode(&[col(KeyType::Long, true)], &[Raw::Bytes(&[1, 2])]).is_err());
+        assert!(encode(&[col(KeyType::Long, true)], &[Raw::Boolean(true)]).is_err());
+        assert!(encode(&[col(KeyType::Boolean, true)], &[Raw::Bytes(&[0])]).is_err());
+        assert!(encode(&[col(KeyType::Long, true)], &[]).is_err());
+    }
+}
