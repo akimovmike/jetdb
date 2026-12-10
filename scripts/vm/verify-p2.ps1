@@ -76,7 +76,11 @@ function RenderField($fld, [string] $type) {
     { $_ -in 'Byte', 'Int', 'Long' } { return ([int64]$v).ToString($inv) }
     { $_ -in 'Single', 'Double' } { return '~' + ([double]$v).ToString('R', $inv) }
     { $_ -in 'Currency', 'Decimal' } { return ([decimal]$v).ToString('0.####', $inv) }
-    'Date' { return ([DateTime]$v).ToString('yyyy-MM-dd HH:mm:ss', $inv) }
+    'Date' {                                         # as value_text: midnight is the date alone
+      $d = [DateTime]$v
+      if ($d.TimeOfDay.Ticks -eq 0) { return $d.ToString('yyyy-MM-dd', $inv) }
+      return $d.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    }
     'Guid' {
       if ($v -is [byte[]]) { return (New-Object Guid (, $v)).ToString('B').ToUpper() }
       $g = ([string]$v).ToUpper()

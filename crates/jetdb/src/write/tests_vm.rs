@@ -724,6 +724,36 @@ fn emit_p2_vm_outputs() {
         files.push(o.finish(&out));
     }
 
+    let table1 = root.join("../../testdata/V2010/testV2010.accdb");
+    if table1.exists() {
+        // Table1: primary key on Text A, a second index on Text B; every
+        // other column is set, none of them in an index.
+        let t = "Table1";
+        let mut o = P2Out::open(
+            &table1,
+            "ace14-table1.accdb",
+            &[(t, "A", Some("PrimaryKey"))],
+        );
+        let set = [
+            ("C", o.val(t, "C", "255")),
+            ("D", o.val(t, "D", "-32768")),
+            ("E", o.val(t, "E", "-7")),
+            ("F", Value::Double(-0.125)),
+            ("G", o.val(t, "G", "2026-12-10 18:30:00")),
+            ("H", o.val(t, "H", "-12.3456")),
+            ("I", Value::Bool(true)),
+        ];
+        o.update(t, "a", &set);
+        o.update(t, "abcdefg", &[("E", Value::Long(1))]);
+        o.touch(t, "abcdefg", "H", o.val(t, "H", "9.75"));
+        files.push(o.finish(&out));
+    } else {
+        println!(
+            "skipping ace14-table1.accdb: {} not found",
+            table1.display()
+        );
+    }
+
     for (fixture, name) in [
         ("p2-jet4.mdb", "jet4-grow.mdb"),
         ("p2-ace14.accdb", "ace14-grow.accdb"),
