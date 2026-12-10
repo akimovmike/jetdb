@@ -1,3 +1,5 @@
+#[cfg(feature = "write")]
+mod edit;
 mod export;
 mod form;
 mod macro_cmd;
@@ -53,6 +55,9 @@ enum Commands {
     Schema(SchemaArgs),
     /// Export table data as CSV
     Export(export::ExportArgs),
+    /// Insert, update or delete rows, writing a new database file
+    #[cfg(feature = "write")]
+    Edit(edit::EditArgs),
     /// Manage saved queries (list / show)
     Queries(query::QueryArgs),
     /// Show object properties (LvProp)
@@ -146,6 +151,50 @@ impl From<jetdb::FileError> for CliError {
             e => Self::Message(e.to_string()),
         }
     }
+}
+
+#[cfg(feature = "write")]
+impl From<jetdb::write::WriteError> for CliError {
+    fn from(e: jetdb::write::WriteError) -> Self {
+        match e {
+            jetdb::write::WriteError::Refused(findings) => {
+                Self::Message(refusal_message(&findings))
+            }
+            jetdb::write::WriteError::File(e) => e.into(),
+            e => Self::Message(e.to_string()),
+        }
+    }
+}
+
+/// How many findings of a refused save the message lists.
+#[cfg(feature = "write")]
+const REFUSAL_LISTED: usize = 5;
+
+/// The message of a refused save: the count, then the first findings as
+/// `kind object page: detail`.
+#[cfg(feature = "write")]
+fn refusal_message(findings: &[jetdb::write::Finding]) -> String {
+    let mut message = format!(
+        "the output failed the save gate: {} finding(s); nothing written",
+        findings.len()
+    );
+    for f in findings.iter().take(REFUSAL_LISTED) {
+        message.push_str(&format!("\n  {:?}", f.kind));
+        if let Some(object) = &f.object {
+            message.push_str(&format!(" {object}"));
+        }
+        if let Some(page) = f.page {
+            message.push_str(&format!(" {page}"));
+        }
+        message.push_str(&format!(": {}", f.detail));
+    }
+    if findings.len() > REFUSAL_LISTED {
+        message.push_str(&format!(
+            "\n  ... and {} more",
+            findings.len() - REFUSAL_LISTED
+        ));
+    }
+    message
 }
 
 /// The exit code of a subcommand that gave `result`, after writing its error.
@@ -616,6 +665,8 @@ fn main() -> ExitCode {
         Commands::Tables(args) => cmd_tables(args, password.as_deref()),
         Commands::Schema(args) => cmd_schema(args, password.as_deref()),
         Commands::Export(args) => export::cmd_export(args, password.as_deref()),
+        #[cfg(feature = "write")]
+        Commands::Edit(args) => edit::cmd_edit(args, password.as_deref()),
         Commands::Queries(args) => query::cmd_queries(args, password.as_deref()),
         Commands::Prop(args) => prop::cmd_prop(args, password.as_deref()),
         Commands::Vba(args) => vba::cmd_vba(args, password.as_deref()),
@@ -665,6 +716,29 @@ Details: https://github.com/dominion525/agent-skills"
 mod tests {
     use super::*;
     use jetdb::format::catalog_flags;
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn refusal_message_lists_five_findings_as_kind_object_page_detail() {
+        use jetdb::write::{Finding, FindingKind, Severity};
+        let finding = |i: u32| Finding {
+            severity: Severity::Error,
+            kind: FindingKind::RowCountMismatch,
+            object: Some(format!("t{i}")),
+            page: i.is_multiple_of(2).then_some(i),
+            index: None,
+            detail: format!("d{i}"),
+        };
+        let findings: Vec<Finding> = (0..7).map(finding).collect();
+        let message = refusal_message(&findings);
+        let lines: Vec<&str> = message.lines().collect();
+        assert!(lines[0].contains("7 finding(s)"), "{message}");
+        assert_eq!(lines[1], "  RowCountMismatch t0 0: d0");
+        assert_eq!(lines[2], "  RowCountMismatch t1: d1");
+        assert_eq!(lines[5], "  RowCountMismatch t4 4: d4");
+        assert_eq!(lines[6], "  ... and 2 more");
+        assert_eq!(lines.len(), 7, "{message}");
+    }
 
     // -- tables helpers -------------------------------------------------------
 
