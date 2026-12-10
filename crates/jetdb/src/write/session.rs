@@ -1,18 +1,25 @@
 //! The write session: the page overlay of a database and its output.
 
 use std::collections::BTreeSet;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::Cursor;
+#[cfg(any(unix, windows, test))]
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(any(unix, windows))]
 use std::path::{Path, PathBuf};
 
+#[cfg(any(unix, windows, test))]
 use sha2::{Digest, Sha256};
 
-use super::caps;
 use super::fsck::{fsck, gate, FsckReport};
-use super::WriteError;
-use crate::file::{mask_header, FileError, PageReader, MAX_PAGES};
+use super::pages::Pages;
+use super::{caps, tdef_raw, umap, WriteError};
+use crate::catalog::{find_table, read_catalog};
+#[cfg(any(unix, windows, test))]
+use crate::file::MAX_PAGES;
+use crate::file::{mask_header, FileError, PageReader};
 
 /// The most bytes a database can have (2 GiB).
+#[cfg(any(unix, windows, test))]
 const MAX_BYTES: u64 = MAX_PAGES as u64 * 4096;
 
 /// Where a session's bytes came from, to tell the source file from a
@@ -32,10 +39,6 @@ struct SourceId {
 /// the changes staged over it. The source is never modified, and edits made
 /// to it after the session opened do not reach the output.
 pub struct WriteSession {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its first reader is the allocator of phase P1")
-    )]
     reader: PageReader,
     #[cfg(any(unix, windows))]
     #[cfg_attr(
@@ -144,6 +147,139 @@ impl WriteSession {
             source_report,
         })
     }
+
+    /// Run `f` as one all-or-nothing step: if it fails, every page it wrote
+    /// or appended is restored. A panic leaves the scope open, so a save
+    /// refuses afterwards.
+    pub(crate) fn staged<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, WriteError>,
+    ) -> Result<T, WriteError> {
+        self.reader.begin();
+        match f(self) {
+            Ok(v) => {
+                self.reader.commit();
+                Ok(v)
+            }
+            Err(e) => {
+                self.reader.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Append `content` as a new page, mark it allocated in the global map and
+    /// add it to each usage map (by `pg_row`), as one staged step. Pages are
+    /// only ever appended, never reused, so no allocator state exists besides
+    /// the pages themselves.
+    pub(crate) fn alloc_page(&mut self, content: Vec<u8>, maps: &[u32]) -> Result<u32, WriteError> {
+        self.staged(|s| {
+            let n = s.reader.append_page(content)?;
+            s.clear_global(n)?;
+            for &map in maps {
+                s.map_add(map, n)?;
+            }
+            Ok(n)
+        })
+    }
+
+    /// Give `table` a new empty data page, in its owned-pages map and, when it
+    /// has one, its free-space map. Returns the page number.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its first caller is the row insert of phase P2")
+    )]
+    pub(crate) fn append_empty_data_page(&mut self, table: &str) -> Result<u32, WriteError> {
+        let tdef = find_table(&read_catalog(&mut self.reader)?, table)?.table_page;
+        let raw = tdef_raw::parse(&mut Pages::new(&mut self.reader), tdef)
+            .map_err(|e| WriteError::Unsupported(format!("table {table}: {e}")))?;
+        if raw.owned_map == 0 {
+            return Err(WriteError::Unsupported(format!(
+                "table {table} has no owned-pages map"
+            )));
+        }
+        let mut maps = vec![raw.owned_map];
+        if raw.free_map != 0 {
+            maps.push(raw.free_map);
+        }
+        let size = self.reader.format().page_size;
+        let mut page = vec![0u8; size];
+        page[0] = 0x01;
+        page[1] = 0x01;
+        page[2..4].copy_from_slice(&((size - 14) as u16).to_le_bytes());
+        page[4..8].copy_from_slice(&tdef.to_le_bytes());
+        self.alloc_page(page, &maps)
+    }
+
+    /// A copy of the data page holding the map row `pg_row`, and the byte
+    /// range of the row in it.
+    fn map_row(&mut self, pg_row: u32) -> Result<(u32, Vec<u8>, usize, usize), WriteError> {
+        let host = pg_row >> 8;
+        let page = self.reader.read_page_copy(host)?;
+        let (start, end) = umap::row_span(&page, (pg_row & 0xFF) as usize)?;
+        Ok((host, page, start, end))
+    }
+
+    /// Mark page `n` allocated in the global map (page 1, row 0).
+    fn clear_global(&mut self, n: u32) -> Result<(), WriteError> {
+        let (host, mut page, start, end) = self.map_row(1 << 8)?;
+        if page[start] != 0 {
+            return Err(WriteError::Unsupported(
+                "a global usage map that is not inline".into(),
+            ));
+        }
+        umap::global_clear(&mut page[start..end], n)?;
+        self.reader.write_page(host, page)?;
+        Ok(())
+    }
+
+    /// Add page `n` to the usage map in row `pg_row`, rewriting the row in
+    /// place. An inline map that cannot reach `n` becomes a reference map.
+    fn map_add(&mut self, pg_row: u32, n: u32) -> Result<(), WriteError> {
+        let (host, mut page, start, end) = self.map_row(pg_row)?;
+        match page[start] {
+            0 => {
+                if umap::inline_set(&mut page[start..end], n, true) {
+                    self.reader.write_page(host, page)?;
+                    return Ok(());
+                }
+                let old = umap::inline_pages(&page[start..end])?;
+                umap::promote_to_reference(&mut page[start..end], &old)?;
+                self.reader.write_page(host, page)?;
+                for p in old.into_iter().chain([n]) {
+                    self.reference_add(pg_row, p)?;
+                }
+                Ok(())
+            }
+            1 => self.reference_add(pg_row, n),
+            t => Err(WriteError::Unsupported(format!("a usage map of type {t}"))),
+        }
+    }
+
+    /// Add page `n` to the reference map in row `pg_row`: its bit in the
+    /// bitmap page of its slot, which a first use appends (one level only:
+    /// the bitmap page is in no owned map).
+    fn reference_add(&mut self, pg_row: u32, n: u32) -> Result<(), WriteError> {
+        let (_, page, start, end) = self.map_row(pg_row)?;
+        let (slot, mut ptr) = umap::reference_slot(&page[start..end], n)?;
+        if ptr == 0 {
+            ptr = self.reader.append_page(umap::new_map_page())?;
+            self.clear_global(ptr)?;
+            // Read the row again: the global map may live on the same page.
+            let (host, mut page, start, end) = self.map_row(pg_row)?;
+            umap::set_pointer(&mut page[start..end], slot, ptr);
+            self.reader.write_page(host, page)?;
+        }
+        let mut map = self.reader.read_page_copy(ptr)?;
+        if map[0] != 0x05 {
+            return Err(WriteError::Unsupported(format!(
+                "usage map pointer to page {ptr}, which is not a bitmap page"
+            )));
+        }
+        umap::map_page_set(&mut map, n);
+        self.reader.write_page(ptr, map)?;
+        Ok(())
+    }
 }
 
 /// The lock file Access keeps next to a database: `.ldb` for .mdb, `.laccdb`
@@ -162,6 +298,7 @@ fn lock_path(path: &Path) -> Option<PathBuf> {
 /// All the bytes of `r`, read twice: once into memory and once more to hash,
 /// so a source that changes between the passes is `SourceChanged`. Neither
 /// pass reads more than the 2 GiB Access allows.
+#[cfg(any(unix, windows, test))]
 fn snapshot(r: &mut (impl Read + Seek)) -> Result<Vec<u8>, WriteError> {
     let mut bytes = Vec::new();
     r.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -224,6 +361,10 @@ pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> 
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "tests_alloc.rs"]
+mod tests_alloc;
 
 #[cfg(test)]
 mod tests {

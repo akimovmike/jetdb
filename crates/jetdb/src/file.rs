@@ -883,6 +883,12 @@ impl PageReader {
         Ok(page)
     }
 
+    /// Test hook: the write after `n` more successful ones fails.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_after(&mut self, n: Option<u32>) {
+        self.overlay.fail_after = n;
+    }
+
     /// Insert without the undo log, as a write that bypasses the scope would.
     #[cfg(test)]
     pub(crate) fn raw_overlay_insert(&mut self, page: u32, bytes: Vec<u8>) {
