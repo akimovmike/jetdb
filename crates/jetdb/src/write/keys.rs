@@ -5,8 +5,8 @@
 
 use crate::format::ColumnType;
 
-/// The column types whose keys are encoded here. Text, GUID, binary, decimal
-/// and extended date-time keys are not, and the checker reports them as
+/// The column types whose keys are encoded here. Text, binary, decimal and
+/// extended date-time keys are not, and the checker reports them as
 /// unchecked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyType {
@@ -19,6 +19,7 @@ pub(super) enum KeyType {
     Double,
     Timestamp,
     Boolean,
+    Guid,
 }
 
 impl KeyType {
@@ -33,6 +34,7 @@ impl KeyType {
             ColumnType::Double => Self::Double,
             ColumnType::Timestamp => Self::Timestamp,
             ColumnType::Boolean => Self::Boolean,
+            ColumnType::Guid => Self::Guid,
             _ => return None,
         })
     }
@@ -45,6 +47,7 @@ impl KeyType {
             Self::Int => 2,
             Self::Long | Self::Float => 4,
             Self::Money | Self::BigInt | Self::Double | Self::Timestamp => 8,
+            Self::Guid => 16,
         }
     }
 }
@@ -72,6 +75,10 @@ const DESC_NOT_NULL: u8 = 0x80;
 const DESC_NULL: u8 = 0xFF;
 const ASC_TRUE: u8 = 0x00;
 const ASC_FALSE: u8 = 0xFF;
+/// A GUID key is two 8-byte segments: the first is followed by this marker
+/// ("more follows"), the second by its length, 8.
+const GUID_MORE: u8 = 0x09;
+const GUID_LAST: u8 = 0x08;
 
 /// Append the key of one column to `out`.
 fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), String> {
@@ -93,6 +100,30 @@ fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), Stri
                     b.len(),
                     ty.size()
                 ));
+            }
+            if ty == KeyType::Guid {
+                // The row keeps the first three fields little-endian; the
+                // key has the canonical (big-endian) order, cut into two
+                // segments with a marker after each.
+                let mut v = Vec::with_capacity(18);
+                v.extend(b[0..4].iter().rev());
+                v.extend(b[4..6].iter().rev());
+                v.extend(b[6..8].iter().rev());
+                v.push(GUID_MORE);
+                v.extend_from_slice(&b[8..16]);
+                v.push(GUID_LAST);
+                out.push(not_null);
+                if col.ascending {
+                    out.extend_from_slice(&v);
+                } else {
+                    // Descending inverts every byte after the flag except
+                    // the marker between the segments (corpus: `Table13_desc`
+                    // of `testIndexCodes*`).
+                    let at = out.len() + 8;
+                    out.extend(v.iter().map(|x| !x));
+                    out[at] = GUID_MORE;
+                }
+                return Ok(());
             }
             let mut v: Vec<u8> = b.iter().rev().copied().collect();
             match ty {
@@ -217,6 +248,35 @@ mod tests {
             assert_eq!(k(v)[1..], inverted[..]);
         }
         assert!(k(1.0) > k(2.0));
+    }
+
+    #[test]
+    fn guids_are_two_marked_segments_in_canonical_order() {
+        // {075FA28F-71A5-4032-B273-5419F4B07E59}, as a row stores it.
+        let row = [
+            0x8F, 0xA2, 0x5F, 0x07, 0xA5, 0x71, 0x32, 0x40, 0xB2, 0x73, 0x54, 0x19, 0xF4, 0xB0,
+            0x7E, 0x59,
+        ];
+        let asc = one(KeyType::Guid, true, Raw::Bytes(&row));
+        assert_eq!(
+            asc,
+            [
+                0x7F, 0x07, 0x5F, 0xA2, 0x8F, 0x71, 0xA5, 0x40, 0x32, 0x09, 0xB2, 0x73, 0x54, 0x19,
+                0xF4, 0xB0, 0x7E, 0x59, 0x08
+            ]
+        );
+        let desc = one(KeyType::Guid, false, Raw::Bytes(&row));
+        assert_eq!(desc[0], 0x80);
+        assert_eq!(desc[9], 0x09, "the marker between the segments is kept");
+        assert_eq!(desc[18], 0xF7);
+        assert!(asc[1..9].iter().zip(&desc[1..9]).all(|(a, d)| *a == !*d));
+        assert!(asc[10..18]
+            .iter()
+            .zip(&desc[10..18])
+            .all(|(a, d)| *a == !*d));
+        assert_eq!(one(KeyType::Guid, true, Raw::Null), [0x00]);
+        assert_eq!(one(KeyType::Guid, false, Raw::Null), [0xFF]);
+        assert!(encode(&[col(KeyType::Guid, true)], &[Raw::Bytes(&row[..15])]).is_err());
     }
 
     #[test]

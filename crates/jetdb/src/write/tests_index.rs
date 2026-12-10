@@ -1,10 +1,14 @@
 //! Teeth for the PC-2 index checks: each test corrupts one property of an
 //! index of a clean fixture in memory and expects the matching findings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use super::btree::{self, Entry};
+use super::keys::{self, KeyColumn, KeyType};
 use super::pages::Pages;
+use super::rows::{self, tests_rows::for_each_table};
 use super::tdef_raw::{self, RawRealIdx};
 use super::tests::{
     assert_clean, assert_kinds, data_pages, load, put_u16, put_u32, reader, row_range, run,
@@ -1053,5 +1057,630 @@ fn an_index_that_ignores_nulls_and_holds_no_all_null_row_is_verified_empty() {
     assert!(
         hit,
         "an index whose rows are all skipped counted as verified empty"
+    );
+}
+
+// --- B0: the layout of the live trees of the corpus ----------------------------
+
+/// The pages of one walked tree, copied out, so the census assertions run on
+/// the real tree and on a mutated scratch copy alike.
+#[derive(Clone)]
+struct Image {
+    root: u32,
+    pages: BTreeMap<u32, Vec<u8>>,
+}
+
+/// Cohort-wide counts of what the census saw.
+#[derive(Default, Debug)]
+struct Census {
+    files: BTreeSet<PathBuf>,
+    indexes: u64,
+    leaves: u64,
+    nodes: u64,
+    empty_leaves: u64,
+    /// Leaves with entries by `pc` against the E2 bound.
+    pc_at_bound: u64,
+    pc_zero: u64,
+    pc_short: u64,
+    /// Node pages by the same measure (printed only).
+    node_pc_at_bound: u64,
+    node_pc_zero: u64,
+    node_pc_short: u64,
+    /// Leaves with a successor, and those whose successor is a higher page.
+    leaves_chained: u64,
+    next_above: u64,
+    /// Non-root levels of more than one page, of leaves and of nodes.
+    chained_leaf_levels: u64,
+    chained_node_levels: u64,
+}
+
+impl Census {
+    fn add(&mut self, o: &Census) {
+        self.files.extend(o.files.iter().cloned());
+        self.indexes += o.indexes;
+        self.leaves += o.leaves;
+        self.nodes += o.nodes;
+        self.empty_leaves += o.empty_leaves;
+        self.pc_at_bound += o.pc_at_bound;
+        self.pc_zero += o.pc_zero;
+        self.pc_short += o.pc_short;
+        self.node_pc_at_bound += o.node_pc_at_bound;
+        self.node_pc_zero += o.node_pc_zero;
+        self.node_pc_short += o.node_pc_short;
+        self.leaves_chained += o.leaves_chained;
+        self.next_above += o.next_above;
+        self.chained_leaf_levels += o.chained_leaf_levels;
+        self.chained_node_levels += o.chained_node_levels;
+    }
+}
+
+fn common_prefix2(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// E2's bound: `min(cp(first full entry, last full entry), shortest key)`.
+/// `None` for a page without entries.
+fn pc_bound(ip: &btree::IndexPage) -> Option<usize> {
+    let fulls: Vec<Vec<u8>> = ip.entries.iter().map(|e| full_bytes(e, ip.node)).collect();
+    let (first, last) = (fulls.first()?, fulls.last()?);
+    let shortest = ip.entries.iter().map(|e| e.key.len()).min()?;
+    Some(common_prefix2(first, last).min(shortest))
+}
+
+/// The pages of the tree by level, left to right: the root, its children
+/// (entries, then the tail), and so on. `Err` for a pointer out of the image.
+fn levels(img: &Image) -> Result<Vec<Vec<u32>>, String> {
+    fn go(
+        img: &Image,
+        page: u32,
+        depth: usize,
+        out: &mut Vec<Vec<u32>>,
+        seen: &mut BTreeSet<u32>,
+    ) -> Result<(), String> {
+        if !seen.insert(page) {
+            return Err(format!("page {page} is reached twice"));
+        }
+        let bytes = img
+            .pages
+            .get(&page)
+            .ok_or(format!("page {page} is not in the tree"))?;
+        if out.len() <= depth {
+            out.push(Vec::new());
+        }
+        out[depth].push(page);
+        let ip = btree::parse_page(bytes);
+        if ip.node {
+            for e in &ip.entries {
+                go(img, e.child, depth + 1, out, seen)?;
+            }
+            if ip.tail != 0 {
+                go(img, ip.tail, depth + 1, out, seen)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    go(img, img.root, 0, &mut out, &mut BTreeSet::new())?;
+    Ok(out)
+}
+
+/// E1, E2 (leaves, upper bound), E5 (counted), E6 and E7 on one tree. Returns
+/// the failures, each starting with the name of the assertion.
+fn census_tree(img: &Image, c: &mut Census) -> Vec<String> {
+    let mut bad = Vec::new();
+    c.indexes += 1;
+    for (&page, bytes) in &img.pages {
+        if bytes[8..12] != [0; 4] {
+            bad.push(format!(
+                "E1: page {page} has bytes 8..11 {:?}",
+                &bytes[8..12]
+            ));
+        }
+        let ip = btree::parse_page(bytes);
+        for (kind, detail) in &ip.defects {
+            bad.push(format!("parse: page {page}: {kind:?}: {detail}"));
+        }
+        let pc = usize::from(u16_at(bytes, 24));
+        if ip.node {
+            c.nodes += 1;
+            if let Some(bound) = pc_bound(&ip) {
+                match pc {
+                    0 => c.node_pc_zero += 1,
+                    p if p == bound => c.node_pc_at_bound += 1,
+                    _ => c.node_pc_short += 1,
+                }
+            }
+            // E6: a separate rightmost child, never empty.
+            if ip.tail == 0 {
+                bad.push(format!("E6: node {page} has no tail pointer"));
+            } else if ip.entries.iter().any(|e| e.child == ip.tail) {
+                bad.push(format!(
+                    "E6: tail {} of node {page} also has an entry",
+                    ip.tail
+                ));
+            } else if let Some(t) = img.pages.get(&ip.tail) {
+                if btree::parse_page(t).entries.is_empty() {
+                    bad.push(format!("E6: tail {} of node {page} is empty", ip.tail));
+                }
+            } else {
+                bad.push(format!(
+                    "E6: tail {} of node {page} is not in the tree",
+                    ip.tail
+                ));
+            }
+            if ip.level == 0 {
+                bad.push(format!("E7: node {page} is at level 0"));
+            }
+        } else {
+            c.leaves += 1;
+            if ip.tail != 0 || ip.level != 0 {
+                bad.push(format!(
+                    "E7: leaf {page} has tail {} and level {}",
+                    ip.tail, ip.level
+                ));
+            }
+            if ip.next != 0 {
+                c.leaves_chained += 1;
+                if ip.next > page {
+                    c.next_above += 1;
+                }
+            }
+            match pc_bound(&ip) {
+                None => c.empty_leaves += 1,
+                Some(bound) => {
+                    if pc > bound {
+                        bad.push(format!(
+                            "E2: leaf {page} has pc {pc} above its bound {bound}"
+                        ));
+                    }
+                    match pc {
+                        0 => c.pc_zero += 1,
+                        p if p == bound => c.pc_at_bound += 1,
+                        _ => c.pc_short += 1,
+                    }
+                }
+            }
+        }
+    }
+    // E7: the root has no neighbours; every other level is one chain.
+    match levels(img) {
+        Err(e) => bad.push(format!("E7: {e}")),
+        Ok(levels) => {
+            for (depth, pages) in levels.iter().enumerate() {
+                for (i, &page) in pages.iter().enumerate() {
+                    let b = &img.pages[&page];
+                    let want_prev = if i == 0 { 0 } else { pages[i - 1] };
+                    let want_next = pages.get(i + 1).copied().unwrap_or(0);
+                    let (prev, next) = (u32_at(b, 12), u32_at(b, 16));
+                    if prev != want_prev || next != want_next {
+                        bad.push(format!(
+                            "E7: page {page} (level depth {depth}, position {i}) has prev {prev} \
+                             next {next}, wanted {want_prev} and {want_next}"
+                        ));
+                    }
+                }
+                if depth > 0 && pages.len() > 1 {
+                    if img.pages[&pages[0]][0] == btree::TYPE_NODE {
+                        c.chained_node_levels += 1;
+                    } else {
+                        c.chained_leaf_levels += 1;
+                    }
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// What one pass over the corpus found.
+struct Scan {
+    cohorts: BTreeMap<String, Census>,
+    failures: Vec<String>,
+    /// Real trees for the teeth: a leaf with one entry, a level-2 tree whose
+    /// level 1 is chained, and any tree with a node root.
+    one_entry_leaf: Option<(Image, u32)>,
+    chained_level_1: Option<Image>,
+    node_root: Option<Image>,
+}
+
+fn scan() -> &'static Scan {
+    static SCAN: OnceLock<Scan> = OnceLock::new();
+    SCAN.get_or_init(|| {
+        let mut s = Scan {
+            cohorts: BTreeMap::new(),
+            failures: Vec::new(),
+            one_entry_leaf: None,
+            chained_level_1: None,
+            node_root: None,
+        };
+        let mut cur: Option<(PathBuf, crate::file::PageReader, BTreeSet<u32>)> = None;
+        for_each_table(|version, t| {
+            if cur.as_ref().map(|c| &c.0) != Some(&t.path) {
+                let r = crate::file::PageReader::open(&t.path).expect("open");
+                cur = Some((t.path.clone(), r, BTreeSet::new()));
+            }
+            let (_, reader, visited) = cur.as_mut().unwrap();
+            let mut pc = Pages::new(reader);
+            let cohort = s.cohorts.entry(format!("{version:?}")).or_default();
+            cohort.files.insert(t.path.clone());
+            for idx in &t.raw.real_idxs {
+                // MSysObjects is also in the catalog: a tree is counted once.
+                if !matches!(pc.page_type(idx.root), Ok(3 | 4)) || visited.contains(&idx.root) {
+                    continue;
+                }
+                let tree = btree::walk(&mut pc, visited, idx.root);
+                let at = format!("{} {} root {}", t.file, t.def.name, idx.root);
+                for d in &tree.defects {
+                    s.failures.push(format!(
+                        "{at}: walk defect {:?} page {}: {}",
+                        d.kind, d.page, d.detail
+                    ));
+                }
+                let img = Image {
+                    root: idx.root,
+                    pages: tree
+                        .pages
+                        .iter()
+                        .map(|&p| (p, pc.get(p).expect("page").bytes.clone()))
+                        .collect(),
+                };
+                let cohort = s.cohorts.get_mut(&format!("{version:?}")).unwrap();
+                for f in census_tree(&img, cohort) {
+                    s.failures.push(format!("{at}: {f}"));
+                }
+                if s.one_entry_leaf.is_none() {
+                    let one = img.pages.iter().find(|(_, b)| {
+                        let ip = btree::parse_page(b);
+                        !ip.node && ip.entries.len() == 1
+                    });
+                    if let Some((&leaf, _)) = one {
+                        s.one_entry_leaf = Some((img.clone(), leaf));
+                    }
+                }
+                let lv = levels(&img).expect("walked tree");
+                if s.chained_level_1.is_none() && lv.len() >= 3 && lv[1].len() >= 2 {
+                    s.chained_level_1 = Some(img.clone());
+                }
+                if s.node_root.is_none() && img.pages[&img.root][0] == btree::TYPE_NODE {
+                    s.node_root = Some(img);
+                }
+            }
+        });
+        s
+    })
+}
+
+#[test]
+fn index_layout_census() {
+    let s = scan();
+    let mut total = Census::default();
+    println!(
+        "cohort   files indexes  leaves(empty)  nodes | leaf pc: =bound  =0  0<pc<bound | \
+         node pc: =bound  =0  short | next>page/chained | chained levels: leaf node"
+    );
+    for (name, c) in &s.cohorts {
+        println!(
+            "{name:7} {:6} {:7} {:7}({:4}) {:6} | {:15} {:5} {:6} | {:16} {:5} {:6} | {:6}/{:<8} | {:20} {:4}",
+            c.files.len(),
+            c.indexes,
+            c.leaves,
+            c.empty_leaves,
+            c.nodes,
+            c.pc_at_bound,
+            c.pc_zero,
+            c.pc_short,
+            c.node_pc_at_bound,
+            c.node_pc_zero,
+            c.node_pc_short,
+            c.next_above,
+            c.leaves_chained,
+            c.chained_leaf_levels,
+            c.chained_node_levels,
+        );
+        total.add(c);
+    }
+    println!(
+        "total   {:6} {:7} {:7}({:4}) {:6} | {:15} {:5} {:6} | {:16} {:5} {:6} | {:6}/{:<8} | {:20} {:4}",
+        total.files.len(),
+        total.indexes,
+        total.leaves,
+        total.empty_leaves,
+        total.nodes,
+        total.pc_at_bound,
+        total.pc_zero,
+        total.pc_short,
+        total.node_pc_at_bound,
+        total.node_pc_zero,
+        total.node_pc_short,
+        total.next_above,
+        total.leaves_chained,
+        total.chained_leaf_levels,
+        total.chained_node_levels,
+    );
+    println!(
+        "E5: {} of {} leaves with a successor have next > page ({:.2}%)",
+        total.next_above,
+        total.leaves_chained,
+        100.0 * total.next_above as f64 / total.leaves_chained.max(1) as f64
+    );
+    assert!(
+        s.failures.is_empty(),
+        "{} failures, first 20: {:#?}",
+        s.failures.len(),
+        &s.failures[..s.failures.len().min(20)]
+    );
+    // The corpus must be there, not skipped.
+    for (name, floor) in [("Jet4", 40), ("Ace12", 25), ("Ace14", 20)] {
+        let n = s.cohorts.get(name).map_or(0, |c| c.files.len());
+        assert!(n >= floor, "{name}: {n} files, floor {floor}");
+    }
+    assert!(total.leaves > 5000 && total.nodes > 50, "{total:?}");
+    // E5 floor: Access almost always allocates leaves in ascending order.
+    assert!(
+        total.next_above * 100 >= total.leaves_chained * 99,
+        "E5: {} of {}",
+        total.next_above,
+        total.leaves_chained
+    );
+}
+
+fn first_failure(img: &Image, tag: &str) -> Option<String> {
+    census_tree(img, &mut Census::default())
+        .into_iter()
+        .find(|f| f.starts_with(tag))
+}
+
+#[track_caller]
+fn assert_census_clean(img: &Image) {
+    let bad = census_tree(img, &mut Census::default());
+    assert!(bad.is_empty(), "the unmutated tree fails: {bad:?}");
+}
+
+#[test]
+fn census_teeth_leaf_pc_above_the_bound() {
+    let (img, leaf) = scan().one_entry_leaf.clone().expect("a one-entry leaf");
+    assert_census_clean(&img);
+    let ip = btree::parse_page(&img.pages[&leaf]);
+    let bound = pc_bound(&ip).expect("entries");
+    let mut bad = img.clone();
+    put_u16(bad.pages.get_mut(&leaf).unwrap(), 24, bound as u16 + 1);
+    assert!(first_failure(&bad, "E2").is_some());
+    // The bound itself is allowed.
+    let mut ok = img;
+    put_u16(ok.pages.get_mut(&leaf).unwrap(), 24, bound as u16);
+    assert_census_clean(&ok);
+}
+
+#[test]
+fn census_teeth_root_with_a_neighbour() {
+    let img = scan().node_root.clone().expect("a node root");
+    assert_census_clean(&img);
+    for (off, name) in [(12, "prev"), (16, "next")] {
+        let mut bad = img.clone();
+        put_u32(bad.pages.get_mut(&img.root).unwrap(), off, 7);
+        assert!(first_failure(&bad, "E7").is_some(), "root {name}");
+    }
+}
+
+#[test]
+fn census_teeth_broken_level_1_chain() {
+    let img = scan().chained_level_1.clone().expect("a chained level 1");
+    assert_census_clean(&img);
+    let lv = levels(&img).unwrap();
+    let (a, b) = (lv[1][0], lv[1][1]);
+    // The next pointer cut, the prev pointer wrong, the first node pointing back.
+    for (page, off, value) in [(a, 16, 0), (b, 12, 0), (a, 12, b)] {
+        let mut bad = img.clone();
+        put_u32(bad.pages.get_mut(&page).unwrap(), off, value);
+        assert!(first_failure(&bad, "E7").is_some(), "page {page} +{off}");
+    }
+}
+
+#[test]
+fn census_teeth_bytes_8_to_11() {
+    let img = scan().node_root.clone().expect("a node root");
+    for page in img.pages.keys().copied().collect::<Vec<_>>() {
+        let mut bad = img.clone();
+        bad.pages.get_mut(&page).unwrap()[9] = 1;
+        assert!(first_failure(&bad, "E1").is_some(), "page {page}");
+    }
+}
+
+#[test]
+fn census_teeth_node_tail() {
+    let img = scan().node_root.clone().expect("a node root");
+    let root = img.root;
+    let ip = btree::parse_page(&img.pages[&root]);
+    let mut none = img.clone();
+    put_u32(none.pages.get_mut(&root).unwrap(), 20, 0);
+    assert!(first_failure(&none, "E6").is_some(), "tail 0");
+    let mut dup = img.clone();
+    put_u32(dup.pages.get_mut(&root).unwrap(), 20, ip.entries[0].child);
+    assert!(
+        first_failure(&dup, "E6").is_some(),
+        "tail also has an entry"
+    );
+}
+
+#[test]
+fn census_teeth_leaf_with_a_tail() {
+    let (img, leaf) = scan().one_entry_leaf.clone().expect("a one-entry leaf");
+    let mut bad = img.clone();
+    put_u32(bad.pages.get_mut(&leaf).unwrap(), 20, 3);
+    assert!(first_failure(&bad, "E7").is_some(), "leaf tail");
+    let mut bad = img;
+    bad.pages.get_mut(&leaf).unwrap()[26] = 1;
+    assert!(first_failure(&bad, "E7").is_some(), "leaf level");
+}
+
+// --- B0: GUID keys ---------------------------------------------------------------
+
+/// A GUID-keyed index of the corpus whose columns are all encodable.
+struct GuidIndex {
+    version: String,
+    path: PathBuf,
+    table: String,
+    root: u32,
+    cols: Vec<KeyColumn>,
+    col_defs: Vec<crate::table::ColumnDef>,
+    has_var: bool,
+}
+
+#[test]
+fn guid_keys_match_corpus() {
+    use crate::format::ColumnType;
+    assert_eq!(KeyType::of(&ColumnType::Guid), Some(KeyType::Guid));
+    let mut found: Vec<GuidIndex> = Vec::new();
+    let mut other_guid = 0;
+    for_each_table(|version, t| {
+        for idx in &t.raw.real_idxs {
+            let cols: Vec<_> = idx
+                .cols
+                .iter()
+                .map(|&(n, o)| (t.def.columns.iter().find(|c| c.col_num == n).unwrap(), o))
+                .collect();
+            if !cols.iter().any(|(c, _)| c.col_type == ColumnType::Guid) {
+                continue;
+            }
+            let keyed: Option<Vec<KeyColumn>> = cols
+                .iter()
+                .map(|(c, o)| {
+                    KeyType::of(&c.col_type)
+                        .filter(|_| !c.is_calculated)
+                        .map(|ty| KeyColumn {
+                            ty,
+                            ascending: o & 1 != 0,
+                        })
+                })
+                .collect();
+            match keyed {
+                Some(cols_k) => found.push(GuidIndex {
+                    version: format!("{version:?}"),
+                    path: t.path.clone(),
+                    table: t.def.name.clone(),
+                    root: idx.root,
+                    cols: cols_k,
+                    col_defs: cols.iter().map(|(c, _)| (*c).clone()).collect(),
+                    has_var: t.def.columns.iter().any(|c| !c.is_fixed),
+                }),
+                None => other_guid += 1,
+            }
+        }
+    });
+    // Compare every entry of every such index with the key its row encodes.
+    let mut per_cohort: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_file: BTreeMap<PathBuf, Vec<&GuidIndex>> = BTreeMap::new();
+    for g in &found {
+        by_file.entry(g.path.clone()).or_default().push(g);
+    }
+    for (path, list) in &by_file {
+        let bytes = std::fs::read(path).unwrap();
+        let rep = run_all(&bytes);
+        let mut r = reader(bytes.clone());
+        let mut pc = Pages::new(&mut r);
+        for g in list {
+            let tree = btree::walk(&mut pc, &mut BTreeSet::new(), g.root);
+            assert!(tree.defects.is_empty(), "{}", path.display());
+            let refs: Vec<&crate::table::ColumnDef> = g.col_defs.iter().collect();
+            let mut entries = 0;
+            for &leaf in &tree.leaves {
+                let ip = btree::parse_page(&pc.get(leaf).unwrap().bytes);
+                for e in &ip.entries {
+                    entries += 1;
+                    let row = pc
+                        .row(e.ptr())
+                        .unwrap_or_else(|why| panic!("{} {}: {why}", path.display(), g.table));
+                    let raw = rows::key_columns(row.bytes(), g.has_var, &refs)
+                        .unwrap_or_else(|d| panic!("{} {}: {}", path.display(), g.table, d.detail));
+                    let want = keys::encode(&g.cols, &raw).expect("encode");
+                    assert_eq!(
+                        e.key,
+                        want,
+                        "{} {} entry {:#x}",
+                        path.display(),
+                        g.table,
+                        e.ptr()
+                    );
+                }
+            }
+            let c = per_cohort.entry(g.version.clone()).or_default();
+            c.0 += 1;
+            c.1 += entries;
+            // And fsck now compares the keys: no unchecked note, no mismatch.
+            for f in &rep.findings {
+                if f.object.as_deref() == Some(g.table.as_str()) {
+                    assert!(
+                        !(f.kind == super::FindingKind::IndexKeyUnchecked
+                            && f.page == Some(g.root)),
+                        "{} {}: {f:#?}",
+                        path.display(),
+                        g.table
+                    );
+                    assert_ne!(
+                        f.kind,
+                        super::FindingKind::IndexKeyMismatch,
+                        "{} {}",
+                        path.display(),
+                        g.table
+                    );
+                }
+            }
+        }
+    }
+    println!(
+        "GUID-keyed indexes that are fully encodable (indexes, entries) per cohort: {per_cohort:?}; \
+         GUID indexes with a text column, still unchecked: {other_guid}"
+    );
+    for cohort in ["Jet4", "Ace12", "Ace14"] {
+        let (n, entries) = per_cohort.get(cohort).copied().unwrap_or_default();
+        assert!(
+            n >= 2 && entries >= 6,
+            "{cohort}: {n} indexes, {entries} entries"
+        );
+    }
+}
+
+#[test]
+fn a_guid_key_that_differs_from_its_row_is_a_mismatch() {
+    // Table13 of testIndexCodes is keyed by a GUID in the first fixed column.
+    let mut b = load("V2000/testIndexCodesV2000.mdb");
+    let rep = run_all(&b);
+    let tdef = tdef_page(&b, &rep, "Table13");
+    let mut r = reader(b.clone());
+    let mut pc = Pages::new(&mut r);
+    let raw = tdef_raw::parse(&mut pc, tdef).expect("tdef");
+    let idx = raw
+        .real_idxs
+        .iter()
+        .find(|i| i.cols.len() == 1 && i.cols[0].1 & 1 != 0)
+        .expect("the ascending GUID index");
+    let table13 = |rep: &FsckReport, kind: FindingKind| {
+        rep.findings
+            .iter()
+            .any(|f| f.kind == kind && f.object.as_deref() == Some("Table13"))
+    };
+    let unchecked_here = |rep: &FsckReport| {
+        rep.findings.iter().any(|f| {
+            f.kind == FindingKind::IndexKeyUnchecked
+                && f.object.as_deref() == Some("Table13")
+                && f.page == Some(idx.root)
+        })
+    };
+    assert!(!unchecked_here(&rep));
+    assert!(!table13(&rep, FindingKind::IndexKeyMismatch));
+    let tree = btree::walk(&mut pc, &mut BTreeSet::new(), idx.root);
+    let leaf = pc.get(tree.leaves[0]).unwrap();
+    let e = btree::parse_page(&leaf.bytes).entries[0].clone();
+    let row = pc.row(e.ptr()).unwrap();
+    let at = e.data_page as usize * PS + row.slot.start + 2 + 3;
+    b[at] ^= 0x10;
+    let rep = run_all(&b);
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.kind == FindingKind::IndexKeyMismatch
+                && f.object.as_deref() == Some("Table13")),
+        "{:#?}",
+        rep.findings
     );
 }
