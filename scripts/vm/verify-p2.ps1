@@ -80,6 +80,8 @@ function RenderField($fld, [string] $type) {
     'Guid' {
       if ($v -is [byte[]]) { return (New-Object Guid (, $v)).ToString('B').ToUpper() }
       $g = ([string]$v).ToUpper()
+      # DAO gives a dbGUID field as the text '{guid {...}}'.
+      if ($g -match '^\{GUID (\{[0-9A-F-]{36}\})\}$') { $g = $Matches[1] }
       if (-not $g.StartsWith('{')) { $g = '{' + $g + '}' }
       return $g
     }
