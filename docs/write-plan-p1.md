@@ -411,3 +411,26 @@ DAG: B-1 → B0 → B1 → B2 → B3 → B4 → B5 → B6. B3 and B4 both edit s
   - A Windows hardlink alias goes undetected (safe with overwrite=false).
   - `hard_link` fails on FAT/SMB (documented).
   - Global-map growth is refused until P2.
+
+## qa-gate evidence (2026-12-10)
+- **Overall verdict: GREEN on unix/macOS for the library + Access 2010 oracle. Two items are UNVERIFIED, listed below.**
+- **0r plan-review receipt:** `## Review verdict` above: NO-BLOCKERS, contract-version 2. Gated by codex terra (R1, R2) and a blind Sonnet review (R1).
+- **0j behavior preservation:** `scripts/quality-check.sh` step 8 Golden PASS, without and with `write`. The manifest matches, so the intended-delta list is empty for read behavior (I4).
+- **Live run (terminal state = Access opens, mutates and compacts jetdb's output; fsck stays clean):**
+  - `emit_p1_vm_outputs` → 4 files through `save()`.
+  - `verify.ps1` on Access 2010: RESULT PASS ×4. Mutated row counts are equal after CompactDatabase.
+  - Rows land on the appended pages: 3, 40, 18 and 10.
+  - `examples/fsck` on the mutated files: 0 Errors, 0 Warnings.
+  - Report: `docs/vm-runs/2026-12-10-p1-verify.md`. After the savepoint fix (09ef5a1) the re-emitted outputs are byte-identical (SHA256 unchanged), so the evidence still holds at HEAD.
+- **Unit and teeth:**
+  - `cargo test -p jetdb --features write`: 1057 passed. `cargo test -p jetdb`: 928 passed.
+  - clippy is clean with and without the feature (`-D warnings`).
+  - The per-bead mutation teeth checks are recorded in each bead's report.
+  - The savepoint test fails without the fix.
+- **Code review:** codex terra on b151631..HEAD found 1 P2 (nested `staged` rollback), fixed in 09ef5a1.
+- **Intended test delta:** `gate(&with_orphan, &with_orphan, &none).is_err()` was removed from `write/tests.rs`. The gate rule now admits untouched inherited leaks. It is replaced by `gate_leak_passes_when_page_untouched` and `gate_leak_refused_when_page_touched`.
+- **Self-audit:** no new suppressions. The only `expect(dead_code)` left marks functions whose first non-test caller is P2. Prints exist only in the example and the ignored emit test.
+- **N/A:** UI/visual judges (library, no UI); effect-authority census (the session is the only writer, a single process); fair-share (no allocator between cohorts); monitor mode (no deployed service).
+- **UNVERIFIED:**
+  - Windows path API (`save`, alias check, rename-onto-directory failure). Blocked: no Windows CI runner on the fork. Check: `cargo test -p jetdb --features write save_` on Windows.
+  - wasip1 test execution. Blocked: wasmtime is not installed. Check: `cargo test --target wasm32-wasip1 -p jetdb --features write` with wasmtime as the runner.
