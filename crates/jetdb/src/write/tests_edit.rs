@@ -2530,3 +2530,88 @@ fn refuses_update_short_row_and_row_over_4060() {
         });
     }
 }
+
+/// Binary stored as a variable column. The P2 fixtures have none (Access
+/// stored cBin fixed), so the corpus supplies them: every such column an
+/// update accepts reads back what was set, grown to its size, shrunk to one
+/// byte and set to NULL, after a save and a fresh open.
+#[test]
+fn update_variable_binary_roundtrips() {
+    use super::super::rows::tests_rows::for_each_table;
+    // Two files per version keep it quick: each update saves and reopens.
+    let mut files: Vec<(_, std::path::PathBuf)> = Vec::new();
+    let mut columns = Vec::new();
+    for_each_table(|version, t| {
+        if !files.iter().any(|(_, p)| p == &t.path) {
+            if files.iter().filter(|(v, _)| *v == version).count() == 2 {
+                return;
+            }
+            files.push((version, t.path.clone()));
+        }
+        for c in &t.def.columns {
+            let key = (
+                t.path.clone(),
+                t.def.name.clone(),
+                c.name.clone(),
+                c.col_size,
+            );
+            if c.col_type == ColumnType::Binary
+                && !c.is_fixed
+                && !t.rows.is_empty()
+                && !columns.contains(&key)
+            {
+                columns.push(key);
+            }
+        }
+    });
+    let mut written = Vec::new();
+    let mut refused = Vec::new();
+    'column: for (path, table, column, size) in &columns {
+        let mut s = WriteSession::from_bytes(std::fs::read(path).unwrap()).unwrap();
+        let at = s
+            .table_def(table)
+            .unwrap()
+            .columns
+            .iter()
+            .position(|c| &c.name == column)
+            .unwrap();
+        let id = s.rows(table).unwrap()[0].0;
+        let full = Value::Binary((0..*size).map(|i| (i % 251) as u8 + 1).collect());
+        for v in [full, Value::Binary(vec![9]), Value::Null] {
+            match s.update(table, &[id], &[(column.as_str(), v.clone())]) {
+                Ok(_) => {}
+                Err(WriteError::Unsupported(_)) => continue 'column,
+                Err(e) => panic!("{}: {table}.{column}: {e}", path.display()),
+            }
+            let mut out = Vec::new();
+            match s.save_to(&mut out) {
+                Ok(()) => {}
+                // A page this write touched hosts the usage map of another
+                // table with an inherited finding: fail-closed at save.
+                Err(WriteError::Refused(f)) => {
+                    refused.push(format!("{}: {table}.{column}: {:?}", path.display(), f));
+                    continue 'column;
+                }
+                Err(e) => panic!("{}: {table}.{column}: {e}", path.display()),
+            }
+            let mut again = WriteSession::from_bytes(out).unwrap();
+            let row = again
+                .rows(table)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.0 == id)
+                .unwrap();
+            assert_eq!(row.1[at], v, "{}: {table}.{column}", path.display());
+        }
+        written.push(format!("{}: {table}.{column}", path.display()));
+    }
+    eprintln!(
+        "{} of {} variable Binary columns written: {written:#?}\nrefused at save: {refused:#?}",
+        written.len(),
+        columns.len()
+    );
+    assert!(
+        !written.is_empty(),
+        "no variable Binary column the session can update"
+    );
+}
