@@ -1,6 +1,6 @@
 # jetdb CLI
 
-A read-only command-line tool for Microsoft Access database files (.mdb / .accdb).
+A command-line tool for Microsoft Access database files (.mdb / .accdb). It reads them; with the `write` feature, `edit` also writes edited copies.
 
 ## Installation
 
@@ -766,3 +766,62 @@ A,B,C,D,E,F,G,H,I
 | raw | Output as raw bytes (lossy UTF-8) |
 | octal | Each byte as \NNN octal escape |
 | hex | Each byte as lowercase hex (default) |
+
+### edit — Insert, update or delete rows (feature `write`)
+
+```
+jetdb edit [OPTIONS] <FILE> insert -t <TABLE> --set <COL=VAL>... [--dry-run]
+jetdb edit [OPTIONS] <FILE> update -t <TABLE> --where <COL=VAL>... --set <COL=VAL>... [--expect <N>] [--dry-run]
+jetdb edit [OPTIONS] <FILE> delete -t <TABLE> --where <COL=VAL>... [--expect <N>] [--dry-run]
+```
+
+Built only with the `write` feature (`cargo install --path crates/jetdb-cli --features write`).
+Writes the edited database to a new file; the input file is never modified. Before the first byte is written, the output is checked by the strict checker, and the save is refused if the edit left any problem the input did not have.
+
+What can be edited (Jet4, ACE12 and ACE14 files):
+
+- `insert` and `delete`: tables with no index at all (no primary key, no index, no relationship).
+- `update`: columns that are in no index, on any table. A row that no longer fits where it is moves to a new place, and the index entries still find it.
+
+Refused, with a message naming the table and the reason: system and hidden tables, linked tables, tables with data macros or a validation rule, AutoNumber, calculated, complex (multiple values, attachments), append-only and replication columns, a value for a hyperlink column, and on insert a column with a default value or a required column left out. Nothing is written when a refusal happens.
+
+#### Options
+
+- `-o`, `--output <OUT>` — The new file to write (required unless `--dry-run`)
+- `--force` — Replace `OUT` when it exists. `OUT` can never be the input file
+- `--null <STR>` — Text that means NULL in `--set` and `--where` (default: empty string, as in `export`)
+
+#### Subcommand options
+
+- `-t`, `--table <TABLE>` — Table name, exact and case-sensitive
+- `--set <COL=VAL>` — A value to store, split at the first `=`; repeat for more columns. A column left out of `insert` is NULL (Yes/No: No)
+- `--where <COL=VAL>` — A value a row must have, compared with the text `jetdb export` prints with its default options (copy floats, dates and binary from there). Several `--where` must all match. `VAL` equal to the `--null` text matches NULL only, never an empty string
+- `--expect <N>` — How many rows must match (default: 1). Any other count writes nothing and exits 1
+- `--dry-run` — Run the edit and the save checks in memory, write nothing; `-o` and `--force` are ignored
+
+Values are given in the text form of `export`: numbers with `.` as the decimal point, dates as `%Y-%m-%d %H:%M:%S` (or `%Y-%m-%d`), Yes/No as `1`/`0` (or `TRUE`/`FALSE`), GUIDs as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, binary as hex. Text longer than the column allows, numbers out of range and more decimals than the column keeps are refused, not truncated. To store an empty string, choose another `--null` text (e.g. `--null '\N'`); this is refused when the column does not allow zero-length strings.
+
+#### Exit codes
+
+- 0 — Done (or would be done, with `--dry-run`)
+- 1 — Refused: no `--set` or `--where`, unknown table or column, refused table or column, bad value, wrong match count, `OUT` exists, or the save checks failed
+- 2 — Usage error (an argument with no `=`, `--expect 0`)
+
+#### Output examples
+
+```
+$ jetdb edit db.accdb -o out.accdb insert -t Notes --set n=5 --set s=hi
+inserted 1 row → out.accdb
+
+$ jetdb edit out.accdb -o out2.accdb update -t Customers --where id=7 --set amt=7.25
+updated 1 row → out2.accdb
+
+$ jetdb edit out2.accdb update -t Customers --where city=Tokyo --set note= --expect 3 --dry-run
+would update 3 rows
+
+$ jetdb edit out2.accdb -o out3.accdb delete -t Notes --where s=hi
+deleted 1 row → out3.accdb
+
+$ jetdb edit out3.accdb -o out4.accdb delete -t Notes --where s=nothing
+jetdb: 0 rows match, expected 1; nothing written
+```

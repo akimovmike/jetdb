@@ -382,6 +382,39 @@ fn main() -> Result<(), jetdb::FileError> {
 
 Available dialects: [`ddl::Sqlite`], [`ddl::Postgres`], [`ddl::Mysql`], [`ddl::Access`].
 
+## Writing Rows (feature `write`)
+
+With the `write` feature (`jetdb = { version = "...", features = ["write"] }`), `jetdb::write::WriteSession` edits a copy of a Jet4, ACE12 or ACE14 database in memory and saves it to a new file. The input file is never modified. `save` and `save_to` run the strict checker `jetdb::write::fsck` on the bytes they are about to write, and refuse with `WriteError::Refused` when the edit left a problem the input did not have.
+
+- `insert` and `delete`: tables with no index at all (no primary key, no index, no relationship).
+- `update`: columns that are in no index, on any table. A row that grows past its place moves; its `RowId` stays the same, so the index entries still find it.
+- `rows` lists the live rows with their `RowId`, edits made so far included. `parse_value` reads a value from the text `jetdb export` prints, and `value_text` gives that text.
+- Refused with `WriteError::Unsupported`, before anything changes: linked tables, data macros, validation rules, AutoNumber, calculated, complex, append-only, replication and hyperlink columns, a required or defaulted column left out of an insert, and values that do not fit their column. A failed call leaves the session as it was.
+
+```rust,no_run
+# #[cfg(feature = "write")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use jetdb::write::WriteSession;
+use jetdb::Value;
+
+let mut session = WriteSession::open("input.accdb")?;
+session.insert("Notes", &[("n", Value::Long(5)), ("s", Value::Text("hi".into()))])?;
+let ids: Vec<_> = session
+    .rows("Customers")?
+    .into_iter()
+    .filter(|(_, values)| values[0] == Value::Long(7))
+    .map(|(id, _)| id)
+    .collect();
+session.update("Customers", &ids, &[("note", Value::Text("called".into()))])?;
+session.save("output.accdb", false)?;
+# Ok(())
+# }
+# #[cfg(not(feature = "write"))]
+# fn main() {}
+```
+
+Old long values (Memo, OLE) a row no longer uses stay in the file until Access compacts it.
+
 ## Password-Protected Databases
 
 Use [`PageReader::open_with_password`] to open password-protected .accdb files, encrypted with Agile Encryption, RC4 CryptoAPI, or Standard or NonStandard AES.
@@ -448,6 +481,6 @@ A Jet3 (Access 97) file stores text in the code page of the database, such as 12
 
 # Limitations
 
-- Read-only (no write support)
+- Read-only without the `write` feature; with it, inserts and deletes on tables with no index and updates of columns in no index (see [Writing Rows](#writing-rows-feature-write))
 - No index-based lookups (full table scan only)
 - Password-protected .accdb files require [`PageReader::open_with_password`] (Agile Encryption, RC4 CryptoAPI, Standard/NonStandard AES)

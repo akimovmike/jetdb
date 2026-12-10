@@ -1,6 +1,6 @@
 # jetdb CLI
 
-Microsoft Access データベース (.mdb / .accdb) の読み取り専用コマンドラインツール。
+Microsoft Access データベース (.mdb / .accdb) のコマンドラインツール。読み取りに加え、`write` フィーチャー付きでは `edit` で編集したコピーを書き出せる。
 
 ## インストール
 
@@ -757,3 +757,62 @@ A,B,C,D,E,F,G,H,I
 | raw | 生バイトとして出力 (UTF-8 lossy) |
 | octal | 各バイトを \NNN 形式の8進エスケープ |
 | hex | 各バイトを小文字16進数で連結 (デフォルト) |
+
+### edit — 行の挿入・更新・削除 (フィーチャー `write`)
+
+```
+jetdb edit [OPTIONS] <FILE> insert -t <TABLE> --set <COL=VAL>... [--dry-run]
+jetdb edit [OPTIONS] <FILE> update -t <TABLE> --where <COL=VAL>... --set <COL=VAL>... [--expect <N>] [--dry-run]
+jetdb edit [OPTIONS] <FILE> delete -t <TABLE> --where <COL=VAL>... [--expect <N>] [--dry-run]
+```
+
+`write` フィーチャー付きでビルドしたときだけ使える (`cargo install --path crates/jetdb-cli --features write`)。
+編集したデータベースを新しいファイルに書き出す。入力ファイルは変更しない。最初の 1 バイトを書く前に出力を厳密なチェッカーで検査し、入力になかった問題が編集で生じていれば保存を拒否する。
+
+編集できるもの (Jet4、ACE12、ACE14 のファイル):
+
+- `insert` と `delete`: インデックスを一つも持たないテーブル (主キー、インデックス、リレーションシップなし)。
+- `update`: どのテーブルでも、どのインデックスにも含まれない列。元の場所に収まらなくなった行は新しい場所に移り、インデックスのエントリからは引き続きたどれる。
+
+テーブル名と理由を示すメッセージで拒否するもの: システムテーブルと隠しテーブル、リンクテーブル、データマクロや入力規則を持つテーブル、オートナンバー型・集計型・複合型 (複数値、添付ファイル)・追加のみ・レプリケーションの列、ハイパーリンク型の列への値、insert で省略された既定値付きの列と必須の列。拒否されたときは何も書き出さない。
+
+#### オプション
+
+- `-o`, `--output <OUT>` — 書き出す新しいファイル (`--dry-run` 以外では必須)
+- `--force` — `OUT` が存在するとき置き換える。入力ファイルを `OUT` にすることはできない
+- `--null <STR>` — `--set` と `--where` で NULL を表す文字列 (デフォルト: 空文字列、`export` と同じ)
+
+#### サブコマンドのオプション
+
+- `-t`, `--table <TABLE>` — テーブル名 (完全一致、大文字小文字を区別)
+- `--set <COL=VAL>` — 格納する値。最初の `=` で分割する。列ごとに繰り返す。insert で省略した列は NULL (Yes/No 型は No)
+- `--where <COL=VAL>` — 行が持つべき値。`jetdb export` がデフォルトのオプションで出力する文字列と比較する (浮動小数点数、日付、バイナリはそこからコピーする)。複数の `--where` はすべて一致する必要がある。`--null` の文字列と同じ `VAL` は NULL にだけ一致し、空文字列には一致しない
+- `--expect <N>` — 一致すべき行数 (デフォルト: 1)。それ以外の数なら何も書き出さず終了コード 1
+- `--dry-run` — 編集と保存時のチェックをメモリ上で行い、何も書き出さない。`-o` と `--force` は無視する
+
+値は `export` の文字列形式で与える: 数値は小数点に `.`、日付は `%Y-%m-%d %H:%M:%S` (または `%Y-%m-%d`)、Yes/No は `1`/`0` (または `TRUE`/`FALSE`)、GUID は `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`、バイナリは16進数。列の長さを超える文字列、範囲外の数値、列が保持する桁を超える小数は切り詰めずに拒否する。空文字列を格納するには別の `--null` 文字列を選ぶ (例: `--null '\N'`)。空文字列を許可しない列では拒否する。
+
+#### 終了コード
+
+- 0 — 完了 (`--dry-run` では、完了できること)
+- 1 — 拒否: `--set` や `--where` がない、未知のテーブルや列、拒否されるテーブルや列、不正な値、一致した行数の違い、`OUT` が存在する、または保存時のチェックの失敗
+- 2 — 使い方の誤り (`=` のない引数、`--expect 0`)
+
+#### 出力例
+
+```
+$ jetdb edit db.accdb -o out.accdb insert -t Notes --set n=5 --set s=hi
+inserted 1 row → out.accdb
+
+$ jetdb edit out.accdb -o out2.accdb update -t Customers --where id=7 --set amt=7.25
+updated 1 row → out2.accdb
+
+$ jetdb edit out2.accdb update -t Customers --where city=Tokyo --set note= --expect 3 --dry-run
+would update 3 rows
+
+$ jetdb edit out2.accdb -o out3.accdb delete -t Notes --where s=hi
+deleted 1 row → out3.accdb
+
+$ jetdb edit out3.accdb -o out4.accdb delete -t Notes --where s=nothing
+jetdb: 0 rows match, expected 1; nothing written
+```

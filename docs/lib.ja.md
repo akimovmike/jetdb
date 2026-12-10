@@ -382,6 +382,39 @@ fn main() -> Result<(), jetdb::FileError> {
 
 方言は [`ddl::Sqlite`]、[`ddl::Postgres`]、[`ddl::Mysql`]、[`ddl::Access`] から選べます。
 
+## 行の書き込み（フィーチャー `write`）
+
+`write` フィーチャー（`jetdb = { version = "...", features = ["write"] }`）を有効にすると、`jetdb::write::WriteSession` で Jet4、ACE12、ACE14 のデータベースのコピーをメモリ上で編集し、新しいファイルに保存できます。入力ファイルは変更しません。`save` と `save_to` は書き出す直前のバイト列を厳密なチェッカー `jetdb::write::fsck` で検査し、入力になかった問題が編集で生じていれば `WriteError::Refused` で拒否します。
+
+- `insert` と `delete`: インデックスを一つも持たないテーブル（主キー、インデックス、リレーションシップなし）。
+- `update`: どのテーブルでも、どのインデックスにも含まれない列。元の場所に収まらなくなった行は移動しますが、`RowId` は変わらないため、インデックスのエントリから引き続きたどれます。
+- `rows` はそれまでの編集を含めた有効な行を `RowId` 付きで返します。`parse_value` は `jetdb export` が出力する文字列から値を読み、`value_text` はその文字列を返します。
+- 何も変更する前に `WriteError::Unsupported` で拒否するもの: リンクテーブル、データマクロ、入力規則、オートナンバー型・集計型・複合型・追加のみ・レプリケーション・ハイパーリンク型の列、insert で省略された必須の列と既定値付きの列、列に収まらない値。失敗した呼び出しはセッションを元のまま残します。
+
+```rust,no_run
+# #[cfg(feature = "write")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use jetdb::write::WriteSession;
+use jetdb::Value;
+
+let mut session = WriteSession::open("input.accdb")?;
+session.insert("Notes", &[("n", Value::Long(5)), ("s", Value::Text("hi".into()))])?;
+let ids: Vec<_> = session
+    .rows("Customers")?
+    .into_iter()
+    .filter(|(_, values)| values[0] == Value::Long(7))
+    .map(|(id, _)| id)
+    .collect();
+session.update("Customers", &ids, &[("note", Value::Text("called".into()))])?;
+session.save("output.accdb", false)?;
+# Ok(())
+# }
+# #[cfg(not(feature = "write"))]
+# fn main() {}
+```
+
+行が使わなくなった古い長い値（メモ、OLE）は、Access で最適化するまでファイルに残ります。
+
 ## パスワード保護されたデータベース
 
 パスワード保護された .accdb ファイル（Agile Encryption、RC4 CryptoAPI、Standard AES・NonStandard AES で暗号化されたもの）は、[`PageReader::open_with_password`] で開きます。
@@ -447,6 +480,6 @@ Jet3 (Access 97) のファイルは、文字列をデータベースのコード
 
 # 制限事項
 
-- 読み取り専用です（書き込みには対応していません）
+- `write` フィーチャーなしでは読み取り専用です。有効にすると、インデックスのないテーブルへの挿入・削除と、インデックスに含まれない列の更新ができます（「行の書き込み」を参照）
 - インデックスを使った検索は非対応です（順次スキャンのみ）
 - パスワード保護された .accdb ファイルは [`PageReader::open_with_password`] で開く必要があります（Agile Encryption、RC4 CryptoAPI、Standard AES・NonStandard AES）
