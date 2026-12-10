@@ -660,6 +660,52 @@ fn update_cases(o: &mut P2Out) {
     o.delete("p2_empty", &["5".to_string()]);
 }
 
+/// `p2_varbin` of the p2v fixtures: `vb` is a Binary column stored
+/// variable (the only Binary column in `p2_types` is fixed, which P2 refuses).
+fn varbin_cases(o: &mut P2Out) {
+    const T: &str = "p2_varbin";
+    let vb = &o.tables[T].cols[o.tables[T].col("vb")];
+    assert!(
+        vb.col_type == ColumnType::Binary && !vb.is_fixed,
+        "vb not variable Binary"
+    );
+    o.insert(
+        T,
+        &[("tag", text("w1")), ("vb", Value::Binary(bytes(1, 11)))],
+    );
+    o.insert(
+        T,
+        &[("tag", text("w2")), ("vb", Value::Binary(bytes(50, 12)))],
+    );
+    o.insert(T, &[("tag", text("w3"))]);
+    o.insert(
+        T,
+        &[("tag", text("w4")), ("vb", Value::Binary(bytes(7, 13)))],
+    );
+    o.update_moving(T, "v1", &[("vb", Value::Binary(bytes(50, 14)))]);
+    o.update_moving(T, "v2", &[("vb", Value::Binary(bytes(20, 15)))]);
+    o.update(T, "v3", &[("vb", Value::Binary(bytes(5, 16)))]);
+    o.update(T, "w3", &[("vb", Value::Null)]);
+    o.delete(T, &["w4".to_string()]);
+}
+
+#[test]
+fn varbin_fixture_writes_and_reads_back() {
+    let dir = std::env::temp_dir().join(format!("jetdb-varbin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["p2v-jet4.mdb", "p2v-ace14.accdb"] {
+        let src = fixture_path(f);
+        if !src.exists() {
+            println!("skipping {f}: not found");
+            continue;
+        }
+        let mut o = P2Out::open(&src, f, &[("p2_varbin", "tag", None)]);
+        varbin_cases(&mut o);
+        o.finish(&dir);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The length of row 0 of page 1, the global usage map.
 fn global_map_len(s: &mut WriteSession) -> usize {
     let page = s.reader.read_page_copy(1).unwrap();
@@ -752,6 +798,15 @@ fn emit_p2_vm_outputs() {
             "skipping ace14-table1.accdb: {} not found",
             table1.display()
         );
+    }
+
+    for (fixture, name) in [
+        ("p2v-jet4.mdb", "jet4-varbin.mdb"),
+        ("p2v-ace14.accdb", "ace14-varbin.accdb"),
+    ] {
+        let mut o = P2Out::open(&fixture_path(fixture), name, &[("p2_varbin", "tag", None)]);
+        varbin_cases(&mut o);
+        files.push(o.finish(&out));
     }
 
     for (fixture, name) in [
