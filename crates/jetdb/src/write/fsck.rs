@@ -126,7 +126,7 @@ pub struct IndexScope {
     /// and the checker recomputes the findings that depend on it.
     pub pages: BTreeSet<u32>,
     /// SHA-256 over the row pointers of the table and the raw key columns of
-    /// this index (see [`indexes::index_digests`]); `None` when a row could
+    /// this index, in `(page, slot)` order of the header slots; `None` when a row could
     /// not be resolved or keyed.
     pub digest: Option<[u8; 32]>,
 }
