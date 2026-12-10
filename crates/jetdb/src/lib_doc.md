@@ -390,6 +390,7 @@ With the `write` feature (`jetdb = { version = "...", features = ["write"] }`), 
 - `update`: columns that are in no index, on any table. A row that grows past its place moves; its `RowId` stays the same, so the index entries still find it.
 - `rows` lists the live rows with their `RowId`, edits made so far included. `parse_value` reads a value from the text `jetdb export` prints, and `value_text` gives that text.
 - Refused with `WriteError::Unsupported`, before anything changes: linked tables, data macros, validation rules, AutoNumber, calculated, complex, append-only, replication and hyperlink columns, a required or defaulted column left out of an insert, and values that do not fit their column. A failed call leaves the session as it was.
+- A table on which the input already has a checker finding that is not about one index (a row count that does not match its rows, a page it owns that nothing uses) is refused for every operation. An edit can also be refused at save time, with `WriteError::Refused`, when it rewrites a usage-map page shared with another table that has such a finding; `save_to(&mut std::io::sink())` runs every check without writing. `open` refuses encrypted and Jet3 (Access 97) files.
 
 ```rust,no_run
 # #[cfg(feature = "write")]

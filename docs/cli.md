@@ -783,7 +783,7 @@ What can be edited (Jet4, ACE12 and ACE14 files):
 - `insert` and `delete`: tables with no index at all (no primary key, no index, no relationship).
 - `update`: columns that are in no index, on any table. A row that no longer fits where it is moves to a new place, and the index entries still find it.
 
-Refused, with a message naming the table and the reason: system and hidden tables, linked tables, tables with data macros or a validation rule, AutoNumber, calculated, complex (multiple values, attachments), append-only and replication columns, a value for a hyperlink column, and on insert a column with a default value or a required column left out. Nothing is written when a refusal happens.
+Refused, with a message naming the table and the reason: encrypted files (`--password` has no use here), Jet3 files, system and hidden tables, linked tables, tables with data macros or a validation rule, AutoNumber, calculated, complex (multiple values, attachments), append-only and replication columns, a value for a hyperlink column, and on insert a column with a default value or a required column left out. Nothing is written when a refusal happens.
 
 #### Options
 
@@ -795,7 +795,7 @@ Refused, with a message naming the table and the reason: system and hidden table
 
 - `-t`, `--table <TABLE>` — Table name, exact and case-sensitive
 - `--set <COL=VAL>` — A value to store, split at the first `=`; repeat for more columns. A column left out of `insert` is NULL (Yes/No: No)
-- `--where <COL=VAL>` — A value a row must have, compared with the text `jetdb export` prints with its default options (copy floats, dates and binary from there). Several `--where` must all match. `VAL` equal to the `--null` text matches NULL only, never an empty string
+- `--where <COL=VAL>` — A value a row must have, compared with the text `jetdb export` prints with its default options (copy currency, floats, dates and binary from there: Currency prints four decimals, so `amt=7.25` matches nothing and `amt=7.2500` matches). Several `--where` must all match. `VAL` equal to the `--null` text matches NULL only, never an empty string
 - `--expect <N>` — How many rows must match (default: 1). Any other count writes nothing and exits 1
 - `--dry-run` — Run the edit and the save checks in memory, write nothing; `-o` and `--force` are ignored
 
