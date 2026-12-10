@@ -153,15 +153,70 @@ pub(super) fn inline_set(row: &mut [u8], page: u32, on: bool) -> bool {
     true
 }
 
-/// Mark `page` allocated in the global map row: its bit is cleared (a set bit
-/// means free). A page past the range is refused: how Access grows the map
-/// is not recorded yet.
-pub(super) fn global_clear(row: &mut [u8], page: u32) -> Result<(), WriteError> {
-    if inline_set(row, page, false) {
-        Ok(())
-    } else {
-        Err(WriteError::Unsupported("global usage map growth".into()))
+/// Bytes of page-1 free space `grow_global` leaves, so that Access can still
+/// grow the global map itself.
+const GLOBAL_RESERVE: usize = 64;
+
+/// Mark page `n` allocated (its bit cleared: a set bit means free) in the
+/// global map, row 0 of the data page 1 `page1`, growing the row the way
+/// Access does when `n` lies past its coverage.
+///
+/// Growth (VM record `docs/vm-runs/2026-12-10-p1-verify.md`, "Global map
+/// growth"): the coverage becomes `n + 1` rounded up to a multiple of 32
+/// pages; the row keeps its bytes as a prefix and gains `0xFF` bytes (pages
+/// past the end of the file read as free); the row's offset moves down by
+/// the growth, and so does that of every other row, whose bytes are
+/// unchanged; the page's free space shrinks by the growth.
+///
+/// Refused, with `page1` unchanged: a map that is not inline with start 0; a
+/// page 1 with a flagged or broken slot or a free-space field that disagrees
+/// with its slots; a page 1 left with under `GLOBAL_RESERVE` free bytes.
+pub(super) fn grow_global(page1: &mut [u8], n: u32) -> Result<(), WriteError> {
+    let bad = |why: &str| WriteError::Unsupported(format!("global usage map growth: {why}"));
+    if page1.len() != PAGE_SIZE || page1[0] != TYPE_DATA {
+        return Err(bad("page 1 is not a data page"));
     }
+    let parsed = parse_data_page(page1);
+    let free = match parsed.computed_free {
+        Some(f) if usize::from(parsed.free) == f => f,
+        _ => return Err(bad("the slots or free space of page 1 are unsound")),
+    };
+    if parsed.slots.iter().any(|s| !s.ok || s.flags != 0) {
+        return Err(bad("page 1 has a flagged or broken slot"));
+    }
+    let Some(row0) = parsed.slots.first().filter(|s| s.end > s.start + 4) else {
+        return Err(bad("page 1 has no global map row"));
+    };
+    let (start, end) = (row0.start, row0.end);
+    if page1[start] != 0 || page1[start + 1..start + 5] != [0; 4] {
+        return Err(bad("the map is not inline with start 0"));
+    }
+    if inline_set(&mut page1[start..end], n, false) {
+        return Ok(());
+    }
+    let covered = (end - start - 5) as u64 * 8;
+    let new_coverage = (u64::from(n) + 1).next_multiple_of(32);
+    // `n` is past the coverage, so the growth is at least 4 bytes.
+    let k = ((new_coverage - covered) / 8) as usize;
+    if free < k + GLOBAL_RESERVE {
+        return Err(bad(&format!(
+            "page 1 has {free} free bytes, the growth needs {k} and a reserve of {GLOBAL_RESERVE}"
+        )));
+    }
+    let lowest = parsed.slots.iter().map(|s| s.start).min().unwrap_or(start);
+    // Every row moves down by k; the old bytes of row 0 end up as the prefix
+    // of the longer row, and the top k bytes are the new bitmap.
+    page1.copy_within(lowest..PAGE_SIZE, lowest - k);
+    page1[PAGE_SIZE - k..].fill(0xFF);
+    for (i, s) in parsed.slots.iter().enumerate() {
+        let at = 14 + 2 * i;
+        page1[at..at + 2].copy_from_slice(&((s.start - k) as u16).to_le_bytes());
+    }
+    page1[2..4].copy_from_slice(&((free - k) as u16).to_le_bytes());
+    if !inline_set(&mut page1[start - k..], n, false) {
+        return Err(bad(&format!("the grown map does not reach page {n}")));
+    }
+    Ok(())
 }
 
 /// Every page an inline map row marks.

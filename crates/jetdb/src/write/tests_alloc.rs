@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::super::fsck::gate;
-use super::super::pages::Pages;
+use super::super::pages::{parse_data_page, Pages};
 use super::super::tests::{load, u32_at};
 use super::super::{fsck, tdef_raw, umap, FsckReport, Severity, WriteError};
 use super::{serialize, WriteSession};
@@ -109,25 +109,175 @@ fn promote_keeps_row_length_and_pages() {
     assert_eq!(umap::reference_slot(&row, 32_736).unwrap(), (1, 0));
 }
 
-#[test]
-fn global_clear_in_range() {
-    let mut row = inline_row(0, 64);
-    row[5..].fill(0xFF);
-    umap::global_clear(&mut row, 100).unwrap();
-    assert_eq!(row[5 + 12], !(1u8 << 4));
-    assert_eq!(row[5..].iter().map(|b| b.count_zeros()).sum::<u32>(), 1);
+/// A data page of `rows` (row 0 at the end of the page, each next one below),
+/// with a 4-byte owner and a free-space field matching the slots.
+fn data_page(rows: &[Vec<u8>]) -> Vec<u8> {
+    let mut page = vec![0u8; PS];
+    page[0] = 1;
+    page[1] = 1;
+    page[4..8].copy_from_slice(&1u32.to_le_bytes());
+    page[12..14].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+    let mut at = PS;
+    for (i, r) in rows.iter().enumerate() {
+        at -= r.len();
+        page[at..at + r.len()].copy_from_slice(r);
+        page[14 + 2 * i..16 + 2 * i].copy_from_slice(&(at as u16).to_le_bytes());
+    }
+    let free = at - (14 + 2 * rows.len());
+    page[2..4].copy_from_slice(&(free as u16).to_le_bytes());
+    page
+}
+
+/// The global row of `cov` pages with every bit free, a distinctive second
+/// row and a filler row of `filler` bytes (none when 0).
+fn page_one(cov: usize, filler: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut global = inline_row(0, cov / 8);
+    global[5..].fill(0xFF);
+    let row1: Vec<u8> = (0..69u8).map(|b| b.wrapping_mul(7) | 1).collect();
+    let mut rows = vec![global, row1];
+    if filler > 0 {
+        rows.push((0..filler).map(|b| (b % 251) as u8 ^ 0x5A).collect());
+    }
+    (data_page(&rows), rows)
+}
+
+fn slot_starts(page: &[u8]) -> Vec<usize> {
+    parse_data_page(page)
+        .slots
+        .iter()
+        .map(|s| s.start)
+        .collect()
 }
 
 #[test]
-fn global_out_of_range_refused() {
-    let mut row = inline_row(0, 64);
-    row[5..].fill(0xFF);
-    let same = row.clone();
-    match umap::global_clear(&mut row, 512) {
-        Err(WriteError::Unsupported(m)) => assert!(m.contains("global usage map growth"), "{m}"),
+fn global_clear_in_range() {
+    let (mut page, _) = page_one(512, 0);
+    let before = page.clone();
+    umap::grow_global(&mut page, 100).unwrap();
+    // Only the bit changed: no growth.
+    let at = slot_starts(&before)[0] + 5 + 12;
+    assert_eq!(page[at], !(1u8 << 4));
+    page[at] = 0xFF;
+    assert!(page == before);
+}
+
+#[test]
+fn global_grow_repacks_page_one() {
+    let (page, rows) = page_one(512, 100);
+    let mut grown = page.clone();
+    // 512 pages covered; page 600 needs 608: 12 more bytes.
+    umap::grow_global(&mut grown, 600).unwrap();
+    let k = 12;
+    let (old, new) = (parse_data_page(&page), parse_data_page(&grown));
+    assert!(new.defects.is_empty(), "{:?}", new.defects);
+    assert_eq!(usize::from(new.free), usize::from(old.free) - k);
+    assert_eq!(new.computed_free, Some(usize::from(new.free)));
+    assert_eq!(new.slots.len(), 3);
+    for (o, n) in old.slots.iter().zip(&new.slots) {
+        assert_eq!(n.start, o.start - k);
+        assert_eq!(n.flags, 0);
+    }
+    for (i, row) in rows.iter().enumerate().skip(1) {
+        let s = new.slots[i];
+        assert!(&grown[s.start..s.end] == row.as_slice(), "row {i} bytes");
+    }
+    let s = new.slots[0];
+    let row0 = &grown[s.start..s.end];
+    assert_eq!(row0.len(), rows[0].len() + k);
+    assert_eq!(&row0[..rows[0].len()], &rows[0][..]);
+    // The new bitmap is free except for page 600, which is bit 88 of it.
+    let mut want = vec![0xFFu8; k];
+    want[(600 - 512) / 8] &= !(1 << (600 % 8));
+    assert_eq!(&row0[rows[0].len()..], &want[..]);
+    assert_eq!(&grown[..2], &page[..2]);
+    assert_eq!(&grown[4..14], &page[4..14]);
+    // Growth to exactly the end of the new coverage, and one page past it.
+    for (n, extra) in [(639u32, 16usize), (640, 20), (512, 4)] {
+        let mut g = page.clone();
+        umap::grow_global(&mut g, n).unwrap();
+        let s = parse_data_page(&g).slots[0];
+        assert_eq!(s.end - s.start, rows[0].len() + extra, "page {n}");
+        let cov = (n + 1).next_multiple_of(32);
+        let want: BTreeSet<u32> = (0..cov).filter(|&p| p != n).collect();
+        assert_eq!(
+            umap::inline_pages(&g[s.start..s.end]).unwrap(),
+            want,
+            "page {n}"
+        );
+    }
+}
+
+#[test]
+fn global_growth_refused_when_page1_full() {
+    // Growing to page 64 of a 64-page map needs 4 bytes (coverage 96).
+    let k = 4;
+    let (page, _) = page_one(64, 0);
+    let spare = usize::from(parse_data_page(&page).free);
+    // Fill page 1 to exactly k + 64 free bytes: allowed; one fewer: refused.
+    let fill = |free: usize| {
+        let rows = parse_data_page(&page);
+        let mut rows: Vec<Vec<u8>> = rows
+            .slots
+            .iter()
+            .map(|s| page[s.start..s.end].to_vec())
+            .collect();
+        // A new row costs its bytes and a 2-byte slot.
+        rows.push(vec![0x33; spare - free - 2]);
+        data_page(&rows)
+    };
+    let mut ok = fill(k + 64);
+    umap::grow_global(&mut ok, 64).unwrap();
+    assert_eq!(usize::from(parse_data_page(&ok).free), 64);
+    let mut full = fill(k + 63);
+    let same = full.clone();
+    match umap::grow_global(&mut full, 64) {
+        Err(WriteError::Unsupported(m)) => assert!(m.contains("reserve"), "{m}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
-    assert!(row == same);
+    assert!(full == same);
+}
+
+#[test]
+fn global_growth_refuses_unsound_page_one() {
+    let (page, _) = page_one(64, 0);
+    let refuse = |mut p: Vec<u8>, what: &str| {
+        let same = p.clone();
+        assert!(
+            matches!(
+                umap::grow_global(&mut p, 64),
+                Err(WriteError::Unsupported(_))
+            ),
+            "{what}"
+        );
+        assert!(p == same, "{what}: page changed");
+    };
+    let starts = slot_starts(&page);
+    // A flagged slot (any, not only row 0), and a broken one.
+    for flag in [0x4000u16, 0x8000, 0xC000] {
+        let mut p = page.clone();
+        p[16..18].copy_from_slice(&(starts[1] as u16 | flag).to_le_bytes());
+        refuse(p, "flagged row 1");
+    }
+    let mut p = page.clone();
+    p[14..16].copy_from_slice(&(starts[0] as u16 | 0x4000).to_le_bytes());
+    refuse(p, "flagged row 0");
+    let mut p = page.clone();
+    p[16..18].copy_from_slice(&(starts[1] as u16 | 0x2000).to_le_bytes());
+    refuse(p, "reserved bit");
+    // The free-space field disagrees with the slots.
+    let mut p = page.clone();
+    p[2] ^= 1;
+    refuse(p, "free field");
+    // Not an inline map, or a start other than 0.
+    let mut p = page.clone();
+    p[starts[0]] = 1;
+    refuse(p, "reference map");
+    let mut p = page.clone();
+    p[starts[0] + 1] = 8;
+    refuse(p, "start 8");
+    let mut p = page.clone();
+    p[0] = 5;
+    refuse(p, "not a data page");
 }
 
 // -- helpers -----------------------------------------------------------------
@@ -331,24 +481,184 @@ fn append_promotes_owned_map() {
     }
 }
 
-#[test]
-fn append_beyond_global_coverage_rolls_back() {
+/// The 2591-page file with its first append done: the global map covers 2592
+/// pages and 2591 of them are used, so the next page is past the coverage.
+fn at_coverage_edge() -> WriteSession {
     // 2591 pages and a global map that covers 2592: room for one more page.
     let mut s = open("V2007/testIndexCodesV2007.accdb");
-    let (_, owned, free) = table_maps(&mut s, "Table2");
+    let (_, owned, free) = table_maps(&mut s, "MSysACEs");
     assert!(umap::inline_set(&mut map_row(&mut s, owned), 2591, true));
     assert!(umap::inline_set(&mut map_row(&mut s, free), 2591, true));
-    let first = s.append_empty_data_page("Table2").unwrap();
-    assert_eq!(first, 2591);
+    assert_eq!(s.append_empty_data_page("MSysACEs").unwrap(), 2591);
     assert_findings_inherited(&mut s);
-    let after_first = state(&mut s);
-    match s.append_empty_data_page("Table2") {
-        Err(WriteError::Unsupported(m)) => assert!(m.contains("global usage map growth"), "{m}"),
+    assert_eq!(map_row(&mut s, 1 << 8).len(), 5 + 2592 / 8);
+    s
+}
+
+#[test]
+fn append_beyond_global_coverage_grows() {
+    let mut s = at_coverage_edge();
+    let first = s.reader.page_count();
+    assert_eq!(first, 2592);
+    let n = s.append_empty_data_page("MSysACEs").unwrap();
+    assert_eq!(n, 2592);
+    assert!(!s.reader.in_scope());
+    assert!(s.reader.page_count() > 2592);
+    // The page is allocated in the grown map: a set bit would be a free page.
+    let global = map_row(&mut s, 1 << 8);
+    assert_eq!(global.len(), 5 + 2624 / 8);
+    assert!(!umap::inline_pages(&global).unwrap().contains(&n));
+    let (_, owned, _) = table_maps(&mut s, "MSysACEs");
+    assert!(map_pages(&mut s, owned).contains(&n));
+    check_gate(&mut s);
+}
+
+/// Page 1 of the 2591-page file, parsed: its slots and the bytes of each row.
+fn page_one_rows(s: &mut WriteSession) -> (Vec<u8>, Vec<(usize, Vec<u8>)>) {
+    let page = s.reader.read_page_copy(1).unwrap();
+    let rows = parse_data_page(&page)
+        .slots
+        .iter()
+        .map(|r| (r.start, page[r.start..r.end].to_vec()))
+        .collect();
+    (page, rows)
+}
+
+#[test]
+fn global_map_grows_like_access() {
+    let mut s = open("V2007/testIndexCodesV2007.accdb");
+    // Source facts the rest relies on (the VM-recorded layout).
+    let (src_page, src_rows) = page_one_rows(&mut s);
+    assert_eq!(s.reader.page_count(), 2591);
+    assert_eq!(src_rows.len(), 2);
+    assert_eq!(src_rows[0].1.len(), 5 + 2592 / 8);
+    assert_eq!(u16::from_le_bytes([src_page[2], src_page[3]]), 3680);
+    let mut s = at_coverage_edge();
+    let (before, rows_before) = page_one_rows(&mut s);
+
+    let n = s.append_empty_data_page("MSysACEs").unwrap();
+    assert_eq!(n, 2592);
+    let (after, rows_after) = page_one_rows(&mut s);
+
+    // Coverage 2592 -> 2624: row 0 is 4 bytes longer.
+    assert_eq!(rows_after[0].1.len(), rows_before[0].1.len() + 4);
+    // Row 1 is byte-identical and only its offset moved; every offset is -4.
+    assert!(rows_after[1].1 == rows_before[1].1);
+    for (b, a) in rows_before.iter().zip(&rows_after) {
+        assert_eq!(a.0, b.0 - 4);
+    }
+    assert_eq!(rows_after.len(), 2);
+    assert_eq!(
+        u16::from_le_bytes([after[2], after[3]]),
+        u16::from_le_bytes([before[2], before[3]]) - 4
+    );
+    assert_eq!(&after[4..14], &before[4..14]);
+    // The old bitmap is the prefix, except the bits of the appended pages;
+    // the padding past the end of the file is free.
+    let total = s.reader.page_count();
+    let mut want = rows_before[0].1.clone();
+    want.extend([0xFF; 4]);
+    for p in 2592..total {
+        want[5 + p as usize / 8] &= !(1 << (p % 8));
+    }
+    assert!(rows_after[0].1 == want, "global map bytes");
+    let free: BTreeSet<u32> = umap::inline_pages(&rows_after[0].1).unwrap();
+    assert!((total..2624).all(|p| free.contains(&p)));
+    // The same through the save path: fsck and the gate.
+    let mut out = Vec::new();
+    s.save_to(&mut out).unwrap();
+    let rep = fsck(&mut super::super::tests::reader(out)).unwrap();
+    assert!(rep
+        .findings
+        .iter()
+        .all(|f| s.source_report.findings.contains(f)));
+}
+
+#[test]
+fn global_growth_fault_restores_state() {
+    let mut s = at_coverage_edge();
+    // Every step of the growing append fails once; each failure restores the
+    // session byte for byte (checked inside `fault_everywhere`).
+    let (n, steps) = fault_everywhere(&mut s, |s| s.append_empty_data_page("MSysACEs"));
+    assert_eq!(n, 2592);
+    assert!(steps >= 4, "{steps} steps");
+    assert_eq!(map_row(&mut s, 1 << 8).len(), 5 + 2624 / 8);
+    check_gate(&mut s);
+}
+
+/// Add a filler row to page 1 so that `free` bytes stay free.
+fn fill_page_one(s: &mut WriteSession, free: usize) {
+    let mut page = s.reader.read_page_copy(1).unwrap();
+    let parsed = parse_data_page(&page);
+    let rows = parsed.slots.len();
+    let lowest = parsed.slots.iter().map(|r| r.start).min().unwrap();
+    let have = usize::from(parsed.free);
+    // The row costs its bytes and a slot.
+    let len = have - free - 2;
+    page[lowest - len..lowest].fill(0x33);
+    page[14 + 2 * rows..16 + 2 * rows].copy_from_slice(&((lowest - len) as u16).to_le_bytes());
+    page[12..14].copy_from_slice(&(rows as u16 + 1).to_le_bytes());
+    page[2..4].copy_from_slice(&(free as u16).to_le_bytes());
+    s.staged(|s| s.reader.write_page(1, page).map_err(Into::into))
+        .unwrap();
+}
+
+#[test]
+fn global_growth_refused_when_page1_full_in_session() {
+    // The growth is 4 bytes; 64 more stay free.
+    let mut s = at_coverage_edge();
+    fill_page_one(&mut s, 4 + 63);
+    let before = state(&mut s);
+    match s.append_empty_data_page("MSysACEs") {
+        Err(WriteError::Unsupported(m)) => assert!(m.contains("reserve"), "{m}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
     assert!(!s.reader.in_scope());
-    assert!(state(&mut s) == after_first);
+    assert!(state(&mut s) == before);
     assert_eq!(s.reader.page_count(), 2592);
+
+    let mut s = at_coverage_edge();
+    fill_page_one(&mut s, 4 + 64);
+    assert_eq!(s.append_empty_data_page("MSysACEs").unwrap(), 2592);
+    let page = s.reader.read_page_copy(1).unwrap();
+    assert_eq!(parse_data_page(&page).free, 64);
+    assert_eq!(parse_data_page(&page).computed_free, Some(64));
+}
+
+#[test]
+fn map_row_on_page1_reread_after_growth() {
+    // Row 1 of page 1 is an inline map of 512 pages. Adding page 2591 to it
+    // promotes it to a reference map, whose bitmap page is page 2592: past
+    // the coverage of the global map, so the page that holds the row is
+    // repacked between the promotion and the pointer write.
+    let mut s = open("V2007/testIndexCodesV2007.accdb");
+    let map = (1 << 8) | 1;
+    let (_, rows) = page_one_rows(&mut s);
+    assert_eq!(rows[1].1[0], 0, "an inline map");
+    let old = map_pages(&mut s, map);
+    let mut content = vec![0u8; PS];
+    content[0] = 4;
+    let n = s.alloc_page(content, &[map]).unwrap();
+    assert_eq!(n, 2591);
+    assert_eq!(s.reader.page_count(), 2593);
+
+    let global = map_row(&mut s, 1 << 8);
+    assert_eq!(global.len(), 5 + 2624 / 8);
+    let used = umap::inline_pages(&global).unwrap();
+    assert!(!used.contains(&2591) && !used.contains(&2592));
+    let row = map_row(&mut s, map);
+    assert_eq!(row[0], 1);
+    assert_eq!(row.len(), rows[1].1.len());
+    assert_eq!(umap::reference_slot(&row, n).unwrap(), (0, 2592));
+    let mut want = old;
+    want.insert(n);
+    assert!(map_pages(&mut s, map) == want);
+    assert_eq!(s.reader.read_page_copy(2592).unwrap()[0], 5);
+    // Both rows of page 1 are still where its slots say.
+    let (page, after) = page_one_rows(&mut s);
+    assert_eq!(after[0].1.len(), 5 + 2624 / 8);
+    assert_eq!(after[1].0, rows[1].0 - 4);
+    assert_eq!(parse_data_page(&page).computed_free, Some(3676));
 }
 
 #[test]
@@ -356,15 +666,16 @@ fn failed_nested_step_keeps_the_enclosing_one() {
     // An enclosing step that handles a failed inner allocation keeps its own
     // writes, and the failed one leaves nothing behind.
     let mut alone = open("V2007/testIndexCodesV2007.accdb");
-    alone.append_empty_data_page("Table2").unwrap();
+    alone.append_empty_data_page("MSysACEs").unwrap();
     let mut s = open("V2007/testIndexCodesV2007.accdb");
     let first = s
         .staged(|s| {
-            let first = s.append_empty_data_page("Table2")?;
-            assert!(matches!(
-                s.append_empty_data_page("Table2"),
-                Err(WriteError::Unsupported(_))
-            ));
+            let first = s.append_empty_data_page("MSysACEs")?;
+            // The second allocation fails at its second write.
+            s.reader.fail_writes_after(Some(1));
+            let inner = s.append_empty_data_page("MSysACEs");
+            s.reader.fail_writes_after(None);
+            assert!(matches!(inner, Err(WriteError::File(FileError::Io(_)))));
             assert!(s.reader.in_scope());
             Ok(first)
         })

@@ -369,15 +369,16 @@ impl WriteSession {
         Ok((host, page, start, end))
     }
 
-    /// Mark page `n` allocated in the global map (page 1, row 0).
+    /// Mark page `n` allocated in the global map (page 1, row 0), growing the
+    /// map when `n` is past its coverage. Growth repacks page 1, so a caller
+    /// that holds a copy of that page or a byte range in it must read it
+    /// again afterwards.
     fn clear_global(&mut self, n: u32) -> Result<(), WriteError> {
         let (host, mut page, start, end) = self.map_row(1 << 8)?;
-        if page[start] != 0 {
-            return Err(WriteError::Unsupported(
-                "a global usage map that is not inline".into(),
-            ));
+        if page[start] == 0 && umap::inline_set(&mut page[start..end], n, false) {
+            return self.reader.write_page(host, page).map_err(Into::into);
         }
-        umap::global_clear(&mut page[start..end], n)?;
+        umap::grow_global(&mut page, n)?;
         self.reader.write_page(host, page)?;
         Ok(())
     }
