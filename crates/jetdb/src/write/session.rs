@@ -300,6 +300,12 @@ impl WriteSession {
         Ok(canonical == source.canonical)
     }
 
+    /// The catalog of the session's snapshot, with the pending edits: the
+    /// objects a caller decides policy on, read from the same bytes it edits.
+    pub fn catalog(&mut self) -> Result<Vec<crate::catalog::CatalogEntry>, WriteError> {
+        Ok(read_catalog(&mut self.reader)?)
+    }
+
     /// The definition of the local table `table` as the session sees it now,
     /// with the pending edits. Refuses an unknown name and a linked table with
     /// [`WriteError::Unsupported`].

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Args, CommandFactory, Subcommand};
 use jetdb::format::ObjectType;
 use jetdb::write::{parse_value, value_text, RowId, WriteError, WriteSession};
-use jetdb::{read_catalog, ColumnDef, PageReader, Value};
+use jetdb::{ColumnDef, Value};
 
 use crate::CliError;
 
@@ -129,7 +129,9 @@ pub fn cmd_edit(args: EditArgs, password: Option<&str>) -> ExitCode {
             )
             .exit();
     }
-    crate::exit_code(run_edit(&args, dry_run, password))
+    // The session opens only unencrypted files, so a password has no use here.
+    let _ = password;
+    crate::exit_code(run_edit(&args, dry_run))
 }
 
 /// What a finished operation reports.
@@ -139,12 +141,12 @@ struct Done {
     rows: usize,
 }
 
-fn run_edit(args: &EditArgs, dry_run: bool, password: Option<&str>) -> Result<(), CliError> {
+fn run_edit(args: &EditArgs, dry_run: bool) -> Result<(), CliError> {
     let mut session = WriteSession::open(&args.file)?;
     let null = args.null_string.as_str();
     let done = match &args.command {
         EditCommands::Insert(a) => {
-            check_table(&args.file, &a.table, password)?;
+            check_table(&mut session, &a.table)?;
             let set = resolve_set(&mut session, &a.table, &a.set, null)?;
             let values: Vec<(&str, Value)> =
                 set.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
@@ -156,7 +158,7 @@ fn run_edit(args: &EditArgs, dry_run: bool, password: Option<&str>) -> Result<()
             }
         }
         EditCommands::Update(a) => {
-            check_table(&args.file, &a.table, password)?;
+            check_table(&mut session, &a.table)?;
             let set = resolve_set(&mut session, &a.table, &a.set, null)?;
             let ids = matching_rows(&mut session, &a.table, &a.where_, a.expect, null)?;
             let values: Vec<(&str, Value)> =
@@ -169,7 +171,7 @@ fn run_edit(args: &EditArgs, dry_run: bool, password: Option<&str>) -> Result<()
             }
         }
         EditCommands::Delete(a) => {
-            check_table(&args.file, &a.table, password)?;
+            check_table(&mut session, &a.table)?;
             let ids = matching_rows(&mut session, &a.table, &a.where_, a.expect, null)?;
             let rows = session.delete(&a.table, &ids)?;
             Done {
@@ -215,9 +217,10 @@ fn save(session: &mut WriteSession, out: &Path, force: bool) -> Result<(), CliEr
 /// Refuse a table that is unknown, a system table or a hidden one. The
 /// library does not refuse the last two (it edits MSysAccessStorage for
 /// itself), so the command line does.
-fn check_table(file: &Path, table: &str, password: Option<&str>) -> Result<(), CliError> {
-    let mut reader = PageReader::open_with_password(file, password)?;
-    let catalog = read_catalog(&mut reader)?;
+fn check_table(session: &mut WriteSession, table: &str) -> Result<(), CliError> {
+    // From the session's snapshot, not by reopening the file: the file may
+    // have changed since the session read it.
+    let catalog = session.catalog()?;
     let entry = catalog
         .iter()
         .find(|e| e.object_type == ObjectType::Table && e.name == table)
@@ -336,6 +339,26 @@ mod tests {
         assert!(row_matches(&row, &[(2, Some("7")), (1, None)]));
         assert!(!row_matches(&row, &[(2, Some("07"))]));
         assert!(!row_matches(&row, &[(2, Some("7")), (0, None)]));
+    }
+
+    #[test]
+    fn check_table_reads_the_session_snapshot() {
+        let src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../jetdb/tests/write-fixtures/p2-jet4.mdb");
+        if !src.exists() {
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("jetdb-check-table-{}.mdb", std::process::id()));
+        std::fs::copy(&src, &path).unwrap();
+        let mut session = WriteSession::open(&path).unwrap();
+        // The file changes under the session: the policy must not follow it.
+        std::fs::write(&path, b"not a database").unwrap();
+        let ok = check_table(&mut session, "p2_empty");
+        let system = check_table(&mut session, "MSysObjects");
+        std::fs::remove_file(&path).unwrap();
+        assert!(ok.is_ok(), "the snapshot still has p2_empty");
+        assert!(system.is_err());
     }
 
     #[test]
