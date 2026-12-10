@@ -10,6 +10,8 @@ const TYPE_TDEF: u8 = 0x02;
 
 // Offsets from the start of the tdef buffer (docs/write-format-notes.md).
 const ROW_COUNT: usize = 16;
+const MAX_COLS: usize = 41;
+const VAR_COLS: usize = 43;
 const COLS: usize = 45;
 const LOGICAL_IDXS: usize = 47;
 const REAL_IDXS: usize = 51;
@@ -59,6 +61,12 @@ pub(super) struct RawTdef {
     pub chain: Vec<u32>,
     pub num_rows: u32,
     pub num_real_idxs: u32,
+    /// Column slots a row has: the highest column number ever used, plus one.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub max_cols: u16,
+    /// Variable columns of the table: the offset entries a new row carries.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub var_cols: u16,
     pub owned_map: u32,
     pub free_map: u32,
     pub columns: Vec<RawColumn>,
@@ -185,6 +193,8 @@ pub(super) fn parse(pc: &mut Pages, tdef_page: u32) -> Result<RawTdef, String> {
         chain,
         num_rows: u32_at(&buf, ROW_COUNT),
         num_real_idxs,
+        max_cols: u16_at(&buf, MAX_COLS),
+        var_cols: u16_at(&buf, VAR_COLS),
         owned_map: u32_at(&buf, OWNED_MAP),
         free_map: u32_at(&buf, FREE_MAP),
         columns,

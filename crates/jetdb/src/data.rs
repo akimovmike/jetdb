@@ -488,7 +488,35 @@ fn row_values(
     else {
         return None;
     };
-    let cracked = crack_row(&data[start..start + size], is_jet3, has_var_cols).ok()?;
+    values_of(reader, &data[start..start + size], table, calculated, read)
+}
+
+/// The values of the row `row` of `table`, whose bytes are those of a row
+/// found in a data page, as [`TableRows`] reads them; `None` if it cannot be
+/// read. `calculated` gives the result types of the calculated columns, as for
+/// [`read_row_at`].
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn row_values_of(
+    reader: &mut PageReader,
+    row: &[u8],
+    table: &TableDef,
+    calculated: &HashMap<String, ColumnType>,
+) -> Option<Vec<Value>> {
+    let read = vec![true; table.columns.len()];
+    values_of(reader, row, table, calculated, &read)
+}
+
+/// The values of the columns marked in `read` of the row `row`, the others
+/// `Null`.
+fn values_of(
+    reader: &mut PageReader,
+    row: &[u8],
+    table: &TableDef,
+    calculated: &HashMap<String, ColumnType>,
+    read: &[bool],
+) -> Option<Vec<Value>> {
+    let is_jet3 = reader.header().version.is_jet3();
+    let cracked = crack_row(row, is_jet3, has_var_cols(table)).ok()?;
     Some(
         table
             .columns
@@ -3696,6 +3724,37 @@ mod tests {
         let result = calculated_result_types(&props);
         assert_eq!(result.get("fullnamefnln"), Some(&ColumnType::Text));
         assert_eq!(result.get("employeeid"), None);
+    }
+
+    /// `row_values_of` decodes the bytes of a row as the table reader does,
+    /// calculated columns included.
+    #[test]
+    fn row_values_of_matches_the_rows_the_reader_gives() {
+        for file in ["V2010/calcFieldTestV2010.accdb", "V2003/testV2003.mdb"] {
+            let path = skip_if_missing!(file);
+            let mut reader = PageReader::open(&path).unwrap();
+            let catalog = crate::catalog::read_catalog(&mut reader).unwrap();
+            let entry = catalog.iter().find(|e| e.name == "Table1").unwrap();
+            let table =
+                crate::table::read_table_def(&mut reader, &entry.name, entry.table_page).unwrap();
+            let calculated = calculated_column_types_in(&catalog, &table);
+            let mut rows = TableRows::new(&table, &calculated);
+            let mut seen = 0;
+            while let Some(row) = rows.next_row(&mut reader).unwrap() {
+                let page_num = table.data_pages[row.position.page as usize];
+                let data = reader.read_page_copy(page_num).unwrap();
+                let (start, size) =
+                    crate::file::find_row(reader.format(), &data, page_num, row.position.row)
+                        .unwrap();
+                let got =
+                    row_values_of(&mut reader, &data[start..start + size], &table, &calculated);
+                assert_eq!(got, Some(row.values), "{file} {:?}", row.position);
+                seen += 1;
+            }
+            assert!(seen > 0, "{file}");
+            // Bytes that are not a row give None, not a panic.
+            assert_eq!(row_values_of(&mut reader, &[1], &table, &calculated), None);
+        }
     }
 
     /// The ResultType properties of Table1 in calcFieldTestV2010.accdb, where

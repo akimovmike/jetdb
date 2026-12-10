@@ -9,6 +9,7 @@ use super::fsck::{Defect, FindingKind};
 use super::keys::Raw;
 use super::lval;
 use super::pages::Pages;
+use super::WriteError;
 use crate::encoding::{self, TextEncoding};
 use crate::format::ColumnType;
 use crate::table::{ColumnDef, TableDef};
@@ -112,6 +113,314 @@ fn crack(row: &[u8], has_var_cols: bool) -> Result<Cracked<'_>, Defect> {
         fixed_end: table_start,
         var_offsets,
     })
+}
+
+/// The longest row Access writes in a Jet4/ACE data page (Jackcess
+/// `Jet4Format.defineMaxRowSize`).
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) const MAX_ROW: usize = 4060;
+
+/// What a value encoder hands to [`RawRow::set`].
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Encoded {
+    /// The bytes of a fixed-size column.
+    Fixed(Vec<u8>),
+    /// The bytes of a variable-length column.
+    Var(Vec<u8>),
+    /// A Boolean, which lives in the null mask alone.
+    Bool(bool),
+    Null,
+}
+
+/// A row as the parts [`crack`] finds, with no knowledge of columns.
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RawRow {
+    pub col_count: u16,
+    /// `row[2..]` up to the first variable column (up to the null mask
+    /// without variable columns): the whole fixed area, with the gaps and
+    /// the bytes of deleted columns Access leaves in it.
+    pub head: Vec<u8>,
+    /// The data of each variable column of the row, by variable column number.
+    pub vars: Vec<Vec<u8>>,
+    /// The bytes between the end of the variable data and the offset table.
+    pub gap: Vec<u8>,
+    pub mask: Vec<u8>,
+    /// Whether the table has variable columns, so the row has an offset table.
+    pub has_var: bool,
+}
+
+/// Split `row` into its positional parts. With variable columns the first
+/// variable offset must lie in `2..=` the start of the offset table, which
+/// [`crack`] does not check and the slice below needs.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) fn raw_row(row: &[u8], has_var_cols: bool) -> Result<RawRow, Defect> {
+    let c = crack(row, has_var_cols)?;
+    let col_count = u16::from_le_bytes([row[0], row[1]]);
+    let mask_start = row.len() - c.null_mask.len();
+    let mask = c.null_mask.to_vec();
+    if !has_var_cols {
+        return Ok(RawRow {
+            col_count,
+            head: row[2..mask_start].to_vec(),
+            vars: Vec::new(),
+            gap: Vec::new(),
+            mask,
+            has_var: false,
+        });
+    }
+    let first = c.var_offsets[0];
+    if first < 2 || first > c.fixed_end {
+        return Err(bad(format!(
+            "variable data starts at {first}, outside 2..={}",
+            c.fixed_end
+        )));
+    }
+    let vars = c
+        .var_offsets
+        .windows(2)
+        .map(|w| row[w[0]..w[1]].to_vec())
+        .collect();
+    let eod = c.var_offsets[c.var_offsets.len() - 1];
+    Ok(RawRow {
+        col_count,
+        head: row[2..first].to_vec(),
+        vars,
+        gap: row[eod..c.fixed_end].to_vec(),
+        mask,
+        has_var: true,
+    })
+}
+
+/// The byte of the null mask and the bit in it that belong to a column.
+fn mask_bit(col_num: usize) -> (usize, u8) {
+    (col_num / 8, 1 << (col_num % 8))
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl RawRow {
+    /// The row bytes: the exact inverse of [`raw_row`]. The end of the
+    /// variable data is written before the offsets, ahead of `gap`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend_from_slice(&self.col_count.to_le_bytes());
+        out.extend_from_slice(&self.head);
+        if self.has_var {
+            let mut offsets = vec![out.len() as u16];
+            for v in &self.vars {
+                out.extend_from_slice(v);
+                offsets.push(out.len() as u16);
+            }
+            out.extend_from_slice(&self.gap);
+            for off in offsets.iter().rev() {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+            out.extend_from_slice(&(self.vars.len() as u16).to_le_bytes());
+        }
+        out.extend_from_slice(&self.mask);
+        out
+    }
+
+    /// The length of [`to_bytes`](Self::to_bytes).
+    pub fn len(&self) -> usize {
+        let table = if self.has_var {
+            2 * (self.vars.len() + 2)
+        } else {
+            0
+        };
+        2 + self.head.len()
+            + self.vars.iter().map(Vec::len).sum::<usize>()
+            + self.gap.len()
+            + table
+            + self.mask.len()
+    }
+
+    /// Grow the row to `len` bytes by lengthening `gap`, which sits behind the
+    /// end of the variable data, or without variable columns the end of
+    /// `head`: an in-place rewrite then keeps the span of the old row
+    /// (Jackcess `padRowBuffer`). A row that is long enough, or a `len` past
+    /// [`MAX_ROW`], is left alone.
+    pub fn pad_to(&mut self, len: usize) {
+        let now = self.len();
+        if now >= len || len > MAX_ROW {
+            return;
+        }
+        let extra = len - now;
+        let tail = if self.has_var {
+            &mut self.gap
+        } else {
+            &mut self.head
+        };
+        tail.resize(tail.len() + extra, 0);
+    }
+
+    /// Store `value` for `col` of the table `table`. This is the only place
+    /// that knows which bytes a column owns; every other byte of the row is
+    /// kept.
+    ///
+    /// A Boolean has only its mask bit. A fixed column owns
+    /// `head[fixed_offset..][..len]`, a variable one `vars[var_col_num]`; the
+    /// readers choose the area by `is_fixed` as well (`data.rs`
+    /// `read_column_value`). NULL clears the mask bit and zeroes or empties
+    /// the column's bytes.
+    ///
+    /// Refuses a column the row is too short to have (rows written before the
+    /// column was added are not widened), a value of the wrong kind for the
+    /// column, a column whose type and `is_fixed` disagree (a fixed-flag Text
+    /// or Binary, a number stored as variable), and a row that would pass
+    /// [`MAX_ROW`] by this change.
+    pub fn set(&mut self, table: &str, col: &ColumnDef, value: Encoded) -> Result<(), WriteError> {
+        let refuse = |why: String| {
+            Err(WriteError::Unsupported(format!(
+                "table {table}, column {}: {why}",
+                col.name
+            )))
+        };
+        let n = usize::from(col.col_num);
+        if n >= usize::from(self.col_count) || n / 8 >= self.mask.len() {
+            return refuse(format!(
+                "the row has {} columns, this is column number {n}",
+                self.col_count
+            ));
+        }
+        let (byte, bit) = mask_bit(n);
+        let is_bool = col.col_type == ColumnType::Boolean && (col.is_fixed || !col.is_calculated);
+        if is_bool {
+            let on = match value {
+                Encoded::Bool(b) => b,
+                Encoded::Null => false,
+                _ => return refuse("a Boolean takes a Boolean value".into()),
+            };
+            self.mask[byte] = if on {
+                self.mask[byte] | bit
+            } else {
+                self.mask[byte] & !bit
+            };
+            return Ok(());
+        }
+        if col.col_type.fixed_size().is_some() != col.is_fixed {
+            return refuse(format!(
+                "a {:?} column stored as {}",
+                col.col_type,
+                if col.is_fixed { "fixed" } else { "variable" }
+            ));
+        }
+        let present = !matches!(value, Encoded::Null);
+        if col.is_fixed {
+            let len = fixed_len(col);
+            let start = usize::from(col.fixed_offset);
+            let Some(area) = self.head.get_mut(start..start + len) else {
+                return refuse(format!(
+                    "the fixed data of the row ends at {}, the column needs {start}..{}",
+                    self.head.len(),
+                    start + len
+                ));
+            };
+            match value {
+                Encoded::Fixed(bytes) if bytes.len() == len => area.copy_from_slice(&bytes),
+                Encoded::Fixed(bytes) => {
+                    return refuse(format!("{} bytes for a column of {len}", bytes.len()))
+                }
+                Encoded::Null => area.fill(0),
+                _ => return refuse("a fixed column takes fixed bytes or NULL".into()),
+            }
+        } else {
+            let k = usize::from(col.var_col_num);
+            let Some(old) = self.vars.get(k).map(Vec::len) else {
+                return refuse(format!(
+                    "the row has {} variable columns, this is number {k}",
+                    self.vars.len()
+                ));
+            };
+            match value {
+                Encoded::Var(bytes) => {
+                    let after = self.len() - old + bytes.len();
+                    if bytes.len() > old && after > MAX_ROW {
+                        return refuse(format!("the row would be {after} bytes, over {MAX_ROW}"));
+                    }
+                    self.vars[k] = bytes;
+                }
+                Encoded::Null => self.vars[k].clear(),
+                _ => return refuse("a variable column takes variable bytes or NULL".into()),
+            }
+        }
+        if present {
+            self.mask[byte] |= bit;
+        } else {
+            self.mask[byte] &= !bit;
+        }
+        Ok(())
+    }
+
+    /// The row to start an insert from: `max_cols` columns (tdef +41), the
+    /// fixed area as long as the highest non-Boolean fixed column reaches,
+    /// `var_cols` (tdef +43) empty variable slots, no gap, every column NULL.
+    ///
+    /// A Boolean takes no bytes of the fixed area, whatever offset the tdef
+    /// gives it; Access writes the same (docs/write-plan-p2.md, Semantics 2).
+    ///
+    /// Refuses a table whose variable columns disagree with `var_cols`, a
+    /// column number past `max_cols`, two non-Boolean fixed columns that
+    /// overlap, a table with no non-Boolean column, and a row over
+    /// [`MAX_ROW`].
+    pub fn empty(def: &TableDef, max_cols: u16, var_cols: u16) -> Result<Self, WriteError> {
+        let refuse = |why: String| {
+            Err(WriteError::Unsupported(format!(
+                "table {}: {why}",
+                def.name
+            )))
+        };
+        let has_var = def.columns.iter().any(|c| !c.is_fixed);
+        if has_var != (var_cols > 0) {
+            return refuse(format!(
+                "the table definition has {var_cols} variable columns but the columns {} one",
+                if has_var { "include" } else { "lack" }
+            ));
+        }
+        if let Some(c) = def.columns.iter().find(|c| c.col_num >= max_cols) {
+            return refuse(format!(
+                "column {} is number {}, the table definition has room for {max_cols}",
+                c.name, c.col_num
+            ));
+        }
+        if def
+            .columns
+            .iter()
+            .all(|c| c.col_type == ColumnType::Boolean)
+        {
+            return refuse("it has no column but Booleans, whose layout is not understood".into());
+        }
+        let mut ranges: Vec<(usize, usize, &str)> = def
+            .columns
+            .iter()
+            .filter(|c| c.is_fixed && c.col_type != ColumnType::Boolean)
+            .map(|c| {
+                let start = usize::from(c.fixed_offset);
+                (start, start + fixed_len(c), c.name.as_str())
+            })
+            .collect();
+        ranges.sort();
+        if let Some(w) = ranges.windows(2).find(|w| w[0].1 > w[1].0) {
+            return refuse(format!("fixed columns {} and {} overlap", w[0].2, w[1].2));
+        }
+        let head = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+        let row = Self {
+            col_count: max_cols,
+            head: vec![0; head],
+            vars: vec![Vec::new(); usize::from(var_cols)],
+            gap: Vec::new(),
+            mask: vec![0; usize::from(max_cols).div_ceil(8)],
+            has_var,
+        };
+        if row.len() > MAX_ROW {
+            return refuse(format!(
+                "an empty row is {} bytes, over {MAX_ROW}",
+                row.len()
+            ));
+        }
+        Ok(row)
+    }
 }
 
 impl Cracked<'_> {
@@ -282,3 +591,7 @@ fn var_cell(
         _ => Ok(Cell::Other),
     }
 }
+
+#[cfg(test)]
+#[path = "tests_rows.rs"]
+mod tests_rows;
