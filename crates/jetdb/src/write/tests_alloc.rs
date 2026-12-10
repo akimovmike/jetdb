@@ -286,7 +286,7 @@ fn open(name: &str) -> WriteSession {
     WriteSession::from_bytes(load(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-fn state(s: &mut WriteSession) -> (Vec<u8>, BTreeSet<u32>, u32) {
+pub(super) fn state(s: &mut WriteSession) -> (Vec<u8>, BTreeSet<u32>, u32) {
     (
         serialize(&mut s.reader).unwrap(),
         s.reader.dirty_pages(),
@@ -337,7 +337,7 @@ fn assert_clean_hosts(s: &WriteSession, table: &str, maps: &[u32]) {
 }
 
 /// fsck of the serialized session: no `Error`, save-eligible.
-fn check(s: &mut WriteSession) -> FsckReport {
+pub(super) fn check(s: &mut WriteSession) -> FsckReport {
     let bytes = serialize(&mut s.reader).unwrap();
     let rep = fsck(&mut super::super::tests::reader(bytes)).unwrap();
     let errors: Vec<_> = rep
@@ -351,7 +351,7 @@ fn check(s: &mut WriteSession) -> FsckReport {
 }
 
 /// `check` and the gate against the source.
-fn check_gate(s: &mut WriteSession) {
+pub(super) fn check_gate(s: &mut WriteSession) {
     let rep = check(s);
     if let Err(f) = gate(&rep, &s.source_report, &s.reader.dirty_pages()) {
         panic!("gate refused: {f:#?}");
@@ -369,7 +369,7 @@ fn assert_findings_inherited(s: &mut WriteSession) {
 /// Run `op` with a write fault injected at step 0, 1, 2, ... until it
 /// succeeds; every failure must leave the session byte-for-byte as it was.
 /// Gives the result and the number of steps `op` needs.
-fn fault_everywhere<T>(
+pub(super) fn fault_everywhere<T>(
     s: &mut WriteSession,
     mut op: impl FnMut(&mut WriteSession) -> Result<T, WriteError>,
 ) -> (T, u32) {

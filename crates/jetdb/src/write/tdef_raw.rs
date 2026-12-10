@@ -62,10 +62,8 @@ pub(super) struct RawTdef {
     pub num_rows: u32,
     pub num_real_idxs: u32,
     /// Column slots a row has: the highest column number ever used, plus one.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub max_cols: u16,
     /// Variable columns of the table: the offset entries a new row carries.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub var_cols: u16,
     pub owned_map: u32,
     pub free_map: u32,

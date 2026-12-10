@@ -25,7 +25,6 @@ const MONEY_SCALE: usize = 4;
 /// cannot hold, and a column of a type that is not written (BigInt,
 /// DateTimeExtended, Unknown, Complex). NULL is `Encoded::Null` for a type
 /// that is written.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn encode(col: &ColumnDef, value: &Value) -> Result<Encoded, WriteError> {
     let refuse = |why: String| {
         Err(WriteError::Unsupported(format!(
@@ -92,7 +91,7 @@ pub(super) fn encode(col: &ColumnDef, value: &Value) -> Result<Encoded, WriteErr
 }
 
 /// Whether columns of `ty` can be written.
-fn is_written(ty: ColumnType) -> bool {
+pub(super) fn is_written(ty: ColumnType) -> bool {
     matches!(
         ty,
         ColumnType::Boolean

@@ -10,13 +10,16 @@ use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows, test))]
 use sha2::{Digest, Sha256};
 
+use super::edit::{self, RowId};
 use super::fsck::{fsck, gate, FsckReport};
 use super::pages::{empty_data_page, parse_data_page, Pages, TYPE_DATA};
 use super::{caps, tdef_raw, umap, WriteError};
 use crate::catalog::{find_table, read_catalog};
+use crate::data::Value;
 #[cfg(any(unix, windows, test))]
 use crate::file::MAX_PAGES;
 use crate::file::{mask_header, FileError, PageReader};
+use crate::table::TableDef;
 
 /// The most bytes a database can have (2 GiB).
 #[cfg(any(unix, windows, test))]
@@ -41,7 +44,7 @@ pub struct WriteSession {
     pub(super) reader: PageReader,
     #[cfg(any(unix, windows))]
     source: Option<SourceId>,
-    source_report: FsckReport,
+    pub(super) source_report: FsckReport,
 }
 
 impl WriteSession {
@@ -297,6 +300,48 @@ impl WriteSession {
         Ok(canonical == source.canonical)
     }
 
+    /// The definition of the local table `table` as the session sees it now,
+    /// with the pending edits. Refuses an unknown name and a linked table with
+    /// [`WriteError::Unsupported`].
+    pub fn table_def(&mut self, table: &str) -> Result<TableDef, WriteError> {
+        edit::table_def(self, table)
+    }
+
+    /// The live rows of `table` in (page, slot) order of their header slots,
+    /// the values in the order of [`TableDef::columns`], read through the
+    /// pending edits. A moved row is listed under the id of its stub.
+    ///
+    /// A row that counts as live but cannot be read is an error, never
+    /// skipped, so a caller that selects rows by value cannot miss one.
+    pub fn rows(&mut self, table: &str) -> Result<Vec<(RowId, Vec<Value>)>, WriteError> {
+        edit::rows(self, table)
+    }
+
+    /// Add one row to `table`. A column not in `values` is NULL (a Boolean,
+    /// false). Returns the id of the new row.
+    ///
+    /// Refuses with [`WriteError::Unsupported`], before anything changes, a
+    /// table with an index, a rule, a calculated, AutoNumber or complex
+    /// column and the like (see docs/write-plan-p2.md, "Refusals"), a column
+    /// that is unknown or given twice, no value at all, a Required column or
+    /// one with a default that is not given, and a row over 4060 bytes. A
+    /// failure leaves the session as it was. Findings of other tables that
+    /// share a usage-map page with this one refuse at the save, not here.
+    pub fn insert(&mut self, table: &str, values: &[(&str, Value)]) -> Result<RowId, WriteError> {
+        edit::insert(self, table, values)
+    }
+
+    /// Delete the rows `ids` of `table`, all or none, and give how many.
+    ///
+    /// Each id must be the header slot of a live row of the table (a stub
+    /// for a moved row; a moved row's own slot is no id); an id given twice,
+    /// an empty list and any other slot are refused. The slots are flagged
+    /// deleted and their bytes kept; the stub's target is flagged too. Long
+    /// values are left where they are.
+    pub fn delete(&mut self, table: &str, ids: &[RowId]) -> Result<usize, WriteError> {
+        edit::delete(self, table, ids)
+    }
+
     /// Run `f` as one all-or-nothing step: if it fails, every page it wrote
     /// or appended is restored. A panic leaves the scope open, so a save
     /// refuses afterwards.
@@ -336,7 +381,10 @@ impl WriteSession {
     /// has one, its free-space map. Returns the page number.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its first caller is the row insert of phase P2")
+        expect(
+            dead_code,
+            reason = "only tests append by table name; `insert` appends through `place_row`"
+        )
     )]
     pub(crate) fn append_empty_data_page(&mut self, table: &str) -> Result<u32, WriteError> {
         let tdef = find_table(&read_catalog(&mut self.reader)?, table)?.table_page;
@@ -372,10 +420,6 @@ impl WriteSession {
     ///
     /// The caller reads the page again before it writes the row: an append
     /// repacks page 1.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its first caller is the long-value writer")
-    )]
     pub(crate) fn place_row(
         &mut self,
         owned: u32,
@@ -437,10 +481,6 @@ impl WriteSession {
     /// the row of an inline map or in the type-0x05 page of a reference map.
     /// A page the map does not have stays absent. Like `map_add`, it needs an
     /// open staging scope.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its first caller is `place_row`")
-    )]
     pub(crate) fn map_remove(&mut self, pg_row: u32, n: u32) -> Result<(), WriteError> {
         let (host, mut page, start, end) = self.map_row(pg_row)?;
         match page[start] {
@@ -620,6 +660,9 @@ pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> 
 #[cfg(test)]
 #[path = "tests_alloc.rs"]
 mod tests_alloc;
+#[cfg(test)]
+#[path = "tests_edit.rs"]
+mod tests_edit;
 #[cfg(test)]
 #[path = "tests_fixtures.rs"]
 mod tests_fixtures;

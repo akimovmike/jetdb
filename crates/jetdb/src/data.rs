@@ -495,7 +495,7 @@ fn row_values(
 /// found in a data page, as [`TableRows`] reads them; `None` if it cannot be
 /// read. `calculated` gives the result types of the calculated columns, as for
 /// [`read_row_at`].
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(any(test, feature = "write")), expect(dead_code))]
 pub(crate) fn row_values_of(
     reader: &mut PageReader,
     row: &[u8],

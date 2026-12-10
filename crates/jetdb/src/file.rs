@@ -768,13 +768,6 @@ impl PageReader {
     }
 
     /// Open a staging scope; one inside another is a savepoint of it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first non-test caller is the row insert of phase P2"
-        )
-    )]
     pub(crate) fn begin(&mut self) {
         let o = &mut self.overlay;
         o.scopes.push(Scope {
@@ -786,13 +779,6 @@ impl PageReader {
 
     /// Close the innermost scope, keeping its writes: in the enclosing scope,
     /// which can still undo them, or for good at the outermost level.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first non-test caller is the row insert of phase P2"
-        )
-    )]
     pub(crate) fn commit(&mut self) {
         let o = &mut self.overlay;
         let inner = o.scopes.pop().expect("commit without begin");
@@ -805,13 +791,6 @@ impl PageReader {
     /// Undo every write and append of the innermost scope and close it; the
     /// enclosing scope, if any, stays open with its own writes. With no scope
     /// open there is nothing to undo.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first non-test caller is the row insert of phase P2"
-        )
-    )]
     pub(crate) fn rollback(&mut self) {
         let o = &mut self.overlay;
         let Some(inner) = o.scopes.pop() else {
@@ -857,13 +836,6 @@ impl PageReader {
     }
 
     /// Replace the decrypted bytes of an existing page.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first non-test caller is the row insert of phase P2"
-        )
-    )]
     pub(crate) fn write_page(&mut self, page: u32, bytes: Vec<u8>) -> Result<(), FileError> {
         self.check_write(&bytes)?;
         let count = self.page_count();
@@ -878,13 +850,6 @@ impl PageReader {
     }
 
     /// Add a page after the last one and give its number.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first non-test caller is the row insert of phase P2"
-        )
-    )]
     pub(crate) fn append_page(&mut self, bytes: Vec<u8>) -> Result<u32, FileError> {
         self.check_write(&bytes)?;
         let page = self.page_count();

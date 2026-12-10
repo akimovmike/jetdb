@@ -117,11 +117,9 @@ fn crack(row: &[u8], has_var_cols: bool) -> Result<Cracked<'_>, Defect> {
 
 /// The longest row Access writes in a Jet4/ACE data page (Jackcess
 /// `Jet4Format.defineMaxRowSize`).
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) const MAX_ROW: usize = 4060;
 
 /// What a value encoder hands to [`RawRow::set`].
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Encoded {
     /// The bytes of a fixed-size column.
@@ -137,7 +135,6 @@ pub(super) enum Encoded {
 }
 
 /// A row as the parts [`crack`] finds, with no knowledge of columns.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawRow {
     pub col_count: u16,

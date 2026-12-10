@@ -156,10 +156,6 @@ fn sound_page(page: &[u8]) -> Result<(DataPage, usize), WriteError> {
 ///
 /// Refused, with `page` unchanged: an empty row; a page that is unsound; one
 /// that already has 255 rows; one with fewer than `row.len() + 2` free bytes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its first caller is the long-value writer")
-)]
 pub(super) fn add_row(page: &mut [u8], row: &[u8], flags: u16) -> Result<u8, WriteError> {
     let (parsed, free) = sound_page(page)?;
     let rows = parsed.slots.len();
@@ -191,10 +187,6 @@ pub(super) fn add_row(page: &mut [u8], row: &[u8], flags: u16) -> Result<u8, Wri
 }
 
 /// Replace the flag bits of the offset entry of row `row`, keeping its offset.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its first caller is the row edit of phase P2")
-)]
 pub(super) fn set_flags(page: &mut [u8], row: usize, flags: u16) -> Result<(), WriteError> {
     let (parsed, _) = sound_page(page)?;
     let Some(slot) = parsed.slots.get(row) else {
@@ -211,10 +203,6 @@ pub(super) fn set_flags(page: &mut [u8], row: usize, flags: u16) -> Result<(), W
 /// Replace the bytes of row `row` in place. `bytes` must be as long as the
 /// row (the caller pads it); a row cannot grow or shrink here, because every
 /// row below it would have to move.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its first caller is the row edit of phase P2")
-)]
 pub(super) fn overwrite_row(page: &mut [u8], row: usize, bytes: &[u8]) -> Result<(), WriteError> {
     let (parsed, _) = sound_page(page)?;
     let Some(slot) = parsed.slots.get(row) else {

@@ -13,11 +13,11 @@ const LVAL_INLINE: u32 = 0x8000_0000;
 const LVAL_SINGLE_PAGE: u32 = 0x4000_0000;
 const LVAL_TYPE_MASK: u32 = 0xC000_0000;
 /// `[length with type bits][pg_row][unknown]`, before inline data.
-const HEADER: usize = 12;
+pub(super) const HEADER: usize = 12;
 /// The owner field of a long-value page: ASCII "LVAL".
 const LVAL_TAG: u32 = 0x4C41_564C;
 /// The longest value stored inline in the row (Jackcess `MAX_INLINE_LONG_VALUE_SIZE`).
-const INLINE_MAX: usize = 64;
+pub(super) const INLINE_MAX: usize = 64;
 /// The longest value kept as one row of a long-value page.
 const SINGLE_MAX: usize = 4076;
 /// Value bytes in one row of a multi-page chain, after its 4-byte pointer.
@@ -178,10 +178,6 @@ fn link(s: &mut WriteSession, prev: u32, next: u32) -> Result<(), WriteError> {
 /// place; a short last row then lands on a page that stays in the free map.
 /// The whole write is one staged step. A value over 64 bytes in a
 /// column with no maps, or whose owned map is 0, is refused.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its first caller is the row insert of phase P2")
-)]
 pub(super) fn write(
     s: &mut WriteSession,
     maps: Option<&RawLval>,

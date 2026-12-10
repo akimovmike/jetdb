@@ -4,6 +4,7 @@
 
 mod btree;
 mod caps;
+mod edit;
 mod encode;
 mod fsck;
 mod keys;
@@ -15,7 +16,8 @@ mod tdef_raw;
 mod text;
 mod umap;
 
-pub use fsck::{fsck, Finding, FindingKind, FsckReport, FsckStats, Severity};
+pub use edit::RowId;
+pub use fsck::{fsck, Finding, FindingKind, FsckReport, FsckStats, IndexScope, Severity};
 pub use session::WriteSession;
 pub use text::{parse_value, value_text};
 
