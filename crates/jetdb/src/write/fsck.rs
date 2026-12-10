@@ -17,6 +17,8 @@ use crate::format::{db_header, JetVersion, ObjectType};
 use crate::table::{read_table_def, TableDef};
 
 mod indexes;
+#[cfg(test)]
+pub(in crate::write) use indexes::index_digests;
 
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +107,28 @@ pub struct Finding {
     /// The table the finding belongs to, if any.
     pub object: Option<String>,
     pub page: Option<u32>,
+    /// The real index (its number in the table definition) the finding is
+    /// about, for a finding raised by an index check; the save gate then
+    /// scopes it to that index instead of the whole table.
+    pub index: Option<u16>,
     pub detail: String,
+}
+
+/// What the save gate compares to let an index finding through: where the
+/// index lives, and a digest of what its entries must point at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexScope {
+    /// The root page of the index.
+    pub root: u32,
+    /// The table-definition chain, the pages of the usage map of the index
+    /// and the bitmap pages of that map. The page that hosts the map row is
+    /// not in it: a write that grows the owned-pages map rewrites the host,
+    /// and the checker recomputes the findings that depend on it.
+    pub pages: BTreeSet<u32>,
+    /// SHA-256 over the row pointers of the table and the raw key columns of
+    /// this index (see [`indexes::index_digests`]); `None` when a row could
+    /// not be resolved or keyed.
+    pub digest: Option<[u8; 32]>,
 }
 
 /// Counts of what the checker walked.
@@ -140,6 +163,8 @@ pub struct FsckReport {
     pub save_eligible: bool,
     /// Every page each object owns or hosts.
     pub object_pages: BTreeMap<String, BTreeSet<u32>>,
+    /// The gate scope of each real index, by (table name, index number).
+    pub index_scopes: BTreeMap<(String, u16), IndexScope>,
 }
 
 /// A defect found while decoding a row.
@@ -248,6 +273,9 @@ struct TableInfo {
     lval_pages: BTreeMap<u16, BTreeSet<u32>>,
     /// The pages of the usage map of each real index, by index number.
     index_pages: BTreeMap<usize, BTreeSet<u32>>,
+    /// The bitmap pages of the usage map of each real index, by index number
+    /// (empty for an inline map).
+    index_map_pages: BTreeMap<usize, BTreeSet<u32>>,
 }
 
 struct Checker<'a> {
@@ -268,6 +296,7 @@ struct Checker<'a> {
     walked: BTreeSet<u32>,
     map_serial: u32,
     object_pages: BTreeMap<String, BTreeSet<u32>>,
+    index_scopes: BTreeMap<(String, u16), IndexScope>,
     stats: FsckStats,
 }
 
@@ -283,11 +312,13 @@ pub fn fsck(reader: &mut PageReader) -> Result<FsckReport, FileError> {
                 kind: FindingKind::UnsupportedVersion,
                 object: None,
                 page: None,
+                index: None,
                 detail: "Jet3 files are not checked".into(),
             }],
             stats: FsckStats::default(),
             save_eligible: false,
             object_pages: BTreeMap::new(),
+            index_scopes: BTreeMap::new(),
         });
     }
     if reader.page_count() > MAX_PAGES {
@@ -297,6 +328,7 @@ pub fn fsck(reader: &mut PageReader) -> Result<FsckReport, FileError> {
                 kind: FindingKind::FileTooLarge,
                 object: None,
                 page: None,
+                index: None,
                 detail: format!(
                     "the file has {} pages, Access files stop at {MAX_PAGES} (2 GiB)",
                     reader.page_count()
@@ -305,6 +337,7 @@ pub fn fsck(reader: &mut PageReader) -> Result<FsckReport, FileError> {
             stats: FsckStats::default(),
             save_eligible: false,
             object_pages: BTreeMap::new(),
+            index_scopes: BTreeMap::new(),
         });
     }
     let page0 = reader.read_page_copy(0)?;
@@ -328,6 +361,7 @@ pub fn fsck(reader: &mut PageReader) -> Result<FsckReport, FileError> {
         walked: BTreeSet::new(),
         map_serial: 0,
         object_pages: BTreeMap::new(),
+        index_scopes: BTreeMap::new(),
         stats: FsckStats {
             pages: count,
             ..FsckStats::default()
@@ -368,6 +402,7 @@ pub(super) fn check_page0(page0: &[u8], open: &DbHeader) -> (Vec<Finding>, bool)
             kind,
             object: None,
             page: Some(0),
+            index: None,
             detail,
         });
     };
@@ -464,6 +499,7 @@ impl Checker<'_> {
                 kind: FindingKind::TooManyFindings,
                 object: None,
                 page: None,
+                index: None,
                 detail: format!("more than {MAX_FINDINGS} findings, the rest are dropped"),
             });
             return;
@@ -484,6 +520,7 @@ impl Checker<'_> {
             kind,
             object: object.map(str::to_string),
             page,
+            index: None,
             detail: detail.into(),
         });
     }
@@ -496,6 +533,7 @@ impl Checker<'_> {
             stats: self.stats,
             save_eligible: self.save_eligible,
             object_pages: self.object_pages,
+            index_scopes: self.index_scopes,
         }
     }
 
@@ -682,6 +720,7 @@ impl Checker<'_> {
             owned: None,
             lval_pages: BTreeMap::new(),
             index_pages: BTreeMap::new(),
+            index_map_pages: BTreeMap::new(),
         };
         match tdef_raw::parse(&mut self.pc, page) {
             Ok(raw) => t.raw = Some(raw),
@@ -794,6 +833,8 @@ impl Checker<'_> {
                     self.add_role(p, table, RoleKind::Index(i));
                 }
                 t.index_pages.insert(i, m.pages.clone());
+                t.index_map_pages
+                    .insert(i, m.map_pages.iter().copied().collect());
                 if !m.pages.contains(&idx.root) {
                     self.add(
                         Severity::Error,
@@ -1163,11 +1204,17 @@ impl Checker<'_> {
 
 /// Save gate: `Ok` only if `output` is save-eligible, has no `Error`, and
 /// every `Warning` or `Unchecked` in it is inherited. A finding is inherited
-/// when the same one (severity, kind, object, page, detail) is in `source`
-/// and it passes one of two rules:
+/// when the same one (severity, kind, object, page, index, detail) is in
+/// `source` and it passes one of three rules:
 ///
-/// - It belongs to an object, and none of the pages of that object, in either
-///   report, is in `touched`.
+/// - It is about a real index (`index` is `Some(i)`), and the `Severity` is
+///   not `Error`, and `index_scopes[(object, i)]` is in both reports with the
+///   same root and the same pages, none of them in `touched`, and the same
+///   digest, which is not `None`. A write to a data page leaves the finding
+///   alone while the row pointers and the key columns of that index are
+///   what they were; any other change refuses it.
+/// - It belongs to an object but to no index, and none of the pages of that
+///   object, in either report, is in `touched`.
 /// - It belongs to no object, and it is a `Warning` of kind `PageLeak` that
 ///   names a page outside `touched`. The page is a leak, so no object or map
 ///   references it and a save that never writes it cannot change the finding;
@@ -1188,6 +1235,18 @@ pub(crate) fn gate(
                 .is_some_and(|pages| !pages.is_disjoint(touched))
         })
     };
+    let index_unchanged = |object: &str, i: u16| {
+        let key = (object.to_string(), i);
+        let (Some(out), Some(src)) = (output.index_scopes.get(&key), source.index_scopes.get(&key))
+        else {
+            return false;
+        };
+        out.root == src.root
+            && out.pages == src.pages
+            && out.pages.is_disjoint(touched)
+            && out.digest == src.digest
+            && src.digest.is_some()
+    };
     let mut refused = Vec::new();
     if !output.save_eligible {
         refused.push(Finding {
@@ -1195,14 +1254,16 @@ pub(crate) fn gate(
             kind: FindingKind::NotSaveEligible,
             object: None,
             page: None,
+            index: None,
             detail: "the output report is not save-eligible".into(),
         });
     }
     for f in &output.findings {
         let passes = inherited.contains(f)
-            && match f.object.as_deref() {
-                Some(o) => f.severity != Severity::Error && !object_touched(o),
-                None => {
+            && match (f.object.as_deref(), f.index) {
+                (Some(o), Some(i)) => f.severity != Severity::Error && index_unchanged(o, i),
+                (Some(o), None) => f.severity != Severity::Error && !object_touched(o),
+                (None, _) => {
                     f.severity == Severity::Warning
                         && f.kind == FindingKind::PageLeak
                         && f.page.is_some_and(|p| !touched.contains(&p))

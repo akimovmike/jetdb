@@ -1,17 +1,20 @@
 //! Phase PC-2: every real index of a table, read as a B-tree and compared
 //! with the rows of the table.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use super::{Checker, FindingKind, Severity, TableInfo};
-use crate::table::ColumnDef;
+use sha2::{Digest, Sha256};
+
+use super::{Checker, Finding, FindingKind, IndexScope, Severity, TableInfo};
+use crate::table::{ColumnDef, TableDef};
 use crate::write::btree::{self, TYPE_LEAF, TYPE_NODE};
-use crate::write::keys::{self, KeyColumn, KeyType};
+use crate::write::keys::{self, KeyColumn, KeyType, Raw};
+use crate::write::pages::Pages;
 use crate::write::pages::{FLAG_STUB, FLAG_TARGET};
 use crate::write::rows;
-use crate::write::tdef_raw::RawRealIdx;
+use crate::write::tdef_raw::{RawRealIdx, RawTdef};
 
 const FLAG_UNIQUE: u8 = 0x01;
 const FLAG_IGNORE_NULLS: u8 = 0x02;
@@ -66,6 +69,131 @@ struct KeyPlan<'t> {
     cols: Vec<(&'t ColumnDef, KeyColumn)>,
 }
 
+/// The target of the entry pointer `ptr` into a table that owns `owned`.
+fn resolve_entry(pc: &mut Pages, owned: Option<&BTreeSet<u32>>, ptr: u32) -> Target {
+    let Some(owned) = owned else {
+        return Target::Reported;
+    };
+    if !owned.contains(&(ptr >> 8)) {
+        return Target::Bad(format!("page {} is not a data page of the table", ptr >> 8));
+    }
+    let r = match pc.row(ptr) {
+        Ok(r) => r,
+        Err(e) => return Target::Bad(e),
+    };
+    match r.slot.flags {
+        0 => Target::Row(r.bytes().to_vec()),
+        FLAG_STUB => {
+            let Some(stub) = r.bytes().get(..4) else {
+                return Target::Reported;
+            };
+            let to = u32::from_le_bytes([stub[0], stub[1], stub[2], stub[3]]);
+            if !owned.contains(&(to >> 8)) {
+                return Target::Reported;
+            }
+            match pc.row(to) {
+                Ok(m) if m.slot.flags == FLAG_TARGET => Target::Row(m.bytes().to_vec()),
+                _ => Target::Reported,
+            }
+        }
+        flags => Target::Bad(format!("the slot is flagged {flags:#x}")),
+    }
+}
+
+/// One digest per index of `idxs`, over every row header of the table:
+/// the owned data pages ascending, the slots of each ascending, for the
+/// slots flagged 0 (a live row) or 0x4000 (a stub). Per row the stream has
+/// the pointer of the header slot as `u32` LE, then for each key column of
+/// the index its raw bytes as `rows::key_columns` gives them: a null is
+/// `[0]`, a boolean `[1, b]`, bytes `[2, len u16 LE, bytes]`. A moved row is
+/// read through its stub, but the stream is keyed by the header slot, which
+/// a move leaves in place (a target slot, 0x8000, is never a header).
+///
+/// An index digests to `None` when any row cannot be resolved or keyed, or a
+/// key column is not in the table model, so a gate that compares digests
+/// refuses.
+pub(in crate::write) fn index_digests(
+    pc: &mut Pages,
+    owned: Option<&BTreeSet<u32>>,
+    def: Option<&TableDef>,
+    idxs: &[RawRealIdx],
+) -> Vec<Option<[u8; 32]>> {
+    let Some(def) = def else {
+        return vec![None; idxs.len()];
+    };
+    let has_var = def.columns.iter().any(|c| !c.is_fixed);
+    let cols: Vec<Option<Vec<&ColumnDef>>> = idxs
+        .iter()
+        .map(|idx| {
+            idx.cols
+                .iter()
+                .map(|&(n, _)| def.columns.iter().find(|c| c.col_num == n))
+                .collect()
+        })
+        .collect();
+    let mut hashers: Vec<Option<Sha256>> = cols
+        .iter()
+        .map(|c| c.as_ref().map(|_| Sha256::new()))
+        .collect();
+    let Some(pages) = owned else {
+        return vec![None; idxs.len()];
+    };
+    for &page in pages {
+        let Ok(p) = pc.get(page) else {
+            return vec![None; idxs.len()];
+        };
+        let Some(data) = &p.data else {
+            return vec![None; idxs.len()];
+        };
+        for (slot, s) in data.slots.iter().enumerate() {
+            if s.flags != 0 && s.flags != FLAG_STUB {
+                continue;
+            }
+            let Some(ptr) = u8::try_from(slot).ok().map(|r| page << 8 | u32::from(r)) else {
+                return vec![None; idxs.len()];
+            };
+            let Target::Row(row) = resolve_entry(pc, owned, ptr) else {
+                return vec![None; idxs.len()];
+            };
+            for (h, cols) in hashers.iter_mut().zip(&cols) {
+                let (Some(hash), Some(cols)) = (h.as_mut(), cols) else {
+                    continue;
+                };
+                if !hash_row(hash, ptr, &row, has_var, cols) {
+                    *h = None;
+                }
+            }
+        }
+    }
+    hashers
+        .into_iter()
+        .map(|h| h.map(|h| h.finalize().into()))
+        .collect()
+}
+
+/// Add one row to `hash`; `false` when its key columns can't be read.
+fn hash_row(hash: &mut Sha256, ptr: u32, row: &[u8], has_var: bool, cols: &[&ColumnDef]) -> bool {
+    let Ok(raw) = rows::key_columns(row, has_var, cols) else {
+        return false;
+    };
+    hash.update(ptr.to_le_bytes());
+    for r in raw {
+        match r {
+            Raw::Null => hash.update([0]),
+            Raw::Boolean(b) => hash.update([1, u8::from(b)]),
+            Raw::Bytes(b) => {
+                let Ok(len) = u16::try_from(b.len()) else {
+                    return false;
+                };
+                hash.update([2]);
+                hash.update(len.to_le_bytes());
+                hash.update(b);
+            }
+        }
+    }
+    true
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().fold(String::new(), |mut s, x| {
         let _ = write!(s, "{x:02x}");
@@ -78,10 +206,12 @@ impl Checker<'_> {
     /// row walk found, `None` when it could not run.
     pub(super) fn check_indexes(&mut self, t: &Rc<TableInfo>, live: Option<u64>) {
         let Some(raw) = &t.raw else { return };
+        self.register_scopes(t, raw);
         for (i, idx) in raw.real_idxs.iter().enumerate() {
             if i >= MAX_INDEXES {
                 self.index_finding(
                     t,
+                    i,
                     Severity::Unchecked,
                     FindingKind::IndexLimit,
                     idx.root,
@@ -96,15 +226,52 @@ impl Checker<'_> {
         }
     }
 
+    /// The gate scope of each real index below `MAX_INDEXES`; an index past
+    /// it has none, so a finding about it never passes the gate.
+    fn register_scopes(&mut self, t: &TableInfo, raw: &RawTdef) {
+        let n = raw.real_idxs.len().min(MAX_INDEXES);
+        let digests = index_digests(
+            &mut self.pc,
+            t.owned.as_ref().map(|o| &o.pages),
+            t.def.as_ref(),
+            &raw.real_idxs[..n],
+        );
+        for (i, (idx, digest)) in raw.real_idxs.iter().zip(digests).enumerate() {
+            let mut pages: BTreeSet<u32> = raw.chain.iter().copied().collect();
+            for set in [t.index_pages.get(&i), t.index_map_pages.get(&i)]
+                .into_iter()
+                .flatten()
+            {
+                pages.extend(set);
+            }
+            self.index_scopes.insert(
+                (t.name.clone(), i as u16),
+                IndexScope {
+                    root: idx.root,
+                    pages,
+                    digest,
+                },
+            );
+        }
+    }
+
     fn index_finding(
         &mut self,
         t: &TableInfo,
+        i: usize,
         severity: Severity,
         kind: FindingKind,
         page: u32,
         detail: String,
     ) {
-        self.add(severity, kind, Some(&t.name), Some(page), detail);
+        self.push(Finding {
+            severity,
+            kind,
+            object: Some(t.name.clone()),
+            page: Some(page),
+            index: Some(u16::try_from(i).unwrap_or(u16::MAX)),
+            detail,
+        });
     }
 
     fn check_index(&mut self, t: &Rc<TableInfo>, i: usize, idx: &RawRealIdx, live: Option<u64>) {
@@ -113,6 +280,7 @@ impl Checker<'_> {
         if !matches!(root_type, Some(TYPE_NODE | TYPE_LEAF)) {
             self.index_finding(
                 t,
+                i,
                 Severity::Unchecked,
                 FindingKind::IndexRootUnchecked,
                 idx.root,
@@ -131,6 +299,7 @@ impl Checker<'_> {
         for d in &tree.defects {
             self.index_finding(
                 t,
+                i,
                 Severity::Error,
                 d.kind,
                 d.page,
@@ -140,6 +309,7 @@ impl Checker<'_> {
         for (kind, n) in &tree.more {
             self.index_finding(
                 t,
+                i,
                 Severity::Error,
                 *kind,
                 idx.root,
@@ -173,6 +343,7 @@ impl Checker<'_> {
                 if *bit & mask != 0 && cap_rows.hit() {
                     self.index_finding(
                         t,
+                        i,
                         Severity::Error,
                         FindingKind::IndexRowPointer,
                         leaf,
@@ -189,6 +360,7 @@ impl Checker<'_> {
                         if cap_rows.hit() {
                             self.index_finding(
                                 t,
+                                i,
                                 Severity::Error,
                                 FindingKind::IndexRowPointer,
                                 leaf,
@@ -204,6 +376,7 @@ impl Checker<'_> {
                                     if cap_keys.hit() {
                                         self.index_finding(
                                             t,
+                                            i,
                                             Severity::Error,
                                             FindingKind::IndexKeyMismatch,
                                             leaf,
@@ -238,6 +411,7 @@ impl Checker<'_> {
                                     if cap_unique.hit() {
                                         self.index_finding(
                                             t,
+                                            i,
                                             Severity::Error,
                                             FindingKind::IndexUnique,
                                             leaf,
@@ -265,6 +439,7 @@ impl Checker<'_> {
             if let Some(n) = cap.more() {
                 self.index_finding(
                     t,
+                    i,
                     Severity::Error,
                     kind,
                     idx.root,
@@ -274,7 +449,7 @@ impl Checker<'_> {
         }
         if partial_null_repeats > 0 {
             self.index_finding(
-                t,
+                t, i,
                 Severity::Unchecked,
                 FindingKind::IndexUniqueUnchecked,
                 idx.root,
@@ -294,6 +469,7 @@ impl Checker<'_> {
             } else {
                 self.index_finding(
                     t,
+                    i,
                     Severity::Unchecked,
                     FindingKind::IndexKeyUnchecked,
                     idx.root,
@@ -307,6 +483,7 @@ impl Checker<'_> {
         if unkeyed.0 > 0 {
             self.index_finding(
                 t,
+                i,
                 Severity::Unchecked,
                 FindingKind::IndexKeyUnchecked,
                 idx.root,
@@ -338,6 +515,7 @@ impl Checker<'_> {
             if let Some(&first) = pages.first() {
                 self.index_finding(
                     t,
+                    i,
                     Severity::Error,
                     FindingKind::IndexPagesMismatch,
                     first,
@@ -397,6 +575,7 @@ impl Checker<'_> {
         };
         self.index_finding(
             t,
+            i,
             Severity::Unchecked,
             FindingKind::IndexKeyUnchecked,
             idx.root,
@@ -421,33 +600,7 @@ impl Checker<'_> {
     /// What the entry pointer `ptr` names: the bytes of a live row, which
     /// the pointer of a moved row reaches through its stub.
     fn entry_target(&mut self, t: &TableInfo, ptr: u32) -> Target {
-        let Some(owned) = &t.owned else {
-            return Target::Reported;
-        };
-        if !owned.pages.contains(&(ptr >> 8)) {
-            return Target::Bad(format!("page {} is not a data page of the table", ptr >> 8));
-        }
-        let r = match self.pc.row(ptr) {
-            Ok(r) => r,
-            Err(e) => return Target::Bad(e),
-        };
-        match r.slot.flags {
-            0 => Target::Row(r.bytes().to_vec()),
-            FLAG_STUB => {
-                let Some(stub) = r.bytes().get(..4) else {
-                    return Target::Reported;
-                };
-                let to = u32::from_le_bytes([stub[0], stub[1], stub[2], stub[3]]);
-                if !owned.pages.contains(&(to >> 8)) {
-                    return Target::Reported;
-                }
-                match self.pc.row(to) {
-                    Ok(m) if m.slot.flags == FLAG_TARGET => Target::Row(m.bytes().to_vec()),
-                    _ => Target::Reported,
-                }
-            }
-            flags => Target::Bad(format!("the slot is flagged {flags:#x}")),
-        }
+        resolve_entry(&mut self.pc, t.owned.as_ref().map(|o| &o.pages), ptr)
     }
 
     /// Classify two entries with equal keys by the null columns of their rows.
@@ -536,6 +689,7 @@ impl Checker<'_> {
             };
             self.index_finding(
                 t,
+                i,
                 Severity::Unchecked,
                 FindingKind::IndexCardinalityUnchecked,
                 idx.root,
@@ -547,6 +701,7 @@ impl Checker<'_> {
         } else if entries != live {
             self.index_finding(
                 t,
+                i,
                 Severity::Error,
                 FindingKind::IndexCardinality,
                 idx.root,

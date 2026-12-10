@@ -647,6 +647,7 @@ fn finding(severity: Severity, kind: FindingKind, object: Option<&str>, page: u3
         kind,
         object: object.map(str::to_string),
         page: Some(page),
+        index: None,
         detail: String::new(),
     }
 }
@@ -660,6 +661,7 @@ fn report(findings: Vec<Finding>, pages: &[(&str, &[u32])]) -> FsckReport {
             .iter()
             .map(|(o, ps)| (o.to_string(), ps.iter().copied().collect()))
             .collect::<BTreeMap<_, _>>(),
+        index_scopes: BTreeMap::new(),
     }
 }
 
@@ -725,6 +727,7 @@ fn objectless(severity: Severity, kind: FindingKind, page: Option<u32>) -> Findi
         kind,
         object: None,
         page,
+        index: None,
         detail: String::new(),
     }
 }
