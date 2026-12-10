@@ -13,7 +13,7 @@
 # exits. VM console output uses the OEM code page (cp866 on a Russian-locale
 # Windows) and is converted to UTF-8. Override with JETDB_VM,
 # JETDB_VM_HOME_DRIVE, JETDB_VM_CODEPAGE.
-set -eu
+set -eu -o pipefail
 VM=${JETDB_VM:-Windows 11}
 DRIVE=${JETDB_VM_HOME_DRIVE:-Z:}
 CP=${JETDB_VM_CODEPAGE:-cp866}
