@@ -1,4 +1,4 @@
-//! Row edits on a session: `rows`, `table_def`, `insert` and `delete`, and
+//! Row edits on a session: `rows`, `table_def`, `insert`, `update` and `delete`, and
 //! the refusals that keep them to the tables whose rows they can change
 //! without help from an index, a rule or an expression of Access.
 //!
@@ -8,13 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::encode::{encode, is_written};
+use super::encode::encode;
 use super::fsck::Finding;
 use super::lval::{self, INLINE_MAX};
 use super::pages::{
-    add_row, empty_data_page, set_flags, Pages, FLAG_DELETED, FLAG_STUB, FLAG_TARGET, TYPE_DATA,
+    add_row, empty_data_page, overwrite_row, parse_data_page, set_flags, Pages, FLAG_DELETED,
+    FLAG_STUB, FLAG_TARGET, TYPE_DATA,
 };
-use super::rows::{Encoded, RawRow, MAX_ROW};
+use super::rows::{check_var_rule, raw_row, Encoded, RawRow, MAX_ROW};
 use super::session::WriteSession;
 use super::tdef_raw::{self, RawLval, RawTdef};
 use super::{umap, WriteError};
@@ -63,6 +64,7 @@ impl std::fmt::Display for RowId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Op {
     Insert,
+    Update,
     Delete,
 }
 
@@ -150,9 +152,12 @@ impl Table {
     /// The refusals about the table as a whole, for `op`.
     pub(super) fn refuse_table(&self, op: Op) -> Result<(), WriteError> {
         let name = &self.name;
-        if !self.raw.real_idxs.is_empty()
-            || !self.raw.logical.is_empty()
-            || self.raw.num_real_idxs != 0
+        // An update keeps every byte of the key columns, so the indexes stay
+        // right; `plan_update` refuses a set column that is in one.
+        if op != Op::Update
+            && (!self.raw.real_idxs.is_empty()
+                || !self.raw.logical.is_empty()
+                || self.raw.num_real_idxs != 0)
         {
             return refuse(
                 name,
@@ -198,7 +203,10 @@ impl Table {
                     ),
                 );
             }
-            if col.complex_id.is_some() || col.col_type == ColumnType::ComplexType {
+            // An update that leaves a complex column alone keeps its ComplexID.
+            if op != Op::Update
+                && (col.complex_id.is_some() || col.col_type == ColumnType::ComplexType)
+            {
                 return refuse(
                     name,
                     format!(
@@ -214,45 +222,164 @@ impl Table {
         }
         for col in &self.def.columns {
             let cname = &col.name;
-            if col.is_auto_number() {
-                return refuse(
-                    name,
-                    format!("column {cname} is an AutoNumber, not assigned yet"),
-                );
-            }
             if col.is_calculated {
                 return refuse(
                     name,
                     format!("column {cname} is calculated, and its stored result would go stale"),
                 );
             }
-            if self.column_prop(cname, "AppendOnly")?.is_some_and(is_true) {
-                return refuse(name, format!("column {cname} is AppendOnly"));
-            }
-            if self
-                .column_prop(cname, "ValidationRule")?
-                .is_some_and(is_set)
-            {
-                return refuse(
-                    name,
-                    format!("column {cname} has a ValidationRule, which is not evaluated"),
-                );
-            }
-            if is_written(col.col_type)
-                && col.col_type != ColumnType::Boolean
-                && col.col_type.fixed_size().is_some() != col.is_fixed
-            {
-                return refuse(
-                    name,
-                    format!(
-                        "column {cname} is a {:?} stored as {}",
-                        col.col_type,
-                        if col.is_fixed { "fixed" } else { "variable" }
-                    ),
-                );
+            // An update refuses these only for a column it sets.
+            if op == Op::Insert {
+                self.refuse_set(col)?;
             }
         }
         Ok(())
+    }
+
+    /// The refusals about setting `col`: an AutoNumber, a complex column, an
+    /// AppendOnly column and a column with a ValidationRule, whose rule is not
+    /// evaluated.
+    fn refuse_set(&self, col: &ColumnDef) -> Result<(), WriteError> {
+        let (name, cname) = (&self.name, &col.name);
+        if col.is_auto_number() {
+            return refuse(
+                name,
+                format!("column {cname} is an AutoNumber, not assigned yet"),
+            );
+        }
+        if col.complex_id.is_some() || col.col_type == ColumnType::ComplexType {
+            return refuse(
+                name,
+                format!("column {cname} is a complex column, whose rows live in a hidden table"),
+            );
+        }
+        if self.column_prop(cname, "AppendOnly")?.is_some_and(is_true) {
+            return refuse(name, format!("column {cname} is AppendOnly"));
+        }
+        if self
+            .column_prop(cname, "ValidationRule")?
+            .is_some_and(is_set)
+        {
+            return refuse(
+                name,
+                format!("column {cname} has a ValidationRule, which is not evaluated"),
+            );
+        }
+        Ok(())
+    }
+
+    /// The column `cname`, or a refusal naming it.
+    fn column(&self, cname: &str) -> Result<&ColumnDef, WriteError> {
+        match self.def.columns.iter().find(|c| c.name == cname) {
+            Some(col) => Ok(col),
+            None => refuse(&self.name, format!("no column {cname}")),
+        }
+    }
+
+    /// What `value` becomes in a row for `col`: the bytes to `set`, and for a
+    /// long value (Memo, OLE) the payload to store first, the bytes being a
+    /// placeholder of the size of the finished column data (the descriptor,
+    /// and the data when inline), so a size check is the size of the finished
+    /// row. Pure: nothing is staged.
+    fn plan_value(
+        &self,
+        col: &ColumnDef,
+        value: &Value,
+    ) -> Result<(Encoded, Option<LongValue>), WriteError> {
+        let (name, cname) = (&self.name, &col.name);
+        if col.flags & column_flags::HYPERLINK != 0 {
+            return refuse(
+                name,
+                format!("column {cname} is a hyperlink, whose stored form is not written"),
+            );
+        }
+        if matches!(col.col_type, ColumnType::Text | ColumnType::Memo)
+            && matches!(value, Value::Text(s) if s.is_empty())
+            && !self
+                .column_prop(cname, "AllowZeroLength")?
+                .is_some_and(is_true)
+        {
+            return refuse(
+                name,
+                format!("column {cname} does not allow a zero-length string"),
+            );
+        }
+        if matches!(value, Value::Null) && self.column_prop(cname, "Required")?.is_some_and(is_true)
+        {
+            return refuse(
+                name,
+                format!("column {cname} is Required, NULL is not allowed"),
+            );
+        }
+        let encoded = match encode(col, value) {
+            Err(WriteError::Unsupported(why)) => return refuse(name, why),
+            other => other?,
+        };
+        match encoded {
+            Encoded::Long(data) => {
+                let inline = data.len() <= INLINE_MAX;
+                let maps = self.raw.lval.iter().find(|m| m.col_num == col.col_num);
+                if !inline && !maps.is_some_and(|m| m.owned != 0) {
+                    return refuse(
+                        name,
+                        format!(
+                            "column {cname} has no long-value pages map for a value of {} bytes",
+                            data.len()
+                        ),
+                    );
+                }
+                let size = lval::HEADER + if inline { data.len() } else { 0 };
+                let long = LongValue {
+                    col: col.clone(),
+                    maps: maps.cloned(),
+                    data,
+                };
+                Ok((Encoded::Var(vec![0; size]), Some(long)))
+            }
+            encoded => Ok((encoded, None)),
+        }
+    }
+
+    /// What an update of the columns `set` writes, checked against the table
+    /// as a whole. Pure: nothing is staged, so every refusal about the columns
+    /// and values is made before the session is touched; the refusals about
+    /// a row (too short for a column, too long once set) come from
+    /// [`UpdatePlan::apply`].
+    pub(super) fn plan_update(&self, set: &[(&str, Value)]) -> Result<UpdatePlan, WriteError> {
+        let name = &self.name;
+        if set.is_empty() {
+            return refuse(name, "an update with no columns to set");
+        }
+        check_var_rule(&self.def, self.raw.max_cols, self.raw.var_cols)?;
+        if self.raw.owned_map == 0 {
+            return refuse(name, "it has no owned-pages map");
+        }
+        let mut cols: Vec<PlannedColumn> = Vec::new();
+        for (cname, value) in set {
+            let col = self.column(cname)?;
+            if cols.iter().any(|c| c.col.col_num == col.col_num) {
+                return refuse(name, format!("column {cname} is given twice"));
+            }
+            let in_index = self
+                .raw
+                .real_idxs
+                .iter()
+                .any(|i| i.cols.iter().any(|&(n, _)| n == col.col_num));
+            if in_index {
+                return refuse(
+                    name,
+                    format!("column {cname} is in an index, which is not maintained yet"),
+                );
+            }
+            self.refuse_set(col)?;
+            let (encoded, long) = self.plan_value(col, value)?;
+            cols.push(PlannedColumn {
+                col: col.clone(),
+                encoded,
+                long,
+            });
+        }
+        Ok(UpdatePlan { cols })
     }
 
     /// The row to insert for `values`, and the long values to write first.
@@ -265,9 +392,7 @@ impl Table {
         }
         let mut given: Vec<(&ColumnDef, &Value)> = Vec::new();
         for (cname, value) in values {
-            let Some(col) = self.def.columns.iter().find(|c| c.name == *cname) else {
-                return refuse(name, format!("no column {cname}"));
-            };
+            let col = self.column(cname)?;
             if given.iter().any(|(c, _)| c.col_num == col.col_num) {
                 return refuse(name, format!("column {cname} is given twice"));
             }
@@ -276,58 +401,9 @@ impl Table {
         let mut row = RawRow::empty(&self.def, self.raw.max_cols, self.raw.var_cols)?;
         let mut longs = Vec::new();
         for &(col, value) in &given {
-            let cname = &col.name;
-            if col.flags & column_flags::HYPERLINK != 0 {
-                return refuse(
-                    name,
-                    format!("column {cname} is a hyperlink, whose stored form is not written"),
-                );
-            }
-            if matches!(col.col_type, ColumnType::Text | ColumnType::Memo)
-                && matches!(value, Value::Text(s) if s.is_empty())
-                && !self
-                    .column_prop(cname, "AllowZeroLength")?
-                    .is_some_and(is_true)
-            {
-                return refuse(
-                    name,
-                    format!("column {cname} does not allow a zero-length string"),
-                );
-            }
-            if matches!(value, Value::Null)
-                && self.column_prop(cname, "Required")?.is_some_and(is_true)
-            {
-                return refuse(
-                    name,
-                    format!("column {cname} is Required, NULL is not allowed"),
-                );
-            }
-            match encode(col, value)? {
-                Encoded::Long(data) => {
-                    let inline = data.len() <= INLINE_MAX;
-                    let maps = self.raw.lval.iter().find(|m| m.col_num == col.col_num);
-                    if !inline && !maps.is_some_and(|m| m.owned != 0) {
-                        return refuse(
-                            name,
-                            format!(
-                                "column {cname} has no long-value pages map for a value of {} \
-                                 bytes",
-                                data.len()
-                            ),
-                        );
-                    }
-                    // The descriptor, and the data when inline, so the size
-                    // check below is the size of the finished row.
-                    let size = lval::HEADER + if inline { data.len() } else { 0 };
-                    row.set(name, col, Encoded::Var(vec![0; size]))?;
-                    longs.push(LongValue {
-                        col: col.clone(),
-                        maps: maps.cloned(),
-                        data,
-                    });
-                }
-                encoded => row.set(name, col, encoded)?,
-            }
+            let (encoded, long) = self.plan_value(col, value)?;
+            row.set(name, col, encoded)?;
+            longs.extend(long);
         }
         for col in &self.def.columns {
             if given.iter().any(|(c, _)| c.col_num == col.col_num) {
@@ -367,6 +443,51 @@ impl Table {
             return refuse(name, "it has no owned-pages map");
         }
         Ok(InsertPlan { row, longs })
+    }
+}
+
+/// One column of an update, as it goes into a row.
+#[derive(Debug)]
+struct PlannedColumn {
+    col: ColumnDef,
+    /// The bytes to `set`; for a long value a placeholder of the size of the
+    /// descriptor and the inline data.
+    encoded: Encoded,
+    long: Option<LongValue>,
+}
+
+/// The columns an update sets, planned against the table.
+#[derive(Debug)]
+pub(super) struct UpdatePlan {
+    cols: Vec<PlannedColumn>,
+}
+
+impl UpdatePlan {
+    /// Set the columns in `row`, a long value as its placeholder.
+    pub(super) fn apply(&self, table: &str, row: &mut RawRow) -> Result<(), WriteError> {
+        for c in &self.cols {
+            row.set(table, &c.col, c.encoded.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Set the long values in `row` once they are stored: each descriptor,
+    /// and the data when it is inline.
+    fn apply_longs(
+        &self,
+        s: &mut WriteSession,
+        table: &str,
+        row: &mut RawRow,
+    ) -> Result<(), WriteError> {
+        for long in self.cols.iter().filter_map(|c| c.long.as_ref()) {
+            let header = lval::write(s, long.maps.as_ref(), &long.data)?;
+            let mut var = header.to_vec();
+            if long.data.len() <= INLINE_MAX {
+                var.extend_from_slice(&long.data);
+            }
+            row.set(table, &long.col, Encoded::Var(var))?;
+        }
+        Ok(())
     }
 }
 
@@ -651,4 +772,137 @@ pub(super) fn delete(
         add_row_count(s, t.page, -(ids.len() as i64))?;
         Ok(ids.len())
     })
+}
+
+/// Whether the stub that replaces a plain row is filled with zeros behind its
+/// pointer, as Jackcess writes it. Access keeps the old bytes of the row
+/// there; set this to `false` to do the same.
+const ZERO_STUB_TAIL: bool = true;
+
+/// One row of an update, decided before anything is staged.
+struct Step {
+    entry: Entry,
+    row: RawRow,
+    /// The new row fits where the data row is.
+    in_place: bool,
+}
+
+pub(super) fn update(
+    s: &mut WriteSession,
+    table: &str,
+    ids: &[RowId],
+    set: &[(&str, Value)],
+) -> Result<usize, WriteError> {
+    let t = Table::load(s, table)?;
+    t.refuse_table(Op::Update)?;
+    let plan = t.plan_update(set)?;
+    if ids.is_empty() {
+        return refuse(table, "an update with no row ids");
+    }
+    let owned = owned_pages(s, &t)?;
+    let has_var = t.def.columns.iter().any(|c| !c.is_fixed);
+    let mut steps = Vec::with_capacity(ids.len());
+    let mut seen = BTreeSet::new();
+    let mut pc = Pages::new(&mut s.reader);
+    for &id in ids {
+        if !seen.insert(id) {
+            return refuse(table, format!("row id {id} is given twice"));
+        }
+        let entry = resolve(&mut pc, &owned, t.page, id)
+            .or_else(|e| refuse(table, format!("row id {id} is not a row of the table: {e}")))?;
+        let mut row = raw_row(&entry.bytes, has_var)
+            .or_else(|e| refuse(table, format!("row {id}: {}", e.detail)))?;
+        plan.apply(table, &mut row)
+            .or_else(|e| refuse(table, format!("row {id}: {e}")))?;
+        let old_len = entry.bytes.len();
+        let in_place = row.len() <= old_len;
+        if in_place {
+            row.pad_to(old_len);
+            if row.len() != old_len {
+                return refuse(
+                    table,
+                    format!("row {id} is {old_len} bytes, over {MAX_ROW}, and cannot be padded"),
+                );
+            }
+        } else if entry.target.is_none() && old_len < 4 {
+            return refuse(
+                table,
+                format!("row {id} is {old_len} bytes, too short to leave a stub of 4"),
+            );
+        }
+        steps.push(Step {
+            entry,
+            row,
+            in_place,
+        });
+    }
+    s.staged(|s| {
+        for step in steps {
+            write_step(s, &t, &plan, step)?;
+        }
+        Ok(ids.len())
+    })
+}
+
+/// Store the long values of a step and the row: in place, or behind a stub.
+fn write_step(
+    s: &mut WriteSession,
+    t: &Table,
+    plan: &UpdatePlan,
+    step: Step,
+) -> Result<(), WriteError> {
+    let Step {
+        entry,
+        mut row,
+        in_place,
+    } = step;
+    plan.apply_longs(s, &t.name, &mut row)?;
+    let bytes = row.to_bytes();
+    if in_place {
+        let at = entry.target.unwrap_or(entry.id);
+        let mut page = s.reader.read_page_copy(at.page)?;
+        overwrite_row(&mut page, usize::from(at.row), &bytes)?;
+        s.reader.write_page(at.page, page)?;
+        return Ok(());
+    }
+    let size = s.reader.format().page_size;
+    let page_no = s.place_row(
+        t.raw.owned_map,
+        t.raw.free_map,
+        t.page,
+        bytes.len(),
+        empty_data_page(size, t.page),
+    )?;
+    // Read again: placing a row may have appended pages and repacked page 1.
+    let mut page = s.reader.read_page_copy(page_no)?;
+    let slot = add_row(&mut page, &bytes, FLAG_TARGET)?;
+    s.reader.write_page(page_no, page)?;
+    let target = RowId {
+        page: page_no,
+        row: slot,
+    };
+    // The header slot keeps its number and span: it becomes a stub, or a stub
+    // is pointed at the new row.
+    let mut page = s.reader.read_page_copy(entry.id.page)?;
+    let header = parse_data_page(&page)
+        .slots
+        .get(usize::from(entry.id.row))
+        .copied()
+        .ok_or_else(|| WriteError::Unsupported(format!("row {} has no slot", entry.id)))?;
+    let mut stub = page[header.start..header.end].to_vec();
+    if entry.target.is_none() && ZERO_STUB_TAIL {
+        stub[4..].fill(0);
+    }
+    stub[..4].copy_from_slice(&target.pg_row().to_le_bytes());
+    overwrite_row(&mut page, usize::from(entry.id.row), &stub)?;
+    if entry.target.is_none() {
+        set_flags(&mut page, usize::from(entry.id.row), FLAG_STUB)?;
+    }
+    s.reader.write_page(entry.id.page, page)?;
+    if let Some(old) = entry.target {
+        let mut page = s.reader.read_page_copy(old.page)?;
+        set_flags(&mut page, usize::from(old.row), FLAG_DELETED)?;
+        s.reader.write_page(old.page, page)?;
+    }
+    Ok(())
 }

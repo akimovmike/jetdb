@@ -6,13 +6,13 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
 
-use super::super::edit::{Op, RowId, Table};
+use super::super::edit::{walk, Op, RowId, Table};
 use super::super::pages::{parse_data_page, DataPage, Pages, FLAG_DELETED, FLAG_STUB, FLAG_TARGET};
-use super::super::rows::Encoded;
+use super::super::rows::{raw_row, Encoded, RawRow};
 use super::super::tdef_raw::{self, RawTdef};
-use super::super::{umap, WriteError};
+use super::super::{umap, FindingKind, WriteError};
 use super::tests::corpus;
-use super::tests_alloc::{check_gate, fault_everywhere, state};
+use super::tests_alloc::{check, check_gate, fault_everywhere, state};
 use super::tests_fixtures::{fixture, FIXTURES};
 use super::WriteSession;
 use crate::catalog::{find_table, read_catalog};
@@ -137,29 +137,6 @@ fn tdef_page_of(bytes: &[u8], table: &str) -> u32 {
     find_table(&read_catalog(&mut reader).unwrap(), table)
         .unwrap()
         .table_page
-}
-
-/// The fixture with the types of its columns `cGuid` and `cBin` swapped to the
-/// ones that fit their flags. Access wrote the GUID as a variable-length
-/// column and the 16-byte Binary as a fixed one, so the insert guard on
-/// "type and `is_fixed` disagree" refuses the table as it is. As patched,
-/// `cGuid` is a variable Binary and `cBin` a fixed GUID, and every row still
-/// decodes: the seed bytes are the same.
-fn typed_fixture(name: &str) -> Option<WriteSession> {
-    let mut bytes = fixture(name)?;
-    let page = tdef_page_of(&bytes, "p2_types") as usize * 4096;
-    let (mut guid, mut bin) = (false, false);
-    for i in 0..15 {
-        let at = page + 63 + 25 * i;
-        let col_num = u16::from_le_bytes([bytes[at + 5], bytes[at + 6]]);
-        match (col_num, bytes[at]) {
-            (8, 0x0F) => (bytes[at], guid) = (0x09, true),
-            (12, 0x09) => (bytes[at], bin) = (0x0F, true),
-            _ => {}
-        }
-    }
-    assert!(guid && bin, "{name}: the columns are not as expected");
-    Some(WriteSession::from_bytes(bytes).unwrap())
 }
 
 /// The output of `save_to`, which has passed fsck and the gate.
@@ -570,7 +547,12 @@ fn rows_errors_on_undecodable_live_row() {
 
 // -- values ------------------------------------------------------------------
 
-/// The columns of p2_types in order, each with a value of its type.
+/// The GUID of the first seed row of p2_types.
+const GUID: &str = "{6F9619FF-8B86-D011-B42D-00C04FC964FF}";
+
+/// The columns of p2_types in order, each with a value of its type, but cBin:
+/// Access stored that Binary as a fixed column, which the readers do not
+/// decode, so it is never set.
 fn typed_row(memo: String, ole: Vec<u8>) -> Vec<(&'static str, Value)> {
     vec![
         ("cBool", Value::Bool(true)),
@@ -581,14 +563,10 @@ fn typed_row(memo: String, ole: Vec<u8>) -> Vec<(&'static str, Value)> {
         ("cDouble", Value::Double(-1.5e10)),
         ("cCur", Value::Money("-12345.6789".into())),
         ("cDate", Value::Timestamp(36526.5)),
-        ("cGuid", Value::Binary((1..=16).collect())),
+        ("cGuid", Value::Guid(GUID.into())),
         ("cDec", Value::Numeric("-12345678901234.5678".into())),
         ("cText", Value::Text("héllo ✓ wörld".into())),
         ("cMemo", Value::Text(memo)),
-        (
-            "cBin",
-            Value::Guid("{6F9619FF-8B86-D011-B42D-00C04FC964FF}".into()),
-        ),
         ("cOle", Value::Binary(ole)),
         ("tag", Value::Text("typed".into())),
     ]
@@ -596,10 +574,7 @@ fn typed_row(memo: String, ole: Vec<u8>) -> Vec<(&'static str, Value)> {
 
 #[test]
 fn insert_every_allowlisted_type_roundtrips() {
-    for (name, _) in FIXTURES {
-        let Some(mut s) = typed_fixture(name) else {
-            continue;
-        };
+    for (name, mut s) in fixture_sessions() {
         let seeds = s.rows("p2_types").unwrap();
         assert_eq!(seeds.len(), 3);
         // Inline (up to 64 bytes), one long-value row (up to 4076), and a
@@ -613,7 +588,9 @@ fn insert_every_allowlisted_type_roundtrips() {
             let ole: Vec<u8> = (0..ole_len).map(|i| (i * 7 % 251) as u8).collect();
             let values = typed_row(memo, ole);
             let id = s.insert("p2_types", &values).unwrap();
-            let want: Vec<Value> = values.into_iter().map(|(_, v)| v).collect();
+            let mut want: Vec<Value> = values.into_iter().map(|(_, v)| v).collect();
+            // cBin, omitted, is NULL: the seventh column from the end.
+            want.insert(12, Value::Null);
             written.push((id, want));
         }
         assert_eq!(tdef_count(&mut s, "p2_types"), 6, "{name}");
@@ -635,6 +612,102 @@ fn insert_every_allowlisted_type_roundtrips() {
         // And the output opens for writing again, with the same rows.
         let mut again = WriteSession::from_bytes(out).unwrap();
         assert_eq!(again.rows("p2_types").unwrap(), rows, "{name}");
+    }
+}
+
+/// The variable slot `k` of the data row of `id`.
+fn var_slot(s: &mut WriteSession, table: &str, id: RowId, k: usize) -> Vec<u8> {
+    let t = Table::load(s, table).unwrap();
+    let e = walk(s, &t)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == id)
+        .unwrap();
+    raw_row(&e.bytes, true).ok().unwrap().vars[k].clone()
+}
+
+#[test]
+fn insert_sets_variable_stored_guid() {
+    for (name, mut s) in fixture_sessions() {
+        // cGuid is a GUID that Access stored as a variable column; the reader
+        // takes it from the variable data, so the 16 bytes go there.
+        let seed = s.rows("p2_types").unwrap()[0].0;
+        let seed_bytes = var_slot(&mut s, "p2_types", seed, 0);
+        assert_eq!(seed_bytes.len(), 16, "{name}");
+        let values = [
+            ("cGuid", Value::Guid(GUID.into())),
+            ("tag", Value::Text("guid".into())),
+        ];
+        let id = s.insert("p2_types", &values).unwrap();
+        assert_eq!(var_slot(&mut s, "p2_types", id, 0), seed_bytes, "{name}");
+        let rows = s.rows("p2_types").unwrap();
+        let row = &rows.iter().find(|r| r.0 == id).unwrap().1;
+        assert_eq!(row[8], Value::Guid(GUID.into()), "{name}");
+        assert_eq!(row[14], Value::Text("guid".into()));
+        assert_eq!(row[..8].iter().filter(|v| **v != Value::Null).count(), 1);
+        // The seed row holds the same GUID.
+        assert_eq!(rows[0].1[8], Value::Guid(GUID.into()));
+        check_gate(&mut s);
+        let out = save(&mut s);
+        assert!(plain_rows(out.clone(), "p2_types")
+            .iter()
+            .any(|r| r[8] == Value::Guid(GUID.into()) && r[14] == Value::Text("guid".into())));
+        let mut again = WriteSession::from_bytes(out).unwrap();
+        assert_eq!(again.rows("p2_types").unwrap(), rows, "{name}");
+        // NULL empties the slot and clears the bit.
+        let id = s.insert("p2_types", &[("cGuid", Value::Null)]).unwrap();
+        assert_eq!(var_slot(&mut s, "p2_types", id, 0), Vec::<u8>::new());
+    }
+}
+
+#[test]
+fn refuses_setting_fixed_stored_binary() {
+    // cBin is a 16-byte Binary that Access stored as a fixed column.
+    for (name, mut s) in fixture_sessions() {
+        for v in [Value::Binary(vec![7; 16]), Value::Null] {
+            refused_with(
+                &mut s,
+                &["p2_types", "column cBin", "stored as fixed"],
+                |s| {
+                    s.insert(
+                        "p2_types",
+                        &[("tag", Value::Text("t".into())), ("cBin", v.clone())],
+                    )
+                },
+            );
+        }
+        // Left out, it is NULL: zeros and a clear mask bit.
+        let id = s
+            .insert("p2_types", &[("tag", Value::Text("t".into()))])
+            .unwrap();
+        let rows = s.rows("p2_types").unwrap();
+        assert_eq!(rows.iter().find(|r| r.0 == id).unwrap().1[12], Value::Null);
+        check_gate(&mut s);
+        save(&mut s);
+        let _ = name;
+    }
+    // The other variable types stored fixed.
+    for (ty, size, v) in [
+        (ColumnType::Binary, 8, Value::Binary(vec![1])),
+        (ColumnType::Memo, 0, Value::Text("m".into())),
+        (ColumnType::Ole, 0, Value::Binary(vec![1])),
+    ] {
+        let mut t = clean_table();
+        t.def.columns.push(col("fx", ty, 2, true, 4, size));
+        t.raw.max_cols = 3;
+        t.raw.lval = vec![tdef_raw::RawLval {
+            col_num: 2,
+            owned: 0x100,
+            free: 0,
+        }];
+        t.refuse_table(Op::Insert).unwrap();
+        let m = refusal(t.plan_insert(&[("fx", v)]));
+        assert!(
+            m.contains("column fx") && m.contains("stored as fixed"),
+            "{ty:?}: {m}"
+        );
+        let plan = t.plan_insert(&int_str(1, "a")).unwrap();
+        assert_eq!(plan.row.mask[0] & 0b100, 0, "{ty:?}: left out is NULL");
     }
 }
 
@@ -779,14 +852,626 @@ fn tdef_row_count_tracks_inserts_and_deletes() {
     }
 }
 
+// -- update ------------------------------------------------------------------
+
+use super::super::edit::Entry;
+
+fn entry(s: &mut WriteSession, table: &str, id: RowId) -> Entry {
+    let t = Table::load(s, table).unwrap();
+    walk(s, &t)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == id)
+        .unwrap()
+}
+
+fn flags(s: &mut WriteSession, id: RowId) -> u16 {
+    data_page(s, id.page).1.slots[usize::from(id.row)].flags
+}
+
+fn long_text(c: char, n: usize) -> Value {
+    Value::Text(std::iter::repeat_n(c, n).collect())
+}
+
+/// The ids of the rows on the fullest data page of `table`.
+fn ids_on_fullest_page(s: &mut WriteSession, table: &str) -> Vec<RowId> {
+    let ids: Vec<RowId> = s.rows(table).unwrap().into_iter().map(|r| r.0).collect();
+    let pages: BTreeSet<u32> = ids.iter().map(|i| i.page).collect();
+    let fullest = pages
+        .into_iter()
+        .min_by_key(|&p| data_page(s, p).1.free)
+        .unwrap();
+    ids.into_iter().filter(|i| i.page == fullest).collect()
+}
+
+fn values_of(rows: &[(RowId, Vec<Value>)], id: RowId) -> Vec<Value> {
+    rows.iter().find(|r| r.0 == id).unwrap().1.clone()
+}
+
+/// The index digests of `table` in the output are those of the source, and
+/// present: the proof that no key byte changed. Gives how many indexes.
+fn assert_digest_kept(s: &mut WriteSession, table: &str) -> usize {
+    let out = check(s);
+    let src: Vec<_> = s
+        .source_report
+        .index_scopes
+        .iter()
+        .filter(|((t, _), _)| t == table)
+        .map(|(k, v)| (k.clone(), v.digest))
+        .collect();
+    assert!(!src.is_empty(), "{table} has no index scope");
+    for (key, digest) in &src {
+        assert!(digest.is_some(), "{key:?}: no digest in the source");
+        assert_eq!(out.index_scopes[key].digest, *digest, "{key:?}");
+    }
+    src.len()
+}
+
+/// `set` on `ids` of `table` changes only `col`, and the ids stay.
+fn update_one(
+    s: &mut WriteSession,
+    table: &str,
+    ids: &[RowId],
+    col: &str,
+    v: Value,
+) -> Vec<(RowId, Vec<Value>)> {
+    let before = s.rows(table).unwrap();
+    let at = s
+        .table_def(table)
+        .unwrap()
+        .columns
+        .iter()
+        .position(|c| c.name == col)
+        .unwrap();
+    assert_eq!(
+        s.update(table, ids, &[(col, v.clone())]).unwrap(),
+        ids.len()
+    );
+    let after = s.rows(table).unwrap();
+    assert_eq!(
+        before.iter().map(|r| r.0).collect::<Vec<_>>(),
+        after.iter().map(|r| r.0).collect::<Vec<_>>(),
+        "the ids are the same, in the same order"
+    );
+    for ((id, old), (_, new)) in before.iter().zip(&after) {
+        let mut want = old.clone();
+        if ids.contains(id) {
+            want[at] = v.clone();
+        }
+        assert_eq!(new, &want, "row {id}");
+    }
+    after
+}
+
+#[test]
+fn update_non_key_keeps_rowid_and_index_digest() {
+    for (name, mut s) in fixture_sessions() {
+        // In place (a fixed column) and moved (a longer name), on a table
+        // with a key of integers and one whose text key the checker does not
+        // check (its findings pass the gate only through the digest).
+        for (table, col, v) in [
+            ("p2_keyed", "amt", Value::Money("99.5000".into())),
+            ("p2_textkey", "name", long_text('n', 255)),
+            ("p2_textkey", "note", long_text('m', 5000)),
+        ] {
+            let ids: Vec<RowId> = s.rows(table).unwrap().iter().map(|r| r.0).collect();
+            update_one(&mut s, table, &ids[3..5], col, v);
+            let n = assert_digest_kept(&mut s, table);
+            assert_eq!(n, 1, "{name} {table}");
+            check_gate(&mut s);
+        }
+        let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
+        assert_eq!(tdef_count(&mut s, "p2_textkey"), 40, "{name}");
+        assert_eq!(ids.len(), 40);
+        let out = save(&mut s);
+        let mut again = WriteSession::from_bytes(out).unwrap();
+        assert_eq!(
+            again.rows("p2_textkey").unwrap(),
+            s.rows("p2_textkey").unwrap()
+        );
+    }
+    // The text keys of Table1 are not checked either; C to I are fixed
+    // columns and the row stays where it is.
+    let Some(mut s) = corpus_session("V2010/testV2010.accdb") else {
+        return;
+    };
+    let rows = s.rows("Table1").unwrap();
+    let id = rows[0].0;
+    let set = [
+        ("C", Value::Byte(9)),
+        ("D", Value::Int(-5)),
+        ("E", Value::Long(77)),
+        ("F", Value::Double(1.25)),
+        ("G", Value::Timestamp(40000.5)),
+        ("H", Value::Money("12.3400".into())),
+        ("I", Value::Bool(true)),
+    ];
+    let before = entry(&mut s, "Table1", id).bytes;
+    assert_eq!(s.update("Table1", &[id], &set).unwrap(), 1);
+    let after = s.rows("Table1").unwrap();
+    assert_eq!(
+        after.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [rows[0].0, rows[1].0]
+    );
+    let mut want = rows[0].1.clone();
+    for (i, (_, v)) in set.iter().enumerate() {
+        want[2 + i] = v.clone();
+    }
+    assert_eq!(after[0].1, want);
+    assert_eq!(after[1], rows[1]);
+    // The row did not move and kept its length, and the text keys A and B
+    // are the bytes they were.
+    let now = entry(&mut s, "Table1", id);
+    assert!(now.target.is_none());
+    assert_eq!(now.bytes.len(), before.len());
+    let (old, new) = (
+        raw_row(&before, true).ok().unwrap(),
+        raw_row(&now.bytes, true).ok().unwrap(),
+    );
+    assert_eq!(old.vars, new.vars);
+    assert_eq!(assert_digest_kept(&mut s, "Table1"), 2);
+    check_gate(&mut s);
+    save(&mut s);
+}
+
+#[test]
+fn update_grow_moves_row_behind_stub() {
+    for (name, mut s) in fixture_sessions() {
+        let tdef = Table::load(&mut s, "p2_keyed").unwrap().page;
+        let id = ids_on_fullest_page(&mut s, "p2_keyed")[0];
+        let old = entry(&mut s, "p2_keyed", id);
+        assert!(old.target.is_none());
+        let (page_before, parsed_before) = data_page(&mut s, id.page);
+        let span = parsed_before.slots[usize::from(id.row)];
+        let tdef_before = s.reader.read_page_copy(tdef).unwrap();
+
+        // The name goes in as uncompressed UTF-16, 510 bytes, and the fullest
+        // page has under 200 free.
+        let after = update_one(&mut s, "p2_keyed", &[id], "name", long_text('x', 255));
+        assert_eq!(after.len(), 60);
+
+        let now = entry(&mut s, "p2_keyed", id);
+        let target = now.target.expect("a stub");
+        assert_ne!(target, id);
+        // The header slot is a stub of the same span: the pointer, then zeros.
+        let (page, parsed) = data_page(&mut s, id.page);
+        let slot = parsed.slots[usize::from(id.row)];
+        assert_eq!(slot.flags, FLAG_STUB, "{name}");
+        assert_eq!((slot.start, slot.end), (span.start, span.end));
+        let stub = row_bytes(&page, &parsed, id.row);
+        assert_eq!(stub.len(), old.bytes.len());
+        assert_eq!(stub[..4], target.pg_row().to_le_bytes());
+        assert!(stub[4..].iter().all(|&b| b == 0));
+        assert_eq!(flags(&mut s, target), FLAG_TARGET);
+        // The other rows of the page, and its offset table, are untouched.
+        for (i, sl) in parsed.slots.iter().enumerate() {
+            if i != usize::from(id.row) && target.page != id.page {
+                assert_eq!(
+                    page[sl.start..sl.end],
+                    page_before[sl.start..sl.end],
+                    "{name} slot {i}"
+                );
+            }
+        }
+        // The moved row is the old one with the name replaced: every other
+        // byte of the row is kept.
+        let (o, n) = (
+            raw_row(&old.bytes, true).ok().unwrap(),
+            raw_row(&now.bytes, true).ok().unwrap(),
+        );
+        assert_eq!((&n.head, &n.mask, &n.gap), (&o.head, &o.mask, &o.gap));
+        assert_eq!(n.vars[1], o.vars[1]);
+        assert_eq!(n.vars[0].len(), 510);
+        assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
+        assert_eq!(s.reader.read_page_copy(tdef).unwrap(), tdef_before);
+        assert_digest_kept(&mut s, "p2_keyed");
+        check_gate(&mut s);
+        let out = save(&mut s);
+        let plain = plain_rows(out, "p2_keyed");
+        assert_eq!(
+            plain.len(),
+            60,
+            "{name}: the plain reader sees each row once"
+        );
+        assert_eq!(
+            plain.iter().filter(|r| r[1] == long_text('x', 255)).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn update_grow_target_may_land_on_the_header_page() {
+    for (name, mut s) in fixture_sessions() {
+        let ids: Vec<RowId> = s.rows("p2_keyed").unwrap().iter().map(|r| r.0).collect();
+        let id = *ids.last().unwrap();
+        update_one(&mut s, "p2_keyed", &[id], "name", long_text('x', 255));
+        let target = entry(&mut s, "p2_keyed", id).target.unwrap();
+        assert_eq!(target.page, id.page, "{name}");
+        assert_eq!(
+            (flags(&mut s, id), flags(&mut s, target)),
+            (FLAG_STUB, FLAG_TARGET)
+        );
+        assert_digest_kept(&mut s, "p2_keyed");
+        check_gate(&mut s);
+        save(&mut s);
+    }
+}
+
+#[test]
+fn update_moved_row_again_deletes_old_target() {
+    for (name, mut s) in fixture_sessions() {
+        let id = ids_on_fullest_page(&mut s, "p2_keyed")[0];
+        update_one(&mut s, "p2_keyed", &[id], "name", long_text('x', 255));
+        let first = entry(&mut s, "p2_keyed", id).target.unwrap();
+        let first_bytes = entry(&mut s, "p2_keyed", id).bytes;
+        let (page, parsed) = data_page(&mut s, first.page);
+        let first_span = parsed.slots[usize::from(first.row)];
+
+        // A long memo grows the moved row, which has no room in its target.
+        let set = [
+            ("name", long_text('y', 255)),
+            ("note", long_text('m', 5000)),
+        ];
+        assert_eq!(s.update("p2_keyed", &[id], &set).unwrap(), 1);
+        let now = entry(&mut s, "p2_keyed", id);
+        let second = now.target.unwrap();
+        assert!(second != first && second != id, "{name}");
+        // The stub points at the new target, the old one is deleted with its
+        // bytes where they were, and the header slot is the same.
+        let (page2, parsed2) = data_page(&mut s, id.page);
+        assert_eq!(parsed2.slots[usize::from(id.row)].flags, FLAG_STUB);
+        assert_eq!(
+            row_bytes(&page2, &parsed2, id.row)[..4],
+            second.pg_row().to_le_bytes()
+        );
+        assert_eq!(flags(&mut s, first), FLAG_DELETED, "{name}");
+        assert_eq!(flags(&mut s, second), FLAG_TARGET);
+        let (page3, parsed3) = data_page(&mut s, first.page);
+        let kept = parsed3.slots[usize::from(first.row)];
+        assert_eq!((kept.start, kept.end), (first_span.start, first_span.end));
+        assert_eq!(&page3[kept.start..kept.end], &first_bytes[..]);
+        let _ = page;
+        let rows = s.rows("p2_keyed").unwrap();
+        let row = values_of(&rows, id);
+        assert_eq!(row[1], long_text('y', 255));
+        assert_eq!(row[2], long_text('m', 5000));
+        assert_eq!(rows.len(), 60);
+        assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
+        assert_digest_kept(&mut s, "p2_keyed");
+        check_gate(&mut s);
+        let out = save(&mut s);
+        let plain = plain_rows(out, "p2_keyed");
+        assert_eq!(plain.len(), 60, "{name}");
+    }
+}
+
+#[test]
+fn update_shrink_pads_in_place() {
+    for (name, mut s) in fixture_sessions() {
+        let id = ids_on_fullest_page(&mut s, "p2_keyed")[0];
+        let old = entry(&mut s, "p2_keyed", id);
+        let (page_before, parsed_before) = data_page(&mut s, id.page);
+        let span = parsed_before.slots[usize::from(id.row)];
+
+        let after = update_one(
+            &mut s,
+            "p2_keyed",
+            &[id],
+            "name",
+            Value::Text("short".into()),
+        );
+        // The decoded value is exactly what was given.
+        assert_eq!(values_of(&after, id)[1], Value::Text("short".into()));
+
+        let now = entry(&mut s, "p2_keyed", id);
+        assert!(now.target.is_none(), "{name}: no stub");
+        let (page, parsed) = data_page(&mut s, id.page);
+        let slot = parsed.slots[usize::from(id.row)];
+        assert_eq!(
+            (slot.flags, slot.start, slot.end),
+            (0, span.start, span.end)
+        );
+        assert_eq!(parsed.free, parsed_before.free);
+        assert_eq!(now.bytes.len(), old.bytes.len(), "the span is unchanged");
+        // Only the bytes of the row differ.
+        let differing: Vec<usize> = (0..4096).filter(|&i| page[i] != page_before[i]).collect();
+        assert!(differing
+            .iter()
+            .all(|&i| (span.start..span.end).contains(&i)));
+        // The row is padded behind the end of its variable data, which the
+        // readers take as it is.
+        let (o, n) = (
+            raw_row(&old.bytes, true).ok().unwrap(),
+            raw_row(&now.bytes, true).ok().unwrap(),
+        );
+        assert_eq!(n.vars[0].len(), 10, "five UTF-16 units, not padded");
+        assert!(n.gap.len() > o.gap.len(), "{name}: the pad is in the gap");
+        assert_eq!(n.vars[1], o.vars[1]);
+        assert_digest_kept(&mut s, "p2_keyed");
+        check_gate(&mut s);
+        let out = save(&mut s);
+        assert!(plain_rows(out, "p2_keyed")
+            .iter()
+            .any(|r| r[1] == Value::Text("short".into())));
+    }
+}
+
+#[test]
+fn delete_moved_row_flags_stub_and_target() {
+    // A table with no index, the only kind a row is deleted from.
+    for (name, mut s) in fixture_sessions() {
+        let keep = put(&mut s, 1, "stays");
+        let id = put(&mut s, 2, "grows");
+        // 50 characters as UTF-16 are longer than the row: it moves.
+        let after = update_one(&mut s, "p2_empty", &[id], "s", long_text('x', 50));
+        assert_eq!(after.len(), 2);
+        let target = entry(&mut s, "p2_empty", id).target.unwrap();
+        let (_, parsed) = data_page(&mut s, target.page);
+        let span = parsed.slots[usize::from(target.row)];
+
+        assert_eq!(s.delete("p2_empty", &[id]).unwrap(), 1);
+        assert_eq!(flags(&mut s, id), FLAG_DELETED, "{name}");
+        assert_eq!(flags(&mut s, target), FLAG_DELETED);
+        let (_, after) = data_page(&mut s, target.page);
+        let kept = after.slots[usize::from(target.row)];
+        assert_eq!((kept.start, kept.end), (span.start, span.end));
+        assert_eq!(tdef_count(&mut s, "p2_empty"), 1);
+        let rows = s.rows("p2_empty").unwrap();
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [keep]);
+        // Neither the stub nor its target is an id any more.
+        for dead in [id, target] {
+            refused_with(&mut s, &["row id"], |s| {
+                s.update("p2_empty", &[dead], &[("n", Value::Null)])
+            });
+        }
+        check_gate(&mut s);
+        let out = save(&mut s);
+        assert_eq!(plain_rows(out, "p2_empty").len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn rows_lists_moved_row_under_header_id() {
+    for (name, mut s) in fixture_sessions() {
+        let before = s.rows("p2_keyed").unwrap();
+        let id = ids_on_fullest_page(&mut s, "p2_keyed")[0];
+        update_one(&mut s, "p2_keyed", &[id], "name", long_text('x', 255));
+        let target = entry(&mut s, "p2_keyed", id).target.unwrap();
+        let rows = s.rows("p2_keyed").unwrap();
+        // One entry per row, in header order; the moved one is under its stub.
+        assert_eq!(rows.len(), 60, "{name}");
+        assert_eq!(rows.iter().filter(|r| r.0 == id).count(), 1);
+        assert!(rows.iter().all(|r| r.0 != target));
+        let mut want = values_of(&before, id);
+        want[1] = long_text('x', 255);
+        assert_eq!(values_of(&rows, id), want);
+        // The same through the plain reader, which finds the row at its target.
+        check_gate(&mut s);
+        let out = save(&mut s);
+        let plain = plain_rows(out, "p2_keyed");
+        assert!(plain.contains(&want), "{name}");
+    }
+}
+
+#[test]
+fn update_two_ids_on_one_page_in_one_scope() {
+    for (name, mut s) in fixture_sessions() {
+        let ids = ids_on_fullest_page(&mut s, "p2_keyed");
+        let (a, b) = (ids[0], ids[1]);
+        assert_eq!(a.page, b.page);
+        let before = s.rows("p2_keyed").unwrap();
+        let set = [("name", long_text('z', 255)), ("amt", Value::Null)];
+        assert_eq!(s.update("p2_keyed", &[a, b], &set).unwrap(), 2);
+        let after = s.rows("p2_keyed").unwrap();
+        for id in [a, b] {
+            let mut want = values_of(&before, id);
+            want[1] = long_text('z', 255);
+            want[3] = Value::Null;
+            assert_eq!(values_of(&after, id), want, "{name}");
+            assert!(entry(&mut s, "p2_keyed", id).target.is_some());
+        }
+        let (ta, tb) = (
+            entry(&mut s, "p2_keyed", a).target.unwrap(),
+            entry(&mut s, "p2_keyed", b).target.unwrap(),
+        );
+        assert_ne!(ta, tb);
+        assert_eq!(after.len(), 60);
+        assert_digest_kept(&mut s, "p2_keyed");
+        check_gate(&mut s);
+        save(&mut s);
+
+        // All or nothing: the second id is no row, so neither changes.
+        let bad = RowId {
+            page: a.page,
+            row: 250,
+        };
+        refused_with(&mut s, &["row id"], |s| {
+            s.update("p2_keyed", &[ids[2], bad], &set)
+        });
+        refused_with(&mut s, &["twice"], |s| {
+            s.update("p2_keyed", &[ids[2], ids[2]], &set)
+        });
+        refused_with(&mut s, &["no row ids"], |s| s.update("p2_keyed", &[], &set));
+    }
+}
+
+/// The host pages of the usage maps of `t`: owned, free, long-value and index.
+fn map_hosts(t: &Table) -> BTreeSet<u32> {
+    [t.raw.owned_map, t.raw.free_map]
+        .into_iter()
+        .chain(t.raw.lval.iter().flat_map(|l| [l.owned, l.free]))
+        .chain(t.raw.real_idxs.iter().map(|i| i.usage_map))
+        .filter(|&m| m != 0)
+        .map(|m| m >> 8)
+        .collect()
+}
+
+/// An update on a table whose usage maps share their host page with those of
+/// tables that carry index findings: the host page is rewritten, and no
+/// finding takes it as part of its scope.
+#[test]
+fn update_growth_on_cohosted_indexed_table_passes_gate() {
+    let Some(mut s) = corpus_session("V2003/bigIndexTestV2003.mdb") else {
+        return;
+    };
+    let t = Table::load(&mut s, "MSysObjects").unwrap();
+    let hosts = map_hosts(&t);
+    // The selection: three other tables keep maps on the same page, two of
+    // them with findings about their indexes, and none with a finding about
+    // anything else (such a finding would refuse the save, see below).
+    let mut with_index_findings = Vec::new();
+    for other in ["MSysACEs", "MSysQueries", "MSysRelationships"] {
+        let o = Table::load(&mut s, other).unwrap();
+        assert!(
+            !hosts.is_disjoint(&map_hosts(&o)),
+            "{other} is not co-hosted"
+        );
+        let of: Vec<_> = s
+            .source_report
+            .findings
+            .iter()
+            .filter(|f| f.object.as_deref() == Some(other))
+            .collect();
+        assert!(of.iter().all(|f| f.index.is_some()), "{other}: {of:?}");
+        if !of.is_empty() {
+            with_index_findings.push(other);
+        }
+    }
+    assert_eq!(with_index_findings, ["MSysQueries", "MSysRelationships"]);
+    // An OLE column of a row that no index holds: the value is stored in
+    // long-value pages, which are allocated, so the maps are rewritten.
+    let def = s.table_def("MSysObjects").unwrap();
+    let col = def
+        .columns
+        .iter()
+        .find(|c| c.name == "RmtInfoLong")
+        .unwrap();
+    assert_eq!(col.col_type, ColumnType::Ole);
+    let lval = t
+        .raw
+        .lval
+        .iter()
+        .find(|l| l.col_num == col.col_num)
+        .unwrap();
+    assert!(lval.owned != 0);
+    let id = s.rows("MSysObjects").unwrap()[0].0;
+    let count = s.reader.page_count();
+    update_one(
+        &mut s,
+        "MSysObjects",
+        &[id],
+        "RmtInfoLong",
+        Value::Binary(vec![5; 9000]),
+    );
+    assert!(s.reader.page_count() > count, "pages were allocated");
+    let dirty = s.reader.dirty_pages();
+    assert!(
+        hosts.iter().any(|h| dirty.contains(h)),
+        "the shared host page was rewritten"
+    );
+    assert!(assert_digest_kept(&mut s, "MSysObjects") >= 1);
+    check_gate(&mut s);
+    save(&mut s);
+
+    // A finding that is not about an index, on a table of the same host page,
+    // is no business of this update, but the host page is rewritten, so the
+    // save refuses (testV2003: MSysACEs counts 78 rows and has 81).
+    let Some(mut s) = corpus_session("V2003/testV2003.mdb") else {
+        return;
+    };
+    let id = s.rows("MSysObjects").unwrap()[0].0;
+    s.update(
+        "MSysObjects",
+        &[id],
+        &[("RmtInfoLong", Value::Binary(vec![5; 9000]))],
+    )
+    .unwrap();
+    match s.save_to(&mut Vec::new()) {
+        Err(WriteError::Refused(f)) => assert!(
+            f.iter().any(|f| f.kind == FindingKind::RowCountMismatch
+                && f.object.as_deref() == Some("MSysACEs")),
+            "{f:?}"
+        ),
+        other => panic!("expected the gate to refuse, got {other:?}"),
+    }
+}
+
+/// The Lv column of MSysAccessStorage, which P7a will write: a long OLE value
+/// in a table with indexes whose keys the checker does not check.
+#[test]
+fn update_msys_access_storage_lv_passes_gate() {
+    let Some(mut s) = corpus_session("V2010/testV2010.accdb") else {
+        return;
+    };
+    let t = Table::load(&mut s, "MSysAccessStorage").unwrap();
+    // The selection: three real indexes, one with an inherited finding, a
+    // column Lv that is OLE with a long-value map and in no index.
+    assert_eq!(t.raw.real_idxs.len(), 3);
+    assert!(t.inherited.is_empty());
+    assert!(s
+        .source_report
+        .findings
+        .iter()
+        .any(|f| f.object.as_deref() == Some("MSysAccessStorage") && f.index.is_some()));
+    let def = s.table_def("MSysAccessStorage").unwrap();
+    let lv = def.columns.iter().find(|c| c.name == "Lv").unwrap();
+    assert_eq!(lv.col_type, ColumnType::Ole);
+    assert!(t
+        .raw
+        .real_idxs
+        .iter()
+        .all(|i| i.cols.iter().all(|&(n, _)| n != lv.col_num)));
+    assert!(t
+        .raw
+        .lval
+        .iter()
+        .any(|l| l.col_num == lv.col_num && l.owned != 0));
+    let at = def.columns.iter().position(|c| c.name == "Lv").unwrap();
+    let rows = s.rows("MSysAccessStorage").unwrap();
+    let is_set = |r: &(RowId, Vec<Value>)| matches!(&r.1[at], Value::Binary(b) if !b.is_empty());
+    let with_lv: Vec<RowId> = rows.iter().filter(|r| is_set(r)).map(|r| r.0).collect();
+    let without: Vec<RowId> = rows.iter().filter(|r| !is_set(r)).map(|r| r.0).collect();
+    assert!(
+        !with_lv.is_empty() && !without.is_empty(),
+        "both kinds of row"
+    );
+
+    let count = s.reader.page_count();
+    // 9000 bytes: a chain of long-value rows. A row that holds a value
+    // already has the 12 bytes of its descriptor, so it stays where it is.
+    let big = Value::Binary((0..9000).map(|i| (i % 251) as u8).collect());
+    update_one(
+        &mut s,
+        "MSysAccessStorage",
+        &[with_lv[0]],
+        "Lv",
+        big.clone(),
+    );
+    assert!(s.reader.page_count() > count);
+    assert!(entry(&mut s, "MSysAccessStorage", with_lv[0])
+        .target
+        .is_none());
+    // One without a value takes the descriptor and moves behind a stub.
+    update_one(&mut s, "MSysAccessStorage", &[without[0]], "Lv", big);
+    assert!(entry(&mut s, "MSysAccessStorage", without[0])
+        .target
+        .is_some());
+    assert_eq!(assert_digest_kept(&mut s, "MSysAccessStorage"), 3);
+    check_gate(&mut s);
+    let out = save(&mut s);
+    let mut again = WriteSession::from_bytes(out).unwrap();
+    assert_eq!(
+        again.rows("MSysAccessStorage").unwrap(),
+        s.rows("MSysAccessStorage").unwrap()
+    );
+}
+
 // -- faults ------------------------------------------------------------------
 
 #[test]
 fn ops_fault_at_every_write_step_restore_state() {
-    for (name, _) in FIXTURES {
-        let Some(mut s) = typed_fixture(name) else {
-            continue;
-        };
+    for (name, mut s) in fixture_sessions() {
         // An insert that appends a page, writes a long value in a chain of
         // rows, places the row and bumps the count: several writes, each
         // failed in turn.
@@ -808,6 +1493,30 @@ fn ops_fault_at_every_write_step_restore_state() {
         assert_eq!(n, 1);
         assert_eq!(tdef_count(&mut s, "p2_empty"), 1);
         assert_eq!(tdef_count(&mut s, "p2_types"), 3);
+        // Updates. In place: the one data page is written.
+        let ids = ids_on_fullest_page(&mut s, "p2_keyed");
+        let money = [("amt", Value::Money("1.0000".into()))];
+        let (n, steps) = fault_everywhere(&mut s, |s| s.update("p2_keyed", &ids[..1], &money));
+        assert_eq!((n, steps), (1, 1), "{name}");
+        // A move: the new row's page, and the stub.
+        let grow = [("name", long_text('x', 255))];
+        let (n, steps) = fault_everywhere(&mut s, |s| s.update("p2_keyed", &ids[..1], &grow));
+        assert_eq!(n, 1);
+        assert!(steps >= 2, "{name}: {steps} steps");
+        // A second op on pages the session has already changed: the moved row
+        // grows again, with a chain of long-value rows, which deletes its old
+        // target.
+        let memo = [("note", long_text('m', 5000))];
+        let (n, steps) = fault_everywhere(&mut s, |s| s.update("p2_keyed", &ids[..1], &memo));
+        assert_eq!(n, 1);
+        assert!(steps > 4, "{name}: {steps} steps");
+        // Two ids at once on one page: all or nothing at every step.
+        let both = [("name", long_text('y', 255)), ("note", long_text('n', 70))];
+        let (n, steps) = fault_everywhere(&mut s, |s| s.update("p2_keyed", &ids[1..3], &both));
+        assert_eq!(n, 2);
+        assert!(steps > 4, "{name}: {steps} steps");
+        assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
+        assert_digest_kept(&mut s, "p2_keyed");
         check_gate(&mut s);
         save(&mut s);
     }
@@ -895,6 +1604,32 @@ fn only_insert_refuses(t: &Table, words: &[&str]) {
         assert!(m.contains(w), "{m:?} lacks {w:?}");
     }
     t.refuse_table(Op::Delete).unwrap();
+}
+
+/// The refusal of `op` on `t` as a whole.
+fn all_ops_refuse(t: &Table, words: &[&str]) {
+    for op in [Op::Insert, Op::Update, Op::Delete] {
+        let m = refusal(t.refuse_table(op));
+        for w in words {
+            assert!(m.contains(w), "{op:?}: {m:?} lacks {w:?}");
+        }
+        assert!(m.contains(&t.name), "{op:?}: {m:?} lacks the table name");
+    }
+}
+
+/// The checks of an update of `t` that need no session.
+fn t_update(t: &Table, set: &[(&str, Value)]) -> Result<(), WriteError> {
+    t.refuse_table(Op::Update)?;
+    t.plan_update(set).map(|_| ())
+}
+
+/// `set` refuses, naming the table and the words.
+fn update_refuses(t: &Table, set: &[(&str, Value)], words: &[&str]) {
+    let m = refusal(t_update(t, set));
+    for w in words {
+        assert!(m.contains(w), "{m:?} lacks {w:?}");
+    }
+    assert!(m.contains(&t.name), "{m:?} lacks the table name");
 }
 
 #[test]
@@ -989,17 +1724,21 @@ fn refuses_inherited_non_index_finding() {
         refused_with(&mut s, &["p2_empty", "RowCountMismatch"], |s| {
             s.delete("p2_empty", &[RowId { page: 3, row: 0 }])
         });
+        refused_with(&mut s, &["p2_empty", "RowCountMismatch"], |s| {
+            s.update(
+                "p2_empty",
+                &[RowId { page: 3, row: 0 }],
+                &[("n", Value::Long(1))],
+            )
+        });
         // Another table of the same file is not held back by it.
         s.insert("p2_types", &typed_row("m".into(), vec![1]))
-            .unwrap_or_else(|e| {
-                assert!(e.to_string().contains("cGuid"), "{name}: {e}");
-                RowId { page: 0, row: 0 }
-            });
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         save(&mut s);
     }
     let mut t = clean_table();
     t.inherited.push("PageLeak: page 9".into());
-    both_ops_refuse(&t, &["PageLeak"]);
+    all_ops_refuse(&t, &["PageLeak"]);
 }
 
 #[test]
@@ -1014,6 +1753,13 @@ fn refuses_linked_table() {
     refused_with(&mut s, &["Table2", "linked"], |s| {
         s.delete("Table2", &[RowId { page: 3, row: 0 }])
     });
+    refused_with(&mut s, &["Table2", "linked"], |s| {
+        s.update(
+            "Table2",
+            &[RowId { page: 3, row: 0 }],
+            &[("Field1", Value::Text("a".into()))],
+        )
+    });
     refused_with(&mut s, &["Table2", "linked"], |s| s.rows("Table2"));
     refused_with(&mut s, &["Table2", "linked"], |s| s.table_def("Table2"));
     // A name that is no object at all is a different refusal.
@@ -1025,7 +1771,7 @@ fn refuses_linked_table() {
 fn refuses_data_macros() {
     let mut t = clean_table();
     t.has_data_macros = true;
-    both_ops_refuse(&t, &["data macros"]);
+    all_ops_refuse(&t, &["data macros"]);
     // A corpus table that carries LvExtra is refused, for that or its index.
     let Some(mut s) = corpus_session("V2010/macroTestV2010.accdb") else {
         return;
@@ -1035,8 +1781,10 @@ fn refuses_data_macros() {
     assert!(entry.lv_extra.is_some());
     let t = Table::load(&mut s, "tblItems").unwrap();
     assert!(t.has_data_macros);
-    for op in [Op::Insert, Op::Delete] {
-        refusal(t.refuse_table(op));
+    for op in [Op::Insert, Op::Update, Op::Delete] {
+        // Insert and delete refuse the index first.
+        let m = refusal(t.refuse_table(op));
+        assert!(op != Op::Update || m.contains("data macros"), "{op:?}: {m}");
     }
     save(&mut s);
 }
@@ -1049,7 +1797,7 @@ fn refuses_table_validation_rule() {
         "",
         &[("ValidationRule", Value::Text("[n] > 0".into()))],
     )]);
-    both_ops_refuse(&t, &["ValidationRule"]);
+    all_ops_refuse(&t, &["ValidationRule"]);
     // An empty rule is none.
     t.props = Ok(vec![prop_map(
         PropMapType::Default,
@@ -1077,7 +1825,7 @@ fn refuses_column_validation_rule() {
 fn refuses_unparseable_lvprop() {
     let mut t = clean_table();
     t.props = Err("LvProp header: unknown magic bytes".into());
-    both_ops_refuse(&t, &["LvProp", "cannot be read"]);
+    all_ops_refuse(&t, &["LvProp", "cannot be read"]);
     // The corpus has no such table, so the error comes from the real parser too.
     let bad = crate::prop::parse_lvprop(b"XXXX", crate::encoding::TextEncoding::Unicode);
     assert!(bad.is_err());
@@ -1090,7 +1838,7 @@ fn refuses_replication_columns() {
         let mut c = col(name, ColumnType::Long, 2, true, 4, 4);
         c.flags |= column_flags::HIDDEN;
         t.def.columns.push(c);
-        both_ops_refuse(&t, &[name, "replicat"]);
+        all_ops_refuse(&t, &[name, "replicat"]);
     }
 }
 
@@ -1154,28 +1902,47 @@ fn refuses_hyperlink_column() {
 
 #[test]
 fn refuses_type_fixed_mismatch() {
-    // Access wrote the GUID of p2_types as a variable column and the 16-byte
-    // Binary as a fixed one.
+    // Access wrote the 16-byte Binary cBin of p2_types as a fixed column,
+    // which the readers decode as NULL: setting it refuses, leaving it out
+    // does not refuse the table.
     for (name, mut s) in fixture_sessions() {
-        refused_with(&mut s, &["p2_types", "cGuid", "stored as variable"], |s| {
-            s.insert("p2_types", &typed_row("m".into(), vec![1]))
+        refused_with(&mut s, &["p2_types", "cBin", "stored as fixed"], |s| {
+            s.insert("p2_types", &[("cBin", Value::Binary(vec![1; 16]))])
         });
+        let id = s.insert("p2_types", &[("tag", Value::Text("t".into()))]);
+        assert!(id.is_ok(), "{name}: {id:?}");
         // A delete does not look at the layout of the columns.
         let id = s.rows("p2_types").unwrap()[2].0;
         assert_eq!(s.delete("p2_types", &[id]).unwrap(), 1, "{name}");
         check_gate(&mut s);
         save(&mut s);
     }
+    // A Text stored fixed refuses to be set, even to NULL, and may be left out.
     let mut t = clean_table();
     t.def
         .columns
         .push(col("fx", ColumnType::Text, 2, true, 4, 10));
-    only_insert_refuses(&t, &["column fx", "fixed"]);
+    t.raw.max_cols = 3;
+    t.refuse_table(Op::Insert).unwrap();
+    for v in [Value::Text("x".into()), Value::Null] {
+        let m = refusal(t.plan_insert(&[("fx", v)]));
+        assert!(
+            m.contains("column fx") && m.contains("stored as fixed"),
+            "{m}"
+        );
+    }
+    t.plan_insert(&int_str(1, "a")).unwrap();
+    // A Long stored as variable takes its four bytes in the variable slot.
     let mut t = clean_table();
     t.def
         .columns
         .push(col("vn", ColumnType::Long, 2, false, 1, 4));
-    only_insert_refuses(&t, &["column vn", "variable"]);
+    t.raw.max_cols = 3;
+    t.raw.var_cols = 2;
+    t.refuse_table(Op::Insert).unwrap();
+    let plan = t.plan_insert(&[("vn", Value::Long(0x0102_0304))]).unwrap();
+    assert_eq!(plan.row.vars[1], [4, 3, 2, 1]);
+    assert_eq!(plan.row.mask[0] & 0b100, 0b100);
 }
 
 #[test]
@@ -1220,7 +1987,7 @@ fn refuses_leading_bom() {
         save(&mut s);
     }
     // A Memo too (the typed fixture has one).
-    if let Some(mut s) = typed_fixture("p2-jet4.mdb") {
+    for (_, mut s) in fixture_sessions() {
         let values = typed_row("\u{FEFF}memo".into(), vec![1]);
         refused_with(&mut s, &["U+FEFF", "cMemo"], |s| {
             s.insert("p2_types", &values)
@@ -1356,4 +2123,410 @@ fn refuses_row_over_4060_bytes() {
     t.plan_insert(&[("s", Value::Text("m".repeat(30)))])
         .unwrap();
     let _ = Encoded::Null;
+}
+
+// -- update refusals ---------------------------------------------------------
+
+#[test]
+fn refuses_setting_indexed_column() {
+    for (name, mut s) in fixture_sessions() {
+        let ids: Vec<RowId> = s.rows("p2_keyed").unwrap().iter().map(|r| r.0).collect();
+        refused_with(&mut s, &["p2_keyed", "column id", "index"], |s| {
+            s.update("p2_keyed", &ids[..1], &[("id", Value::Long(1000))])
+        });
+        // The key of another column of the same call is no excuse.
+        refused_with(&mut s, &["column id", "index"], |s| {
+            s.update(
+                "p2_keyed",
+                &ids[..1],
+                &[("amt", Value::Null), ("id", Value::Long(1))],
+            )
+        });
+        // A column of a text key, whose keys the checker does not check.
+        let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
+        refused_with(&mut s, &["p2_textkey", "column code", "index"], |s| {
+            s.update(
+                "p2_textkey",
+                &ids[..1],
+                &[("code", Value::Text("Z".into()))],
+            )
+        });
+        assert_eq!(s.rows("p2_keyed").unwrap().len(), 60, "{name}");
+        save(&mut s);
+    }
+    // A table with a real index no logical index names (as a foreign key
+    // leaves): the columns of the real index are the ones refused.
+    let mut t = clean_table();
+    t.raw.real_idxs.push(tdef_raw::RawRealIdx {
+        cols: vec![(1, 0)],
+        usage_map: 0,
+        root: 0,
+        flags: 0,
+    });
+    update_refuses(
+        &t,
+        &[("s", Value::Text("a".into()))],
+        &["column s", "index"],
+    );
+    t_update(&t, &[("n", Value::Long(1))]).unwrap();
+    // `TableDef.indexes` is not what counts.
+    let mut t = clean_table();
+    t.raw.logical.push(tdef_raw::RawLogicalIdx {
+        name_index: 0,
+        real: 0,
+        index_type: 1,
+    });
+    t_update(&t, &[("s", Value::Text("a".into()))]).unwrap();
+}
+
+#[test]
+fn refuses_update_on_calculated_table() {
+    let mut t = clean_table();
+    let mut c = col("calc", ColumnType::Double, 2, true, 4, 8);
+    c.is_calculated = true;
+    t.def.columns.push(c);
+    t.raw.max_cols = 3;
+    // Whichever column is set: the cached result would go stale.
+    update_refuses(&t, &[("n", Value::Long(1))], &["column calc", "calculated"]);
+    update_refuses(&t, &[("calc", Value::Double(1.0))], &["calculated"]);
+    // The corpus: the one table with a calculated column also has a finding
+    // that refuses it first; without that, the column is the reason.
+    if let Some(mut s) = corpus_session("V2010/calcFieldTestV2010.accdb") {
+        let mut t = Table::load(&mut s, "Table1").unwrap();
+        assert!(t.def.columns.iter().any(|c| c.is_calculated));
+        assert!(refusal(t.refuse_table(Op::Update)).contains("RowCountMismatch"));
+        t.inherited.clear();
+        let m = refusal(t.refuse_table(Op::Update));
+        assert!(m.contains("Table1") && m.contains("calculated"), "{m}");
+        let id = RowId { page: 0, row: 0 };
+        refused_with(&mut s, &["Table1"], |s| {
+            s.update("Table1", &[id], &[("Field1", Value::Null)])
+        });
+    }
+}
+
+#[test]
+fn refuses_update_setting_autonumber() {
+    let mut t = clean_table();
+    let mut c = col("id", ColumnType::Long, 2, true, 4, 4);
+    c.flags |= column_flags::AUTO_LONG;
+    t.def.columns.push(c);
+    t.raw.max_cols = 3;
+    update_refuses(&t, &[("id", Value::Long(1))], &["column id", "AutoNumber"]);
+    // A table that has one can still be updated elsewhere.
+    t_update(&t, &int_str(1, "a")).unwrap();
+}
+
+#[test]
+fn refuses_update_setting_complex_column() {
+    let mut t = clean_table();
+    let mut c = col("files", ColumnType::ComplexType, 2, true, 4, 4);
+    c.complex_id = Some(7);
+    t.def.columns.push(c);
+    t.raw.max_cols = 3;
+    update_refuses(
+        &t,
+        &[("files", Value::Long(1))],
+        &["column files", "complex"],
+    );
+    // The ComplexID of the row is kept when another column changes.
+    t_update(&t, &int_str(1, "a")).unwrap();
+    // Insert and delete refuse the table.
+    both_ops_refuse(&t, &["complex"]);
+}
+
+#[test]
+fn refuses_update_setting_append_only_column() {
+    let t = with_col_prop(clean_table(), "s", "AppendOnly", Value::Bool(true));
+    update_refuses(
+        &t,
+        &[("s", Value::Text("a".into()))],
+        &["column s", "AppendOnly"],
+    );
+    t_update(&t, &[("n", Value::Long(1))]).unwrap();
+    let t = with_col_prop(clean_table(), "s", "AppendOnly", Value::Bool(false));
+    t_update(&t, &int_str(1, "a")).unwrap();
+}
+
+#[test]
+fn refuses_update_setting_column_with_validation_rule() {
+    let t = with_col_prop(
+        clean_table(),
+        "s",
+        "ValidationRule",
+        Value::Text("Like 'a*'".into()),
+    );
+    update_refuses(
+        &t,
+        &[("s", Value::Text("a".into()))],
+        &["column s", "ValidationRule"],
+    );
+    // Another column is no concern of the rule.
+    t_update(&t, &[("n", Value::Long(1))]).unwrap();
+}
+
+#[test]
+fn refuses_update_setting_hyperlink() {
+    let mut t = clean_table();
+    t.def.columns[1].flags |= column_flags::HYPERLINK;
+    update_refuses(
+        &t,
+        &[("s", Value::Text("http://a.example".into()))],
+        &["column s", "hyperlink"],
+    );
+    update_refuses(&t, &[("s", Value::Null)], &["column s", "hyperlink"]);
+    t_update(&t, &[("n", Value::Long(1))]).unwrap();
+}
+
+#[test]
+fn refuses_update_type_fixed_mismatch() {
+    for (name, mut s) in fixture_sessions() {
+        let id = s.rows("p2_types").unwrap()[0].0;
+        // The Binary Access stored as a fixed column is not set, even to NULL.
+        for v in [Value::Binary(vec![1; 16]), Value::Null] {
+            refused_with(
+                &mut s,
+                &["p2_types", "column cBin", "stored as fixed"],
+                |s| s.update("p2_types", &[id], &[("cBin", v.clone())]),
+            );
+        }
+        // The GUID it stored as a variable column is.
+        s.update("p2_types", &[id], &[("cGuid", Value::Guid(GUID.into()))])
+            .unwrap();
+        check_gate(&mut s);
+        save(&mut s);
+        let _ = name;
+    }
+    let mut t = clean_table();
+    t.def
+        .columns
+        .push(col("fx", ColumnType::Text, 2, true, 4, 10));
+    t.raw.max_cols = 3;
+    // A refusal of the row, with a row to set it in.
+    let plan = t.plan_update(&[("fx", Value::Text("x".into()))]).unwrap();
+    let mut row = RawRow::empty(&t.def, 3, 1).unwrap();
+    let m = refusal(plan.apply(&t.name, &mut row));
+    assert!(
+        m.contains("column fx") && m.contains("stored as fixed"),
+        "{m}"
+    );
+    t_update(&t, &int_str(1, "a")).unwrap();
+}
+
+#[test]
+fn refuses_update_var_table_rule_mismatch() {
+    let mut t = clean_table();
+    t.raw.var_cols = 0;
+    update_refuses(
+        &t,
+        &[("n", Value::Long(1))],
+        &["definition has 0 variable columns"],
+    );
+    let mut t = clean_table();
+    t.raw.max_cols = 1;
+    update_refuses(&t, &[("n", Value::Long(1))], &["column s", "room for 1"]);
+    // Unlike an insert, an update has no use for the overlap rule, and a
+    // table of Booleans is updated through the row it has.
+    let mut t = clean_table();
+    t.def.columns = vec![col("flag", ColumnType::Boolean, 0, true, 0, 1)];
+    t.raw.max_cols = 1;
+    t.raw.var_cols = 0;
+    t_update(&t, &[("flag", Value::Bool(true))]).unwrap();
+}
+
+#[test]
+fn refuses_update_leading_bom() {
+    let t = clean_table();
+    update_refuses(
+        &t,
+        &[("s", Value::Text("\u{FEFF}x".into()))],
+        &["U+FEFF", "column s"],
+    );
+    t_update(&t, &[("s", Value::Text("x\u{FEFF}".into()))]).unwrap();
+}
+
+#[test]
+fn refuses_update_type_outside_allowlist() {
+    for (ty, size) in [
+        (ColumnType::BigInt, 8),
+        (ColumnType::DateTimeExtended, 42),
+        (ColumnType::Unknown(17), 4),
+    ] {
+        let mut t = clean_table();
+        t.def
+            .columns
+            .push(col("odd", ty, 2, ty.fixed_size().is_some(), 4, size));
+        t.raw.max_cols = 3;
+        update_refuses(&t, &[("odd", Value::Long(1))], &["column odd"]);
+        update_refuses(&t, &[("odd", Value::Null)], &["column odd"]);
+        t_update(&t, &int_str(1, "a")).unwrap();
+    }
+}
+
+#[test]
+fn refuses_update_required_null_and_zero_length() {
+    let t = with_col_prop(clean_table(), "n", "Required", Value::Bool(true));
+    update_refuses(&t, &[("n", Value::Null)], &["column n", "Required"]);
+    t_update(&t, &[("n", Value::Long(1))]).unwrap();
+    // Required columns left alone are no concern.
+    t_update(&t, &[("s", Value::Null)]).unwrap();
+    // DAO wrote no AllowZeroLength: not explicitly true.
+    let t = clean_table();
+    update_refuses(
+        &t,
+        &[("s", Value::Text(String::new()))],
+        &["column s", "zero-length"],
+    );
+    t_update(&t, &[("s", Value::Null)]).unwrap();
+    let yes = with_col_prop(clean_table(), "s", "AllowZeroLength", Value::Bool(true));
+    t_update(&yes, &[("s", Value::Text(String::new()))]).unwrap();
+    for (_, mut s) in fixture_sessions() {
+        let id = put(&mut s, 1, "a");
+        refused_with(&mut s, &["column s", "zero-length"], |s| {
+            s.update("p2_empty", &[id], &[("s", Value::Text(String::new()))])
+        });
+    }
+}
+
+#[test]
+fn refuses_update_bad_arguments() {
+    for (_, mut s) in fixture_sessions() {
+        let id = put(&mut s, 1, "a");
+        refused_with(&mut s, &["no_such"], |s| {
+            s.update("no_such", &[id], &[("n", Value::Long(1))])
+        });
+        refused_with(&mut s, &["no column zz"], |s| {
+            s.update("p2_empty", &[id], &[("zz", Value::Long(2))])
+        });
+        refused_with(&mut s, &["no column N"], |s| {
+            s.update("p2_empty", &[id], &[("N", Value::Long(2))])
+        });
+        refused_with(&mut s, &["column n", "twice"], |s| {
+            s.update(
+                "p2_empty",
+                &[id],
+                &[("n", Value::Long(1)), ("n", Value::Long(2))],
+            )
+        });
+        refused_with(&mut s, &["no columns"], |s| {
+            s.update("p2_empty", &[id], &[])
+        });
+        refused_with(&mut s, &["no row ids"], |s| {
+            s.update("p2_empty", &[], &[("n", Value::Long(1))])
+        });
+        refused_with(&mut s, &["twice"], |s| {
+            s.update("p2_empty", &[id, id], &[("n", Value::Long(1))])
+        });
+        // A value of the wrong kind for the column.
+        refused_with(&mut s, &["column n"], |s| {
+            s.update("p2_empty", &[id], &[("n", Value::Text("x".into()))])
+        });
+        save(&mut s);
+    }
+}
+
+#[test]
+fn refuses_update_invalid_rowids() {
+    for (name, mut s) in fixture_sessions() {
+        let set = [("n", Value::Long(5))];
+        // A target slot is no id; its stub is.
+        let (stub, target) = with_moved_row(&mut s);
+        refused_with(&mut s, &["row id", "target"], |s| {
+            s.update("p2_empty", &[target], &set)
+        });
+        assert_eq!(s.update("p2_empty", &[stub], &set).unwrap(), 1, "{name}");
+        assert_eq!(s.rows("p2_empty").unwrap()[0].1[0], Value::Long(5));
+        // A deleted row, a row of another table, a page that is no data page,
+        // a page past the end, a slot past the rows.
+        let a = put(&mut s, 1, "a");
+        let b = put(&mut s, 2, "b");
+        s.delete("p2_empty", &[a]).unwrap();
+        refused_with(&mut s, &["row id", "deleted"], |s| {
+            s.update("p2_empty", &[b, a], &set)
+        });
+        let other = s.rows("p2_types").unwrap()[0].0;
+        let past = RowId {
+            page: s.reader.page_count() + 5,
+            row: 0,
+        };
+        for id in [
+            other,
+            RowId { page: 0, row: 0 },
+            past,
+            RowId {
+                page: b.page,
+                row: 200,
+            },
+        ] {
+            refused_with(&mut s, &["row id"], |s| {
+                s.update("p2_empty", &[b, id], &set)
+            });
+        }
+        check_gate(&mut s);
+        save(&mut s);
+    }
+}
+
+#[test]
+fn refuses_update_short_row_and_row_over_4060() {
+    // A row written before the columns were added has fewer than the table
+    // defines: a set column past it refuses, one inside it does not.
+    let t = clean_table();
+    let plan = t.plan_update(&int_str(1, "a")).unwrap();
+    let mut row = RawRow::empty(&t.def, 2, 1).unwrap();
+    row.col_count = 1;
+    let m = refusal(plan.apply(&t.name, &mut row));
+    assert!(m.contains("column s") && m.contains("1 columns"), "{m}");
+    let plan = t.plan_update(&[("n", Value::Long(1))]).unwrap();
+    plan.apply(&t.name, &mut row).unwrap();
+    let mut row = RawRow::empty(&t.def, 2, 1).unwrap();
+    row.vars.clear();
+    let plan = t.plan_update(&[("s", Value::Text("a".into()))]).unwrap();
+    let m = refusal(plan.apply(&t.name, &mut row));
+    assert!(m.contains("variable columns"), "{m}");
+    row.head.truncate(2);
+    let plan = t.plan_update(&[("n", Value::Long(1))]).unwrap();
+    let m = refusal(plan.apply(&t.name, &mut row));
+    assert!(m.contains("fixed data"), "{m}");
+    // A row that would pass 4060 bytes.
+    let mut t = clean_table();
+    t.def.columns = (0..10)
+        .map(|i| col(&format!("t{i}"), ColumnType::Text, i, false, i, 510))
+        .collect();
+    t.raw.max_cols = 10;
+    t.raw.var_cols = 10;
+    let text = "x".repeat(255);
+    let mut row = RawRow::empty(&t.def, 10, 10).unwrap();
+    for i in 0..7 {
+        let name = format!("t{i}");
+        let plan = t
+            .plan_update(&[(name.as_str(), Value::Text(text.clone()))])
+            .unwrap();
+        plan.apply(&t.name, &mut row).unwrap();
+    }
+    let plan = t.plan_update(&[("t7", Value::Text(text))]).unwrap();
+    let m = refusal(plan.apply(&t.name, &mut row));
+    assert!(m.contains("4060"), "{m}");
+    // The same through a session: the seed row of p2_types is cut to the
+    // columns of an older table definition, in the span it has.
+    for (_, mut s) in fixture_sessions() {
+        let id = s.rows("p2_types").unwrap()[0].0;
+        let e = entry(&mut s, "p2_types", id);
+        let mut raw = raw_row(&e.bytes, true).ok().unwrap();
+        raw.col_count = 10;
+        raw.mask.truncate(2);
+        raw.vars.truncate(1);
+        raw.pad_to(e.bytes.len());
+        assert_eq!(raw.len(), e.bytes.len());
+        s.staged(|s| {
+            let mut page = s.reader.read_page_copy(id.page)?;
+            let slot = parse_data_page(&page).slots[usize::from(id.row)];
+            page[slot.start..slot.end].copy_from_slice(&raw.to_bytes());
+            Ok(s.reader.write_page(id.page, page)?)
+        })
+        .unwrap();
+        refused_with(&mut s, &["column tag", "10 columns"], |s| {
+            s.update("p2_types", &[id], &[("tag", Value::Text("t".into()))])
+        });
+    }
 }

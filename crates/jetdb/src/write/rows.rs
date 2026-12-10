@@ -134,6 +134,36 @@ pub(super) enum Encoded {
     Null,
 }
 
+/// Whether the table definition and its columns agree on what a row looks
+/// like: the rows have an offset table exactly when some column is variable,
+/// and every column number is below the column count of a row (`max_cols`).
+pub(super) fn check_var_rule(
+    def: &TableDef,
+    max_cols: u16,
+    var_cols: u16,
+) -> Result<(), WriteError> {
+    let refuse = |why: String| {
+        Err(WriteError::Unsupported(format!(
+            "table {}: {why}",
+            def.name
+        )))
+    };
+    let has_var = def.columns.iter().any(|c| !c.is_fixed);
+    if has_var != (var_cols > 0) {
+        return refuse(format!(
+            "the table definition has {var_cols} variable columns but the columns {} one",
+            if has_var { "include" } else { "lack" }
+        ));
+    }
+    if let Some(c) = def.columns.iter().find(|c| c.col_num >= max_cols) {
+        return refuse(format!(
+            "column {} is number {}, the table definition has room for {max_cols}",
+            c.name, c.col_num
+        ));
+    }
+    Ok(())
+}
+
 /// A row as the parts [`crack`] finds, with no knowledge of columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawRow {
@@ -154,7 +184,6 @@ pub(super) struct RawRow {
 /// Split `row` into its positional parts. With variable columns the first
 /// variable offset must lie in `2..=` the start of the offset table, which
 /// [`crack`] does not check and the slice below needs.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn raw_row(row: &[u8], has_var_cols: bool) -> Result<RawRow, Defect> {
     let c = crack(row, has_var_cols)?;
     let col_count = u16::from_le_bytes([row[0], row[1]]);
@@ -198,7 +227,6 @@ fn mask_bit(col_num: usize) -> (usize, u8) {
     (col_num / 8, 1 << (col_num % 8))
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl RawRow {
     /// The row bytes: the exact inverse of [`raw_row`]. The end of the
     /// variable data is written before the offsets, ahead of `gap`.
@@ -267,9 +295,10 @@ impl RawRow {
     ///
     /// Refuses a column the row is too short to have (rows written before the
     /// column was added are not widened), a value of the wrong kind for the
-    /// column, a column whose type and `is_fixed` disagree (a fixed-flag Text
-    /// or Binary, a number stored as variable), and a row that would pass
-    /// [`MAX_ROW`] by this change.
+    /// column, a Text, Binary, Memo or OLE column stored as fixed (the readers
+    /// decode none of them there), and a row that would pass [`MAX_ROW`] by
+    /// this change. A fixed-size type stored as variable takes its fixed
+    /// bytes in the variable slot.
     pub fn set(&mut self, table: &str, col: &ColumnDef, value: Encoded) -> Result<(), WriteError> {
         let refuse = |why: String| {
             Err(WriteError::Unsupported(format!(
@@ -299,11 +328,11 @@ impl RawRow {
             };
             return Ok(());
         }
-        if col.col_type.fixed_size().is_some() != col.is_fixed {
+        let fixed_type = col.col_type.fixed_size().is_some();
+        if col.is_fixed && !fixed_type {
             return refuse(format!(
-                "a {:?} column stored as {}",
-                col.col_type,
-                if col.is_fixed { "fixed" } else { "variable" }
+                "a {:?} column stored as fixed, which the readers do not decode",
+                col.col_type
             ));
         }
         let present = !matches!(value, Encoded::Null);
@@ -333,17 +362,28 @@ impl RawRow {
                     self.vars.len()
                 ));
             };
-            match value {
-                Encoded::Var(bytes) => {
-                    let after = self.len() - old + bytes.len();
-                    if bytes.len() > old && after > MAX_ROW {
-                        return refuse(format!("the row would be {after} bytes, over {MAX_ROW}"));
-                    }
-                    self.vars[k] = bytes;
+            // A fixed-size type that a file stores as a variable column
+            // (a GUID Access made through DDL, system tables) is read from
+            // the variable data by `stored_value`, so its fixed bytes go
+            // there.
+            let bytes = match value {
+                Encoded::Var(bytes) if !fixed_type => bytes,
+                Encoded::Fixed(bytes) if fixed_type && bytes.len() == fixed_len(col) => bytes,
+                Encoded::Fixed(bytes) if fixed_type => {
+                    return refuse(format!(
+                        "{} bytes for a column of {}",
+                        bytes.len(),
+                        fixed_len(col)
+                    ))
                 }
-                Encoded::Null => self.vars[k].clear(),
+                Encoded::Null => Vec::new(),
                 _ => return refuse("a variable column takes variable bytes or NULL".into()),
+            };
+            let after = self.len() - old + bytes.len();
+            if bytes.len() > old && after > MAX_ROW {
+                return refuse(format!("the row would be {after} bytes, over {MAX_ROW}"));
             }
+            self.vars[k] = bytes;
         }
         if present {
             self.mask[byte] |= bit;
@@ -371,19 +411,8 @@ impl RawRow {
                 def.name
             )))
         };
+        check_var_rule(def, max_cols, var_cols)?;
         let has_var = def.columns.iter().any(|c| !c.is_fixed);
-        if has_var != (var_cols > 0) {
-            return refuse(format!(
-                "the table definition has {var_cols} variable columns but the columns {} one",
-                if has_var { "include" } else { "lack" }
-            ));
-        }
-        if let Some(c) = def.columns.iter().find(|c| c.col_num >= max_cols) {
-            return refuse(format!(
-                "column {} is number {}, the table definition has room for {max_cols}",
-                c.name, c.col_num
-            ));
-        }
         if def
             .columns
             .iter()

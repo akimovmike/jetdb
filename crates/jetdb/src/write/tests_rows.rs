@@ -263,14 +263,17 @@ fn refuses_type_fixed_mismatch() {
     let (d, _) = mixed();
     let fixed_text = col("ft", ColumnType::Text, 2, 0, 5, 8, true);
     let var_long = col("vl", ColumnType::Long, 3, 1, 0, 4, false);
-    let before = RawRow::empty(&d, 5, 2).unwrap();
+    let mut before = RawRow::empty(&d, 5, 2).unwrap();
+    // Long enough for the fixed Text, so only its type refuses it.
+    before.head.resize(13, 0);
     for (c, v) in [
         (&fixed_text, Encoded::Var(b"x".to_vec())),
         (&fixed_text, Encoded::Fixed(vec![0; 8])),
         (&fixed_text, Encoded::Null),
-        (&var_long, Encoded::Fixed(vec![0; 4])),
+        // A fixed-size type stored as variable takes fixed bytes, never
+        // variable ones, as the readers' `stored_value` decodes them.
         (&var_long, Encoded::Var(vec![0; 4])),
-        (&var_long, Encoded::Null),
+        (&var_long, Encoded::Fixed(vec![0; 3])),
     ] {
         let mut rr = before.clone();
         assert!(
@@ -280,6 +283,16 @@ fn refuses_type_fixed_mismatch() {
         );
         assert_eq!(rr, before, "a refused set changes nothing");
     }
+    // The fixed bytes of a Long stored as variable go in its variable slot,
+    // and NULL empties it.
+    let mut rr = before.clone();
+    rr.set("T", &var_long, Encoded::Fixed(vec![1, 2, 3, 4]))
+        .unwrap();
+    assert_eq!(rr.vars[1], [1, 2, 3, 4]);
+    assert_eq!(rr.head, before.head);
+    assert!(bit(&rr, 3));
+    rr.set("T", &var_long, Encoded::Null).unwrap();
+    assert_eq!(rr, before);
     // A value of the wrong kind or length for an honest column.
     let (_, [a, b, t, ..]) = mixed();
     for (c, v) in [

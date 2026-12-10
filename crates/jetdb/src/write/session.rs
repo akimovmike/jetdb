@@ -331,6 +331,33 @@ impl WriteSession {
         edit::insert(self, table, values)
     }
 
+    /// Set the columns `set` of the rows `ids` of `table`, all or none, and
+    /// give how many rows were changed.
+    ///
+    /// The ids are those of [`rows`](Self::rows) and stay the ids of their
+    /// rows: a row that does not grow is rewritten where it is, one that does
+    /// moves behind a stub in its slot. Every byte of a row that no set
+    /// column owns is kept, so the keys of its indexes stay as they are; that
+    /// is why a column of any index cannot be set. The old long values of a
+    /// Memo or OLE column that is set are left orphaned.
+    ///
+    /// Refuses with [`WriteError::Unsupported`], before anything changes, an
+    /// id that is not a live row of the table (see [`delete`](Self::delete)),
+    /// an id given twice or none at all, no column to set, a column that is
+    /// unknown, given twice, in an index, an AutoNumber, a complex, a
+    /// hyperlink or an AppendOnly column, one with a ValidationRule, and the
+    /// tables and values [`insert`](Self::insert) refuses, a table with a
+    /// calculated column included. A row too short to have a set column is
+    /// refused too.
+    pub fn update(
+        &mut self,
+        table: &str,
+        ids: &[RowId],
+        set: &[(&str, Value)],
+    ) -> Result<usize, WriteError> {
+        edit::update(self, table, ids, set)
+    }
+
     /// Delete the rows `ids` of `table`, all or none, and give how many.
     ///
     /// Each id must be the header slot of a live row of the table (a stub
