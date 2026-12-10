@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::WriteError;
 use crate::file::{FileError, PageReader};
 
 /// Page size of Jet4 and every ACE version.
@@ -108,6 +109,126 @@ pub(super) fn parse_data_page(bytes: &[u8]) -> DataPage {
         page.computed_free = Some(prev_start - table_end);
     }
     page
+}
+
+/// Most rows a data page takes: the row number of a pointer is one byte, and
+/// a page with 255 rows gets no further row.
+const MAX_ROWS: usize = 255;
+
+/// An empty data page of `size` bytes owned by `owner` (the tdef page of a
+/// table, or the tag "LVAL" of a long-value page): `[01 01 free owner 0u32
+/// 0u16]`, as Jackcess writes it (`writeDataPageHeader`,
+/// `writeLongValueHeader`).
+pub(super) fn empty_data_page(size: usize, owner: u32) -> Vec<u8> {
+    let mut page = vec![0u8; size];
+    page[0] = TYPE_DATA;
+    page[1] = 0x01;
+    page[2..4].copy_from_slice(&((size - ROW_TABLE) as u16).to_le_bytes());
+    page[4..8].copy_from_slice(&owner.to_le_bytes());
+    page
+}
+
+fn unsound(why: &str) -> WriteError {
+    WriteError::Unsupported(format!("data page: {why}"))
+}
+
+/// The strict parse of `page` when it is a data page whose offset table is
+/// sound and whose free-space field matches its slots.
+fn sound_page(page: &[u8]) -> Result<(DataPage, usize), WriteError> {
+    if page.len() != PAGE_SIZE || page[0] != TYPE_DATA {
+        return Err(unsound("not a data page"));
+    }
+    let parsed = parse_data_page(page);
+    match parsed.computed_free {
+        Some(f) if usize::from(parsed.free) == f => Ok((parsed, f)),
+        Some(_) => Err(unsound("its free-space field disagrees with its rows")),
+        None => Err(unsound("its row offset table is unsound")),
+    }
+}
+
+/// Put `row` on the data page `page` as a new row with the offset-entry
+/// `flags`, and give its row number.
+///
+/// The row goes below the lowest row start and gets a new slot at the end of
+/// the offset table: the number is the current row count, and a deleted slot
+/// is never reused (Jackcess `addDataPageRow`). The free-space field and the
+/// row count are updated, so `free = lowest start - (14 + 2 * rows)` holds.
+///
+/// Refused, with `page` unchanged: an empty row; a page that is unsound; one
+/// that already has 255 rows; one with fewer than `row.len() + 2` free bytes.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "its first caller is the long-value writer")
+)]
+pub(super) fn add_row(page: &mut [u8], row: &[u8], flags: u16) -> Result<u8, WriteError> {
+    let (parsed, free) = sound_page(page)?;
+    let rows = parsed.slots.len();
+    if row.is_empty() {
+        return Err(unsound("an empty row has no start of its own"));
+    }
+    if flags & !FLAG_DELETED != 0 {
+        return Err(unsound("a row flag outside 0x4000 and 0x8000"));
+    }
+    if rows >= MAX_ROWS {
+        return Err(unsound("it already has 255 rows"));
+    }
+    if free < row.len() + 2 {
+        return Err(unsound(&format!(
+            "{free} free bytes, a row of {} needs {}",
+            row.len(),
+            row.len() + 2
+        )));
+    }
+    let lowest = free + ROW_TABLE + 2 * rows;
+    let start = lowest - row.len();
+    page[start..lowest].copy_from_slice(row);
+    let at = ROW_TABLE + 2 * rows;
+    // `start` is under 4096 and the flags are the two top bits.
+    page[at..at + 2].copy_from_slice(&(start as u16 | flags).to_le_bytes());
+    page[12..14].copy_from_slice(&((rows + 1) as u16).to_le_bytes());
+    page[2..4].copy_from_slice(&((start - (ROW_TABLE + 2 * (rows + 1))) as u16).to_le_bytes());
+    Ok(rows as u8)
+}
+
+/// Replace the flag bits of the offset entry of row `row`, keeping its offset.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "its first caller is the row edit of phase P2")
+)]
+pub(super) fn set_flags(page: &mut [u8], row: usize, flags: u16) -> Result<(), WriteError> {
+    let (parsed, _) = sound_page(page)?;
+    let Some(slot) = parsed.slots.get(row) else {
+        return Err(unsound(&format!("it has no row {row}")));
+    };
+    if flags & !FLAG_DELETED != 0 {
+        return Err(unsound("a row flag outside 0x4000 and 0x8000"));
+    }
+    let at = ROW_TABLE + 2 * row;
+    page[at..at + 2].copy_from_slice(&(slot.start as u16 | flags).to_le_bytes());
+    Ok(())
+}
+
+/// Replace the bytes of row `row` in place. `bytes` must be as long as the
+/// row (the caller pads it); a row cannot grow or shrink here, because every
+/// row below it would have to move.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "its first caller is the row edit of phase P2")
+)]
+pub(super) fn overwrite_row(page: &mut [u8], row: usize, bytes: &[u8]) -> Result<(), WriteError> {
+    let (parsed, _) = sound_page(page)?;
+    let Some(slot) = parsed.slots.get(row) else {
+        return Err(unsound(&format!("it has no row {row}")));
+    };
+    if bytes.len() != slot.end - slot.start {
+        return Err(unsound(&format!(
+            "row {row} is {} bytes, not {}",
+            slot.end - slot.start,
+            bytes.len()
+        )));
+    }
+    page[slot.start..slot.end].copy_from_slice(bytes);
+    Ok(())
 }
 
 /// A page and, for a type-1 page, its strict parse.

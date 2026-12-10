@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::fsck::{fsck, gate, FsckReport};
-use super::pages::Pages;
+use super::pages::{empty_data_page, parse_data_page, Pages, TYPE_DATA};
 use super::{caps, tdef_raw, umap, WriteError};
 use crate::catalog::{find_table, read_catalog};
 #[cfg(any(unix, windows, test))]
@@ -38,7 +38,7 @@ struct SourceId {
 /// the changes staged over it. The source is never modified, and edits made
 /// to it after the session opened do not reach the output.
 pub struct WriteSession {
-    reader: PageReader,
+    pub(super) reader: PageReader,
     #[cfg(any(unix, windows))]
     source: Option<SourceId>,
     source_report: FsckReport,
@@ -351,13 +351,122 @@ impl WriteSession {
         if raw.free_map != 0 {
             maps.push(raw.free_map);
         }
-        let size = self.reader.format().page_size;
-        let mut page = vec![0u8; size];
-        page[0] = 0x01;
-        page[1] = 0x01;
-        page[2..4].copy_from_slice(&((size - 14) as u16).to_le_bytes());
-        page[4..8].copy_from_slice(&tdef.to_le_bytes());
+        let page = empty_data_page(self.reader.format().page_size, tdef);
         self.alloc_page(page, &maps)
+    }
+
+    /// The page a new row of `len` bytes goes to, for the table or column
+    /// whose usage maps are the rows `owned` and `free` (0: no free-space
+    /// map) and whose pages carry `owner` in their header (the tdef page, or
+    /// the tag "LVAL" for a long value). `new_page` is the empty page to
+    /// append when no page takes the row. Jackcess `findFreeRowSpace`.
+    ///
+    /// The candidate is the highest page of the owned map that the free map
+    /// also has, or the highest owned page when there is no free map. Only it
+    /// is tried:
+    /// - none: a new page is appended;
+    /// - it is no data page of `owner`, or its offset table is unsound: the
+    ///   write is refused, never put around it;
+    /// - it has `len + 2` free bytes and under 255 rows: it is the answer;
+    /// - else it leaves the free map and a new page is appended.
+    ///
+    /// The caller reads the page again before it writes the row: an append
+    /// repacks page 1.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its first caller is the long-value writer")
+    )]
+    pub(crate) fn place_row(
+        &mut self,
+        owned: u32,
+        free: u32,
+        owner: u32,
+        len: usize,
+        new_page: Vec<u8>,
+    ) -> Result<u32, WriteError> {
+        let owned_pages = umap::decode(&mut Pages::new(&mut self.reader), owned)
+            .map_err(|e| WriteError::Unsupported(format!("owned-pages map: {e}")))?
+            .pages;
+        let cand = if free == 0 {
+            owned_pages.last().copied()
+        } else {
+            let free_pages = umap::decode(&mut Pages::new(&mut self.reader), free)
+                .map_err(|e| WriteError::Unsupported(format!("free-space map: {e}")))?
+                .pages;
+            owned_pages
+                .iter()
+                .rev()
+                .find(|p| free_pages.contains(p))
+                .copied()
+        };
+        let maps: Vec<u32> = [owned, free].into_iter().filter(|&m| m != 0).collect();
+        let Some(cand) = cand else {
+            return self.alloc_page(new_page, &maps);
+        };
+        let page = self.reader.read_page_copy(cand)?;
+        let refuse = |why: &str| {
+            WriteError::Unsupported(format!(
+                "candidate page {cand} for a new row: {why}; nothing is placed around it"
+            ))
+        };
+        if page[0] != TYPE_DATA {
+            return Err(refuse(&format!("it has type {:#x}", page[0])));
+        }
+        let owner_found = u32::from_le_bytes([page[4], page[5], page[6], page[7]]);
+        if owner_found != owner {
+            return Err(refuse(&format!(
+                "its owner is {owner_found:#x}, not {owner:#x}"
+            )));
+        }
+        let parsed = parse_data_page(&page);
+        if !parsed.defects.is_empty() {
+            return Err(refuse("its row offset table is unsound"));
+        }
+        if usize::from(parsed.free) >= len + 2 && parsed.slots.len() < 255 {
+            return Ok(cand);
+        }
+        self.staged(|s| {
+            if free != 0 {
+                s.map_remove(free, cand)?;
+            }
+            s.alloc_page(new_page, &maps)
+        })
+    }
+
+    /// Remove page `n` from the usage map in row `pg_row`: clear its bit, in
+    /// the row of an inline map or in the type-0x05 page of a reference map.
+    /// A page the map does not have stays absent. Like `map_add`, it needs an
+    /// open staging scope.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "its first caller is `place_row`")
+    )]
+    pub(crate) fn map_remove(&mut self, pg_row: u32, n: u32) -> Result<(), WriteError> {
+        let (host, mut page, start, end) = self.map_row(pg_row)?;
+        match page[start] {
+            0 => {
+                if umap::inline_set(&mut page[start..end], n, false) {
+                    self.reader.write_page(host, page)?;
+                }
+                Ok(())
+            }
+            1 => {
+                let (_, ptr) = umap::reference_slot(&page[start..end], n)?;
+                if ptr == 0 {
+                    return Ok(());
+                }
+                let mut map = self.reader.read_page_copy(ptr)?;
+                if map[0] != 0x05 {
+                    return Err(WriteError::Unsupported(format!(
+                        "usage map pointer to page {ptr}, which is not a bitmap page"
+                    )));
+                }
+                umap::map_page_clear(&mut map, n);
+                self.reader.write_page(ptr, map)?;
+                Ok(())
+            }
+            t => Err(WriteError::Unsupported(format!("a usage map of type {t}"))),
+        }
     }
 
     /// A copy of the data page holding the map row `pg_row`, and the byte
@@ -514,6 +623,9 @@ mod tests_alloc;
 #[cfg(test)]
 #[path = "tests_fixtures.rs"]
 mod tests_fixtures;
+#[cfg(test)]
+#[path = "tests_place.rs"]
+mod tests_place;
 #[cfg(test)]
 #[path = "tests_save.rs"]
 mod tests_save;

@@ -1212,7 +1212,7 @@ const LVAL_INLINE_HEADER: usize = 12;
 /// Multi-page (0x00): `pg_row` at `var_data[4..8]` is the first chunk.
 /// Each chunk's first 4 bytes are the next `pg_row` (0 = end); bytes after
 /// offset 4 are appended to the result buffer.
-fn read_lval_data(var_data: &[u8], reader: Option<&mut PageReader>) -> Option<Vec<u8>> {
+pub(crate) fn read_lval_data(var_data: &[u8], reader: Option<&mut PageReader>) -> Option<Vec<u8>> {
     let length_with_flags = u32::from_le_bytes(le_bytes(var_data)?);
     let data_len = (length_with_flags & !LVAL_TYPE_MASK) as usize;
     match length_with_flags & LVAL_TYPE_MASK {

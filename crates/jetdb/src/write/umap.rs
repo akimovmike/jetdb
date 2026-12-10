@@ -304,3 +304,9 @@ pub(super) fn map_page_set(map: &mut [u8], page: u32) {
     let bit = page % MAP_PAGE_BITS;
     map[4 + (bit / 8) as usize] |= 1 << (bit % 8);
 }
+
+/// Clear the bit of `page` in the type-0x05 bitmap page `map` of its slot.
+pub(super) fn map_page_clear(map: &mut [u8], page: u32) {
+    let bit = page % MAP_PAGE_BITS;
+    map[4 + (bit / 8) as usize] &= !(1 << (bit % 8));
+}
