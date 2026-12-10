@@ -453,17 +453,25 @@ struct Overlay {
     pages: HashMap<u32, Vec<u8>>,
     /// Pages added after the end of the source.
     appended: u32,
-    /// Open `begin`s; the nested ones join the outermost scope.
-    depth: u32,
-    /// Prior overlay state of each page touched in the scope (`None`: it was
-    /// not in the overlay), in first-touch order.
+    /// Open `begin`s, innermost last.
+    scopes: Vec<Scope>,
+    /// Prior overlay state of each page at its first touch in a scope
+    /// (`None`: it was not in the overlay), oldest first.
     undo: Vec<(u32, Option<Vec<u8>>)>,
-    undo_seen: HashSet<u32>,
-    /// `appended` when the outermost scope began.
-    undo_appended: u32,
     /// Test hook: the write after this many more succeed fails.
     #[cfg(test)]
     fail_after: Option<u32>,
+}
+
+/// One open `begin`: a savepoint in the undo log.
+#[cfg(feature = "write")]
+struct Scope {
+    /// Length of the undo log when the scope began.
+    undo_start: usize,
+    /// Pages already logged in this scope.
+    seen: HashSet<u32>,
+    /// `appended` when the scope began.
+    appended: u32,
 }
 
 #[cfg(feature = "write")]
@@ -751,7 +759,7 @@ impl PageReader {
 
     /// Whether a staging scope is open.
     pub(crate) fn in_scope(&self) -> bool {
-        self.overlay.depth > 0
+        !self.overlay.scopes.is_empty()
     }
 
     /// The pages written or appended since the open, committed or not.
@@ -759,7 +767,7 @@ impl PageReader {
         self.overlay.pages.keys().copied().collect()
     }
 
-    /// Open a staging scope; one inside another joins it.
+    /// Open a staging scope; one inside another is a savepoint of it.
     #[cfg_attr(
         not(test),
         expect(
@@ -769,14 +777,15 @@ impl PageReader {
     )]
     pub(crate) fn begin(&mut self) {
         let o = &mut self.overlay;
-        if o.depth == 0 {
-            o.undo_appended = o.appended;
-        }
-        o.depth += 1;
+        o.scopes.push(Scope {
+            undo_start: o.undo.len(),
+            seen: HashSet::new(),
+            appended: o.appended,
+        });
     }
 
-    /// Close one `begin`; the outermost one keeps the writes of the scope for
-    /// good.
+    /// Close the innermost scope, keeping its writes: in the enclosing scope,
+    /// which can still undo them, or for good at the outermost level.
     #[cfg_attr(
         not(test),
         expect(
@@ -786,16 +795,16 @@ impl PageReader {
     )]
     pub(crate) fn commit(&mut self) {
         let o = &mut self.overlay;
-        assert!(o.depth > 0, "commit without begin");
-        o.depth -= 1;
-        if o.depth == 0 {
-            o.undo.clear();
-            o.undo_seen.clear();
+        let inner = o.scopes.pop().expect("commit without begin");
+        match o.scopes.last_mut() {
+            Some(outer) => outer.seen.extend(inner.seen),
+            None => o.undo.clear(),
         }
     }
 
-    /// Undo every write and append of the outermost scope and close it, however
-    /// deep the nesting. With no scope open there is nothing to undo.
+    /// Undo every write and append of the innermost scope and close it; the
+    /// enclosing scope, if any, stays open with its own writes. With no scope
+    /// open there is nothing to undo.
     #[cfg_attr(
         not(test),
         expect(
@@ -805,24 +814,24 @@ impl PageReader {
     )]
     pub(crate) fn rollback(&mut self) {
         let o = &mut self.overlay;
-        for (page, prior) in o.undo.drain(..).rev() {
+        let Some(inner) = o.scopes.pop() else {
+            return;
+        };
+        for (page, prior) in o.undo.drain(inner.undo_start..).rev() {
             match prior {
                 Some(bytes) => o.pages.insert(page, bytes),
                 None => o.pages.remove(&page),
             };
         }
-        o.undo_seen.clear();
-        if o.depth > 0 {
-            o.appended = o.undo_appended;
-        }
-        o.depth = 0;
+        o.appended = inner.appended;
     }
 
     /// Set the overlay page `page`, logging its prior state at its first
     /// touch in the scope.
     fn overlay_set(&mut self, page: u32, bytes: Vec<u8>) {
         let o = &mut self.overlay;
-        if o.undo_seen.insert(page) {
+        let scope = o.scopes.last_mut().expect("checked by check_write");
+        if scope.seen.insert(page) {
             o.undo.push((page, o.pages.get(&page).cloned()));
         }
         o.pages.insert(page, bytes);
@@ -2018,6 +2027,29 @@ mod tests {
             r.commit();
             r.rollback();
             assert_eq!(r.read_page(3).unwrap(), &[9; PS][..]);
+        }
+
+        #[test]
+        fn inner_rollback_keeps_outer_scope() {
+            let mut r = reader!();
+            let n = r.page_count();
+            r.begin();
+            r.write_page(3, vec![1; PS]).unwrap();
+            let a = r.append_page(vec![5; PS]).unwrap();
+            r.begin();
+            r.write_page(3, vec![2; PS]).unwrap();
+            r.write_page(4, vec![3; PS]).unwrap();
+            r.append_page(vec![6; PS]).unwrap();
+            r.rollback();
+            // Only the inner scope is undone; the outer one stays open.
+            assert!(r.in_scope());
+            assert_eq!(r.page_count(), n + 1);
+            assert_eq!(r.read_page(3).unwrap(), &[1; PS][..]);
+            assert_eq!(r.read_page(a).unwrap(), &[5; PS][..]);
+            assert_eq!(r.dirty_pages(), BTreeSet::from([3, a]));
+            r.commit();
+            assert!(!r.in_scope());
+            assert_eq!(r.read_page(3).unwrap(), &[1; PS][..]);
         }
 
         #[test]

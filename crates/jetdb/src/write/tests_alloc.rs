@@ -352,6 +352,30 @@ fn append_beyond_global_coverage_rolls_back() {
 }
 
 #[test]
+fn failed_nested_step_keeps_the_enclosing_one() {
+    // An enclosing step that handles a failed inner allocation keeps its own
+    // writes, and the failed one leaves nothing behind.
+    let mut alone = open("V2007/testIndexCodesV2007.accdb");
+    alone.append_empty_data_page("Table2").unwrap();
+    let mut s = open("V2007/testIndexCodesV2007.accdb");
+    let first = s
+        .staged(|s| {
+            let first = s.append_empty_data_page("Table2")?;
+            assert!(matches!(
+                s.append_empty_data_page("Table2"),
+                Err(WriteError::Unsupported(_))
+            ));
+            assert!(s.reader.in_scope());
+            Ok(first)
+        })
+        .unwrap();
+    assert_eq!(first, 2591);
+    assert!(!s.reader.in_scope());
+    assert!(state(&mut s) == state(&mut alone));
+    assert_findings_inherited(&mut s);
+}
+
+#[test]
 fn alloc_fault_at_every_write_step_restores_state() {
     for (file, table, promotes) in [
         ("V2000/testPromotionV2000.mdb", "jobDB1", false),
