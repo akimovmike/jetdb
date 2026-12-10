@@ -511,6 +511,9 @@ pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> 
 #[path = "tests_alloc.rs"]
 mod tests_alloc;
 #[cfg(test)]
+#[path = "tests_fixtures.rs"]
+mod tests_fixtures;
+#[cfg(test)]
 #[path = "tests_save.rs"]
 mod tests_save;
 #[cfg(all(test, any(unix, windows)))]
