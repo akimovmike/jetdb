@@ -1,7 +1,7 @@
 //! The write session: the page overlay of a database and its output.
 
 use std::collections::BTreeSet;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 #[cfg(any(unix, windows, test))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(any(unix, windows))]
@@ -25,14 +25,13 @@ const MAX_BYTES: u64 = MAX_PAGES as u64 * 4096;
 /// Where a session's bytes came from, to tell the source file from a
 /// destination later.
 #[cfg(any(unix, windows))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its only reader is the save path of phase P1")
-)]
 struct SourceId {
     canonical: PathBuf,
     #[cfg(unix)]
     dev_ino: (u64, u64),
+    /// Permission bits of the source, which its output is created with.
+    #[cfg(unix)]
+    mode: u32,
 }
 
 /// A database opened for writing: a private in-memory copy of its bytes, with
@@ -41,15 +40,7 @@ struct SourceId {
 pub struct WriteSession {
     reader: PageReader,
     #[cfg(any(unix, windows))]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its only reader is the save path of phase P1")
-    )]
     source: Option<SourceId>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its only reader is the save path of phase P1")
-    )]
     source_report: FsckReport,
 }
 
@@ -100,6 +91,11 @@ impl WriteSession {
                 use std::os::unix::fs::MetadataExt;
                 (m2.dev(), m2.ino())
             },
+            #[cfg(unix)]
+            mode: {
+                use std::os::unix::fs::PermissionsExt;
+                m2.permissions().mode() & 0o777
+            },
         };
         Self::start(bytes, Some(source))
     }
@@ -146,6 +142,159 @@ impl WriteSession {
             source,
             source_report,
         })
+    }
+
+    /// Write the output to `out` once it has passed the save gate.
+    ///
+    /// The bytes are serialized, checked by fsck and the gate, and only then
+    /// written, so a refused save writes nothing. The sink is not atomic: a
+    /// write error can leave a partial stream, which the caller must discard.
+    /// Only [`save`](Self::save) publishes atomically.
+    ///
+    /// Refuses with [`WriteError::Refused`] the findings the gate rejects, and
+    /// with [`WriteError::Unsupported`] while a staging scope is open.
+    pub fn save_to(&mut self, out: &mut impl Write) -> Result<(), WriteError> {
+        let bytes = self.checked_output()?;
+        out.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// The serialized output, after fsck and the gate passed on those very
+    /// bytes (not on the overlay view), so nothing can change between the
+    /// check and the write.
+    fn checked_output(&mut self) -> Result<Vec<u8>, WriteError> {
+        let bytes = serialize(&mut self.reader)?;
+        let report = fsck(&mut PageReader::open_reader(Cursor::new(bytes.clone()))?)?;
+        gate(&report, &self.source_report, &self.reader.dirty_pages())
+            .map_err(WriteError::Refused)?;
+        Ok(bytes)
+    }
+
+    /// Save the output as the file `dest`, once it has passed the save gate.
+    ///
+    /// The bytes go to a temporary file next to `dest`, which is synced and
+    /// then published: without `overwrite` by a hard link, which fails when
+    /// `dest` exists ([`WriteError::DestExists`]), so nothing is replaced; with
+    /// it by a rename. A failure removes the temporary file. On unix the
+    /// output has the permission bits of the source (of `dest` when it is
+    /// replaced), so it is never more permissive than its input.
+    ///
+    /// Refuses with [`WriteError::DestIsSource`] an `overwrite` onto the
+    /// source file (by path, or on unix by inode, through a link), with
+    /// [`WriteError::Locked`] a `dest` with an Access lock file next to it,
+    /// and with [`WriteError::Io`] a file system without hard links (FAT, SMB)
+    /// when `overwrite` is off.
+    #[cfg(any(unix, windows))]
+    pub fn save(&mut self, dest: impl AsRef<Path>, overwrite: bool) -> Result<(), WriteError> {
+        let dest = dest.as_ref();
+        if overwrite && self.is_source(dest)? {
+            return Err(WriteError::DestIsSource);
+        }
+        if let Some(lock) = lock_path(dest) {
+            if lock.exists() {
+                return Err(WriteError::Locked(lock));
+            }
+        }
+        let bytes = self.checked_output()?;
+        let dir = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = dest
+            .file_name()
+            .ok_or_else(|| WriteError::Unsupported("a destination with no file name".into()))?
+            .to_string_lossy();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let existing = overwrite
+                .then(|| std::fs::metadata(dest).ok())
+                .flatten()
+                .map(|m| m.permissions().mode() & 0o777);
+            let source = self.source.as_ref().map(|s| s.mode);
+            if let Some(mode) = existing.or(source) {
+                options.mode(mode);
+            }
+        }
+        let (tmp, file) = 'create: {
+            for i in 0..100 {
+                let tmp = dir.join(format!(".{name}.{i}.jetdb-tmp"));
+                match options.open(&tmp) {
+                    Ok(file) => break 'create (tmp, file),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Err(WriteError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "no free temporary file name",
+            )));
+        };
+        // ponytail: no Drop guard, so a panic between here and the publish can
+        // leave the temporary file behind; add one if that is ever seen.
+        let published = (|| -> Result<(), WriteError> {
+            let mut file = file;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if overwrite {
+                std::fs::rename(&tmp, dest)?;
+            } else {
+                // ponytail: no replace on any OS; fails with `Io` where hard
+                // links are unsupported (FAT, SMB). Windows cannot tell a hard
+                // link to the source, which is safe because nothing is replaced.
+                match std::fs::hard_link(&tmp, dest) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(WriteError::DestExists)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                std::fs::remove_file(&tmp)?;
+            }
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if published.is_err() {
+            // Already gone after a rename; any other failure leaves it here.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        published
+    }
+
+    /// Whether `dest` is the file this session was opened from: the same
+    /// inode on unix (a link counts), the same canonical path otherwise. When
+    /// the question cannot be answered, it is an error, so a save refuses.
+    #[cfg(any(unix, windows))]
+    fn is_source(&self, dest: &Path) -> Result<bool, WriteError> {
+        let Some(source) = &self.source else {
+            return Ok(false);
+        };
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::metadata(dest) {
+            use std::os::unix::fs::MetadataExt;
+            if (m.dev(), m.ino()) == source.dev_ino {
+                return Ok(true);
+            }
+        }
+        let canonical = match std::fs::canonicalize(dest) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = dest.file_name().ok_or_else(|| {
+                    WriteError::Unsupported("a destination with no file name".into())
+                })?;
+                let dir = match dest.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                std::fs::canonicalize(dir)?.join(name)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(canonical == source.canonical)
     }
 
     /// Run `f` as one all-or-nothing step: if it fails, every page it wrote
@@ -330,10 +479,6 @@ fn snapshot(r: &mut (impl Read + Seek)) -> Result<Vec<u8>, WriteError> {
 /// The bytes of the database as `reader` now reads, overlay included, in
 /// their stored form: page 0 with its header encrypted again, the others raw
 /// (a plain database has no per-page cipher).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "its only caller is the save path of phase P1")
-)]
 pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> {
     if !reader.is_plain() {
         return Err(WriteError::Unsupported(
@@ -365,6 +510,9 @@ pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> 
 #[cfg(test)]
 #[path = "tests_alloc.rs"]
 mod tests_alloc;
+#[cfg(test)]
+#[path = "tests_save.rs"]
+mod tests_save;
 
 #[cfg(test)]
 mod tests {
@@ -384,7 +532,7 @@ mod tests {
     /// Inside the header region the cipher covers.
     const MASKED: std::ops::Range<usize> = 0x18..0x18 + 128;
 
-    fn corpus(dir: &Path, out: &mut Vec<PathBuf>) {
+    pub(super) fn corpus(dir: &Path, out: &mut Vec<PathBuf>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
         entries.sort_by_key(|e| e.path());
         for e in entries {
@@ -582,15 +730,15 @@ mod tests {
             let s = WriteSession::from_bytes(load(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(s.source_report.save_eligible, "{name}");
         }
-        // testV2003.mdb carries inherited PageLeak warnings that belong to no object.
-        // B4 flips this to Ok.
-        let Err(WriteError::Refused(findings)) =
-            WriteSession::from_bytes(load("V2003/testV2003.mdb"))
-        else {
-            panic!("expected Refused");
-        };
-        assert!(!findings.is_empty());
-        assert!(findings.iter().all(|f| f.kind == FindingKind::PageLeak));
+        // testV2003.mdb carries inherited PageLeak warnings that belong to no
+        // object: the gate admits them while their pages stay untouched.
+        let s = WriteSession::from_bytes(load("V2003/testV2003.mdb")).unwrap();
+        assert!(s.source_report.save_eligible);
+        assert!(s
+            .source_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::PageLeak && f.object.is_none()));
     }
 
     /// A `Read + Seek` over `inner` that lets `change` edit the bytes once the

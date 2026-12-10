@@ -697,11 +697,6 @@ fn gate_cases() {
     )
     .is_err());
 
-    // A finding without an object never passes, inherited or not.
-    let orphan = finding(Severity::Warning, FindingKind::PageLeak, None, 12);
-    let with_orphan = report(vec![orphan.clone()], pages);
-    assert!(gate(&with_orphan, &with_orphan, &none).is_err());
-
     // An output that is not save-eligible fails even when clean.
     let mut ineligible = report(vec![], pages);
     ineligible.save_eligible = false;
@@ -722,4 +717,61 @@ fn gate_cases() {
         &none
     )
     .is_err());
+}
+
+fn objectless(severity: Severity, kind: FindingKind, page: Option<u32>) -> Finding {
+    Finding {
+        severity,
+        kind,
+        object: None,
+        page,
+        detail: String::new(),
+    }
+}
+
+#[test]
+fn gate_leak_passes_when_page_untouched() {
+    let pages: &[(&str, &[u32])] = &[("T", &[3])];
+    let leak = objectless(Severity::Warning, FindingKind::PageLeak, Some(12));
+    let rep = report(vec![leak], pages);
+    let touched = |p: u32| BTreeSet::from([p]);
+    assert!(gate(&rep, &rep, &BTreeSet::new()).is_ok());
+    // Other pages, an object's pages included, may be touched.
+    assert!(gate(&rep, &rep, &touched(3)).is_ok());
+    assert!(gate(&rep, &rep, &touched(13)).is_ok());
+}
+
+#[test]
+fn gate_leak_refused_when_page_touched() {
+    let pages: &[(&str, &[u32])] = &[("T", &[3])];
+    let leak = objectless(Severity::Warning, FindingKind::PageLeak, Some(12));
+    let rep = report(vec![leak.clone()], pages);
+    // Even a write of identical bytes counts: the gate sees only the page set.
+    let refused = gate(&rep, &rep, &BTreeSet::from([12])).unwrap_err();
+    assert_eq!(refused, std::slice::from_ref(&leak));
+    // A leak the source did not have, on an untouched page.
+    let clean = report(vec![], pages);
+    assert_eq!(
+        gate(&rep, &clean, &BTreeSet::new()).unwrap_err(),
+        std::slice::from_ref(&leak)
+    );
+}
+
+#[test]
+fn gate_objectless_non_leak_refused() {
+    let pages: &[(&str, &[u32])] = &[("T", &[3])];
+    let none = BTreeSet::new();
+    for f in [
+        // Not a PageLeak.
+        objectless(Severity::Warning, FindingKind::RowCountMismatch, Some(12)),
+        objectless(Severity::Warning, FindingKind::UnknownPageType, Some(12)),
+        // A PageLeak that is not a Warning.
+        objectless(Severity::Unchecked, FindingKind::PageLeak, Some(12)),
+        objectless(Severity::Error, FindingKind::PageLeak, Some(12)),
+        // A PageLeak with no page.
+        objectless(Severity::Warning, FindingKind::PageLeak, None),
+    ] {
+        let rep = report(vec![f.clone()], pages);
+        assert_eq!(gate(&rep, &rep, &none).unwrap_err(), [f]);
+    }
 }

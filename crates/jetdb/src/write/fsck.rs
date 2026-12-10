@@ -1163,9 +1163,18 @@ impl Checker<'_> {
 
 /// Save gate: `Ok` only if `output` is save-eligible, has no `Error`, and
 /// every `Warning` or `Unchecked` in it is inherited. A finding is inherited
-/// when the same one (severity, kind, object, page, detail) is in `source`,
-/// it belongs to an object, and none of the pages of that object, in either
-/// report, is in `touched`. A finding with no object never passes.
+/// when the same one (severity, kind, object, page, detail) is in `source`
+/// and it passes one of two rules:
+///
+/// - It belongs to an object, and none of the pages of that object, in either
+///   report, is in `touched`.
+/// - It belongs to no object, and it is a `Warning` of kind `PageLeak` that
+///   names a page outside `touched`. The page is a leak, so no object or map
+///   references it and a save that never writes it cannot change the finding;
+///   any write to it, even a byte-identical one, refuses.
+///
+/// Any other finding without an object (a future kind, an `Error`, an
+/// `Unchecked`, a leak with no page) never passes.
 pub(crate) fn gate(
     output: &FsckReport,
     source: &FsckReport,
@@ -1190,10 +1199,15 @@ pub(crate) fn gate(
         });
     }
     for f in &output.findings {
-        let passes = f.severity != Severity::Error
-            && f.object
-                .as_deref()
-                .is_some_and(|o| inherited.contains(f) && !object_touched(o));
+        let passes = inherited.contains(f)
+            && match f.object.as_deref() {
+                Some(o) => f.severity != Severity::Error && !object_touched(o),
+                None => {
+                    f.severity == Severity::Warning
+                        && f.kind == FindingKind::PageLeak
+                        && f.page.is_some_and(|p| !touched.contains(&p))
+                }
+            };
         if !passes {
             refused.push(f.clone());
         }

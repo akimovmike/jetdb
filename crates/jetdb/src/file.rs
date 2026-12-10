@@ -200,13 +200,6 @@ fn decrypt_header(page0: &mut [u8], version: JetVersion) {
 /// Apply the header cipher of page 0 to its encrypted region, from decrypted
 /// to stored form or back (RC4 is symmetric).
 #[cfg(feature = "write")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "its only caller is `serialize`, used by the save path of phase P1"
-    )
-)]
 pub(crate) fn mask_header(page0: &mut [u8], version: JetVersion) {
     decrypt_header(page0, version);
 }
@@ -762,10 +755,6 @@ impl PageReader {
     }
 
     /// The pages written or appended since the open, committed or not.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "its only caller is the save path of phase P1")
-    )]
     pub(crate) fn dirty_pages(&self) -> BTreeSet<u32> {
         self.overlay.pages.keys().copied().collect()
     }
