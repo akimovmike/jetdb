@@ -38,3 +38,8 @@ encoding_rs = "0.8.35"
 # that same version: 0.3.58 pins wasm-bindgen 0.2.108, the version cfb pulls in.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "=0.3.58"
+
+# The checker has no use without the feature, so a plain build skips it.
+[[example]]
+name = "fsck"
+required-features = ["write"]

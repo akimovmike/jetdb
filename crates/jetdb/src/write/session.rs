@@ -513,6 +513,9 @@ mod tests_alloc;
 #[cfg(test)]
 #[path = "tests_save.rs"]
 mod tests_save;
+#[cfg(all(test, any(unix, windows)))]
+#[path = "tests_vm.rs"]
+mod tests_vm;
 
 #[cfg(test)]
 mod tests {
