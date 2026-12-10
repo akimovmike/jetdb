@@ -762,7 +762,10 @@ impl PageReader {
     /// Open a staging scope; one inside another joins it.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its only caller is the staging of phase P1")
+        expect(
+            dead_code,
+            reason = "its first non-test caller is the row insert of phase P2"
+        )
     )]
     pub(crate) fn begin(&mut self) {
         let o = &mut self.overlay;
@@ -776,7 +779,10 @@ impl PageReader {
     /// good.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its only caller is the staging of phase P1")
+        expect(
+            dead_code,
+            reason = "its first non-test caller is the row insert of phase P2"
+        )
     )]
     pub(crate) fn commit(&mut self) {
         let o = &mut self.overlay;
@@ -792,7 +798,10 @@ impl PageReader {
     /// deep the nesting. With no scope open there is nothing to undo.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its only caller is the staging of phase P1")
+        expect(
+            dead_code,
+            reason = "its first non-test caller is the row insert of phase P2"
+        )
     )]
     pub(crate) fn rollback(&mut self) {
         let o = &mut self.overlay;
@@ -841,7 +850,10 @@ impl PageReader {
     /// Replace the decrypted bytes of an existing page.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its only caller is the allocator of phase P1")
+        expect(
+            dead_code,
+            reason = "its first non-test caller is the row insert of phase P2"
+        )
     )]
     pub(crate) fn write_page(&mut self, page: u32, bytes: Vec<u8>) -> Result<(), FileError> {
         self.check_write(&bytes)?;
@@ -859,7 +871,10 @@ impl PageReader {
     /// Add a page after the last one and give its number.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "its only caller is the allocator of phase P1")
+        expect(
+            dead_code,
+            reason = "its first non-test caller is the row insert of phase P2"
+        )
     )]
     pub(crate) fn append_page(&mut self, bytes: Vec<u8>) -> Result<u32, FileError> {
         self.check_write(&bytes)?;
