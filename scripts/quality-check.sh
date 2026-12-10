@@ -76,7 +76,8 @@ echo ""
 # The write module is behind the `write` feature, so it is tested a second time
 # with the feature on.
 header "Test"
-test_output=$( { cargo test && cargo test -p jetdb --features write; } 2>&1) || {
+test_output=$( { cargo test && cargo test -p jetdb --features write \
+    && cargo test -p jetdb-cli --features write; } 2>&1) || {
     printf " $(fail)\n"
     echo "$test_output" | tail -20
     echo ""
@@ -91,7 +92,8 @@ printf " $(pass) (%s passed)\n" "${test_passed:-?}"
 # --- 2. Clippy ---
 header "Clippy"
 clippy_output=$( { cargo clippy --all-targets -- -D warnings \
-    && cargo clippy -p jetdb --all-targets --features write -- -D warnings; } 2>&1) || {
+    && cargo clippy -p jetdb --all-targets --features write -- -D warnings \
+    && cargo clippy -p jetdb-cli --all-targets --features write -- -D warnings; } 2>&1) || {
     printf " $(fail)\n"
     echo "$clippy_output" | tail -20
     echo ""
@@ -225,7 +227,7 @@ golden_output=$( {
         && cargo build --release -p jetdb-cli \
         && bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default \
         && bash scripts/golden-0j.sh --check target/golden-0j-default \
-        && cargo build --release -p jetdb-cli --features jetdb/write \
+        && cargo build --release -p jetdb-cli --features write \
         && bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write \
         && bash scripts/golden-0j.sh --check target/golden-0j-write
 } 2>&1 ) && {

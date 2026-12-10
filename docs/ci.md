@@ -21,10 +21,11 @@ cargo test -p jetdb-cli      # CLI only
 
 Some test data is not stored in the repository. Run `scripts/fetch-testdata.sh` once to download it; tests that need it are skipped while it is absent. CI runs the script before `cargo test`. See `testdata/SOURCES.md`.
 
-The write module of the library is behind the `write` feature, which a plain `cargo test` does not build. It is tested, linted and documented a second time with the feature on, and `scripts/quality-check.sh` and CI both do so:
+The write module of the library is behind the `write` feature, which a plain `cargo test` does not build; the CLI has a `write` feature of its own that turns on the library's and adds the `edit` subcommand. It is tested, linted and documented a second time with the feature on, and `scripts/quality-check.sh` and CI both do so:
 
 ```bash
 cargo test -p jetdb --features write
+cargo test -p jetdb-cli --features write
 ```
 
 ### 2. cargo clippy — Linting
@@ -34,6 +35,7 @@ Rust static analysis tool. Treats warnings as errors to maintain code quality.
 ```bash
 cargo clippy --all-targets -- -D warnings
 cargo clippy -p jetdb --all-targets --features write -- -D warnings
+cargo clippy -p jetdb-cli --all-targets --features write -- -D warnings
 ```
 
 Installation (if not already included with rustup):
@@ -175,7 +177,7 @@ scripts/fetch-testdata.sh
 cargo build --release -p jetdb-cli
 bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default
 bash scripts/golden-0j.sh --check target/golden-0j-default
-cargo build --release -p jetdb-cli --features jetdb/write
+cargo build --release -p jetdb-cli --features write
 bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write
 bash scripts/golden-0j.sh --check target/golden-0j-write
 ```
@@ -196,13 +198,13 @@ The script stops immediately on test or clippy failure. Other checks (wasm, audi
 
 The quality check script runs checks in the following order:
 
-1. `cargo test`, then `cargo test -p jetdb --features write` — Verify existing tests pass first
-2. `cargo clippy --all-targets -- -D warnings`, then the same for `jetdb` with `--features write` — Check code quality
+1. `cargo test`, then `cargo test -p jetdb --features write` and `cargo test -p jetdb-cli --features write` — Verify existing tests pass first
+2. `cargo clippy --all-targets -- -D warnings`, then the same for `jetdb` and `jetdb-cli` with `--features write` — Check code quality
 3. Wasm — Run the library tests on WASI (also with `--features write`) and the browser tests on Node.js, build the library for the browser with `--features write`, and build and test the npm package
 4. `cargo audit` — Check for security issues
 5. `cargo doc --workspace`, then `cargo doc -p jetdb --features write` — Verify documentation builds correctly, without warnings
 6. `cargo llvm-cov --workspace` — Measure test coverage, without `jetdb-wasm/src/js.rs`
 7. `rust-code-analysis-cli` — Measure code complexity
-8. Golden master — Check that the CLI read output is unchanged, built without and with `jetdb/write`
+8. Golden master — Check that the CLI read output is unchanged, built without and with the CLI's `write` feature
 
 Tests and clippy are fatal — the script aborts if either fails. Coverage and complexity run last because they take the longest.

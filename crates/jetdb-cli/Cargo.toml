@@ -22,3 +22,7 @@ env_logger = "0.11"
 jetdb = { version = "0.4.0", path = "../jetdb" }
 log = "0.4"
 unicode-width = "0.2.2"
+
+[features]
+# The `edit` subcommand, built on the library's write support. Off by default.
+write = ["jetdb/write"]

@@ -21,10 +21,11 @@ cargo test -p jetdb-cli      # CLI のみ
 
 一部のテストデータはリポジトリに同梱していない。`scripts/fetch-testdata.sh` を 1 回実行して取得する。未取得の間、該当テストはスキップされる。CI は `cargo test` の前にこのスクリプトを実行する。`testdata/SOURCES.md` を参照。
 
-ライブラリの書き込みモジュールは `write` フィーチャーの下にあり、素の `cargo test` ではビルドされない。フィーチャーを有効にして、テスト・リント・ドキュメント生成をもう一度行う。`scripts/quality-check.sh` も CI も同じようにする:
+ライブラリの書き込みモジュールは `write` フィーチャーの下にあり、素の `cargo test` ではビルドされない。CLI にも独自の `write` フィーチャーがあり、ライブラリの `write` を有効にして `edit` サブコマンドを加える。フィーチャーを有効にして、テスト・リント・ドキュメント生成をもう一度行う。`scripts/quality-check.sh` も CI も同じようにする:
 
 ```bash
 cargo test -p jetdb --features write
+cargo test -p jetdb-cli --features write
 ```
 
 ### 2. cargo clippy — リント
@@ -34,6 +35,7 @@ Rust の静的解析ツール。警告をエラーとして扱い、コードの
 ```bash
 cargo clippy --all-targets -- -D warnings
 cargo clippy -p jetdb --all-targets --features write -- -D warnings
+cargo clippy -p jetdb-cli --all-targets --features write -- -D warnings
 ```
 
 インストール（rustup に含まれていない場合）:
@@ -175,7 +177,7 @@ scripts/fetch-testdata.sh
 cargo build --release -p jetdb-cli
 bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-default
 bash scripts/golden-0j.sh --check target/golden-0j-default
-cargo build --release -p jetdb-cli --features jetdb/write
+cargo build --release -p jetdb-cli --features write
 bash scripts/golden-0j.sh target/release/jetdb target/golden-0j-write
 bash scripts/golden-0j.sh --check target/golden-0j-write
 ```
@@ -196,13 +198,13 @@ scripts/quality-check.sh
 
 品質チェックスクリプトは以下の順序でチェックを実行する:
 
-1. `cargo test`、続けて `cargo test -p jetdb --features write` — まず既存テストが通ることを確認
-2. `cargo clippy --all-targets -- -D warnings`、続けて `jetdb` に `--features write` を付けた同じ実行 — コード品質のチェック
+1. `cargo test`、続けて `cargo test -p jetdb --features write` と `cargo test -p jetdb-cli --features write` — まず既存テストが通ることを確認
+2. `cargo clippy --all-targets -- -D warnings`、続けて `jetdb` と `jetdb-cli` に `--features write` を付けた同じ実行 — コード品質のチェック
 3. Wasm — WASI でライブラリのテストを（`--features write` ありでも）、Node.js 上でブラウザ用テストを実行し、ブラウザ用のライブラリを `--features write` ありでビルドし、npm パッケージをビルドしてテスト
 4. `cargo audit` — セキュリティ上の問題がないか確認
 5. `cargo doc --workspace`、続けて `cargo doc -p jetdb --features write` — ドキュメントが警告なしで正しく生成されるか確認
 6. `cargo llvm-cov --workspace` — テストカバレッジを計測（`jetdb-wasm/src/js.rs` を除く）
 7. `rust-code-analysis-cli` — コードの複雑度を計測
-8. ゴールデンマスター — CLI の読み取り出力が、`jetdb/write` なしとありのビルドで変わらないことを確認
+8. ゴールデンマスター — CLI の読み取り出力が、CLI の `write` フィーチャーなしとありのビルドで変わらないことを確認
 
 テストと clippy は致命的 — いずれかが失敗するとスクリプトは中断する。カバレッジと複雑度は実行時間が長いため最後に実行する。
