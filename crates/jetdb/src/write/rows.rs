@@ -130,6 +130,9 @@ pub(super) enum Encoded {
     Var(Vec<u8>),
     /// A Boolean, which lives in the null mask alone.
     Bool(bool),
+    /// The payload of a Memo or OLE column; the long-value writer turns it
+    /// into the descriptor that goes in the row.
+    Long(Vec<u8>),
     Null,
 }
 
@@ -594,4 +597,4 @@ fn var_cell(
 
 #[cfg(test)]
 #[path = "tests_rows.rs"]
-mod tests_rows;
+pub(in crate::write) mod tests_rows;

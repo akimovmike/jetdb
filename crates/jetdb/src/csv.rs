@@ -229,7 +229,7 @@ fn timestamp_text(ts: f64, opts: &CsvOptions) -> String {
 
 /// A value as text, without the quotes of a CSV field: the text of a field,
 /// and one of the values [`complex_field`] joins.
-fn plain_value(value: &Value, opts: &CsvOptions) -> String {
+pub(crate) fn plain_value(value: &Value, opts: &CsvOptions) -> String {
     match value {
         Value::Null => String::new(),
         Value::Text(s) | Value::Guid(s) | Value::DateTimeExtended(s) => s.clone(),

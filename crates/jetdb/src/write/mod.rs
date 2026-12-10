@@ -4,6 +4,7 @@
 
 mod btree;
 mod caps;
+mod encode;
 mod fsck;
 mod keys;
 mod lval;
@@ -11,10 +12,12 @@ mod pages;
 mod rows;
 mod session;
 mod tdef_raw;
+mod text;
 mod umap;
 
 pub use fsck::{fsck, Finding, FindingKind, FsckReport, FsckStats, Severity};
 pub use session::WriteSession;
+pub use text::{parse_value, value_text};
 
 use std::fmt;
 use std::path::PathBuf;

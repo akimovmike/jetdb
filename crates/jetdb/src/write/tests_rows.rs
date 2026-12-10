@@ -57,11 +57,12 @@ fn eligible() -> &'static [(PathBuf, JetVersion)] {
 }
 
 /// A table of a corpus file with its live rows: slots flagged 0 and 0x8000.
-struct Tbl {
-    file: String,
-    def: TableDef,
-    raw: RawTdef,
-    rows: Vec<Vec<u8>>,
+pub(in crate::write) struct Tbl {
+    pub file: String,
+    pub path: PathBuf,
+    pub def: TableDef,
+    pub raw: RawTdef,
+    pub rows: Vec<Vec<u8>>,
 }
 
 impl Tbl {
@@ -72,7 +73,7 @@ impl Tbl {
 
 /// Calls `f` for every table of every save-eligible file, MSysObjects
 /// included, with the version of its file.
-fn for_each_table(mut f: impl FnMut(JetVersion, &Tbl)) {
+pub(in crate::write) fn for_each_table(mut f: impl FnMut(JetVersion, &Tbl)) {
     for (path, version) in eligible() {
         let bytes = std::fs::read(path).unwrap();
         let mut reader = PageReader::open_reader(Cursor::new(bytes)).unwrap();
@@ -103,6 +104,7 @@ fn for_each_table(mut f: impl FnMut(JetVersion, &Tbl)) {
             f(
                 *version,
                 &Tbl {
+                    path: path.clone(),
                     file: path.file_name().unwrap().to_string_lossy().into_owned(),
                     def,
                     raw,
@@ -733,6 +735,7 @@ fn set_changes_only_its_bytes() {
                         b.extend_from_slice(&[0xAB, 0xCD]);
                         Encoded::Var(b)
                     }
+                    Encoded::Long(b) => Encoded::Long(b),
                     Encoded::Null if c.col_type == ColumnType::Boolean => Encoded::Bool(true),
                     Encoded::Null if c.is_fixed => Encoded::Fixed(vec![0xA5; fixed_len(c)]),
                     Encoded::Null => Encoded::Var(vec![0xA5, 0x5A]),
