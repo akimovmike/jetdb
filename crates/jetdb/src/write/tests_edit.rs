@@ -1518,6 +1518,19 @@ fn ops_fault_at_every_write_step_restore_state() {
         assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
         assert_digest_kept(&mut s, "p2_keyed");
         check_gate(&mut s);
+        // Keyed (B7): p2_keyed is keyable now, so its insert, key update and
+        // delete are all-or-nothing at every step too.
+        let (id, steps) = fault_everywhere(&mut s, |s| {
+            s.insert("p2_keyed", &[("id", Value::Long(1000))])
+        });
+        assert!(steps >= 2, "{name}: {steps} steps");
+        let (n, steps) = fault_everywhere(&mut s, |s| {
+            s.update("p2_keyed", &[id], &[("id", Value::Long(1001))])
+        });
+        assert_eq!((n, steps >= 1), (1, true), "{name}");
+        let (n, steps) = fault_everywhere(&mut s, |s| s.delete("p2_keyed", &[id]));
+        assert_eq!((n, steps >= 2), (1, true), "{name}");
+        assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
         save(&mut s);
     }
 }
@@ -1632,49 +1645,41 @@ fn update_refuses(t: &Table, set: &[(&str, Value)], words: &[&str]) {
     assert!(m.contains(&t.name), "{m:?} lacks the table name");
 }
 
+/// P3a B7: the blanket index refusal is gone. An insert and a delete on the
+/// numeric-keyed `p2_keyed` are allowed (the save rebuilds its index); its
+/// text-keyed twin `p2_textkey`, whose keys are not built, still refuses,
+/// naming the index and the column. (Was `refuses_index`, which asserted the
+/// refusal on both.)
 #[test]
-fn refuses_index() {
+fn index_refusal_follows_keyable() {
     for (name, mut s) in fixture_sessions() {
-        let rows = s.rows("p2_keyed").unwrap().len();
         let ids: Vec<RowId> = s
             .rows("p2_keyed")
             .unwrap()
             .into_iter()
             .map(|r| r.0)
             .collect();
-        refused_with(&mut s, &["p2_keyed", "index"], |s| {
-            s.insert("p2_keyed", &[("id", Value::Long(1000))])
+        s.insert("p2_keyed", &[("id", Value::Long(1000))]).unwrap();
+        assert_eq!(s.delete("p2_keyed", &ids[..1]).unwrap(), 1);
+        assert_eq!(s.rows("p2_keyed").unwrap().len(), 60, "{name}");
+        let out = save(&mut s);
+        assert_eq!(plain_rows(out, "p2_keyed").len(), 60, "{name}");
+
+        let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
+        let rows = s.rows("p2_textkey").unwrap().len();
+        refused_with(&mut s, &["p2_textkey", "index", "code", "key"], |s| {
+            s.insert("p2_textkey", &[("code", Value::Text("Q".into()))])
         });
-        refused_with(&mut s, &["p2_keyed", "index"], |s| {
-            s.delete("p2_keyed", &ids[..1])
+        refused_with(&mut s, &["p2_textkey", "index", "code", "key"], |s| {
+            s.delete("p2_textkey", &ids[..1])
         });
-        assert_eq!(s.rows("p2_keyed").unwrap().len(), rows, "{name}");
+        assert_eq!(s.rows("p2_textkey").unwrap().len(), rows, "{name}");
         save(&mut s);
     }
-    // Each section alone refuses: a logical index with no real one, and a real
-    // index (such as the one of a foreign key) with no logical one.
-    let mut t = clean_table();
-    t.raw.logical.push(tdef_raw::RawLogicalIdx {
-        name_index: 0,
-        real: 0,
-        index_type: 1,
-    });
-    both_ops_refuse(&t, &["index"]);
-    let mut t = clean_table();
-    t.raw.real_idxs.push(tdef_raw::RawRealIdx {
-        cols: vec![(0, 0)],
-        usage_map: 0,
-        root: 0,
-        flags: 0,
-    });
-    both_ops_refuse(&t, &["index"]);
-    let mut t = clean_table();
-    t.raw.num_real_idxs = 1;
-    both_ops_refuse(&t, &["index"]);
 }
 
 #[test]
-fn refuses_enforced_relationship_table() {
+fn refuses_enforced_relationship_table_in_corpus() {
     let mut files = Vec::new();
     corpus(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata"),
@@ -1695,10 +1700,13 @@ fn refuses_enforced_relationship_table() {
         for rel in rels.iter().filter(|r| r.has_referential_integrity()) {
             for table in [&rel.from_table, &rel.to_table] {
                 let t = Table::load(&mut s, table).unwrap();
-                for op in [Op::Insert, Op::Delete] {
-                    let m = refusal(t.refuse_table(op));
-                    assert!(m.contains("index"), "{}: {table}: {m}", path.display());
-                }
+                // Insert, delete and a key update all go through `keyable`.
+                let m = refusal(t.require_keyable(&mut s));
+                assert!(
+                    m.contains("index") || m.contains("relationship"),
+                    "{}: {table}: {m}",
+                    path.display()
+                );
                 checked += 1;
             }
         }
@@ -2148,24 +2156,47 @@ fn refuses_row_over_4060_bytes() {
 
 // -- update refusals ---------------------------------------------------------
 
+/// P3a B7: setting a key column of a keyable table is allowed (the save
+/// rebuilds), and a collision is a `KeyViolation`; a text-keyed table still
+/// refuses, naming the column. (Was `refuses_setting_indexed_column`.)
 #[test]
-fn refuses_setting_indexed_column() {
+fn setting_indexed_column_follows_keyable() {
     for (name, mut s) in fixture_sessions() {
-        let ids: Vec<RowId> = s.rows("p2_keyed").unwrap().iter().map(|r| r.0).collect();
-        refused_with(&mut s, &["p2_keyed", "column id", "index"], |s| {
-            s.update("p2_keyed", &ids[..1], &[("id", Value::Long(1000))])
-        });
+        let rows = s.rows("p2_keyed").unwrap();
+        let first = rows[0].0;
+        let id_of = |r: &Vec<Value>| match r[0] {
+            Value::Long(v) => v,
+            ref o => panic!("{o:?}"),
+        };
+        let held = id_of(&rows[1].1);
+        // Another row holds the key: a violation, nothing changed.
+        let before = state(&mut s);
+        match s.update("p2_keyed", &[first], &[("id", Value::Long(held))]) {
+            Err(WriteError::KeyViolation(m)) => {
+                assert!(m.contains("p2_keyed") && m.contains("already held"), "{m}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(state(&mut s) == before, "{name}");
         // The key of another column of the same call is no excuse.
-        refused_with(&mut s, &["column id", "index"], |s| {
+        assert!(matches!(
             s.update(
                 "p2_keyed",
-                &ids[..1],
-                &[("amt", Value::Null), ("id", Value::Long(1))],
-            )
-        });
+                &[first],
+                &[("amt", Value::Null), ("id", Value::Long(held))],
+            ),
+            Err(WriteError::KeyViolation(_))
+        ));
+        assert!(state(&mut s) == before, "{name}");
+        // A free key goes through, and the save holds it.
+        s.update("p2_keyed", &[first], &[("id", Value::Long(1000))])
+            .unwrap();
+        let out = save(&mut s);
+        let ids: Vec<i32> = plain_rows(out, "p2_keyed").iter().map(id_of).collect();
+        assert!(ids.contains(&1000) && ids.len() == 60, "{name}");
         // A column of a text key, whose keys the checker does not check.
         let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
-        refused_with(&mut s, &["p2_textkey", "column code", "index"], |s| {
+        refused_with(&mut s, &["p2_textkey", "index", "code"], |s| {
             s.update(
                 "p2_textkey",
                 &ids[..1],
@@ -2184,11 +2215,11 @@ fn refuses_setting_indexed_column() {
         root: 0,
         flags: 0,
     });
-    update_refuses(
-        &t,
-        &[("s", Value::Text("a".into()))],
-        &["column s", "index"],
-    );
+    // `plan_update` records that a key column is set, which is what makes the
+    // call need a keyable table and the key checks.
+    let key = |t: &Table, set: &[(&str, Value)]| t.plan_update(set).unwrap().key_cols;
+    assert!(key(&t, &[("s", Value::Text("a".into()))]));
+    assert!(!key(&t, &[("n", Value::Long(1))]));
     t_update(&t, &[("n", Value::Long(1))]).unwrap();
     // `TableDef.indexes` is not what counts.
     let mut t = clean_table();
@@ -2197,6 +2228,7 @@ fn refuses_setting_indexed_column() {
         real: 0,
         index_type: 1,
     });
+    assert!(!key(&t, &[("s", Value::Text("a".into()))]));
     t_update(&t, &[("s", Value::Text("a".into()))]).unwrap();
 }
 

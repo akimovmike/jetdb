@@ -18,10 +18,12 @@ use super::pages::{empty_data_page, parse_data_page, Pages, TYPE_DATA};
 use super::tdef_raw::{RawRealIdx, RawTdef};
 use super::{btree, caps, tdef_raw, umap, WriteError};
 use crate::catalog::{find_table, read_catalog};
-use crate::data::Value;
+use crate::data::{self, Value};
 #[cfg(any(unix, windows, test))]
 use crate::file::MAX_PAGES;
 use crate::file::{mask_header, FileError, PageReader};
+use crate::format::{self, ObjectType};
+use crate::relationship::{read_relationships_in, Relationship};
 use crate::table::{read_table_def, TableDef};
 
 /// The most bytes a database can have (2 GiB).
@@ -533,7 +535,7 @@ impl WriteSession {
                 Some(&def),
                 &raw.real_idxs,
             );
-            let keyable = self.keyable(&name, &def, &raw);
+            let keyable = self.keyable(&name, &def, &raw).is_ok();
             let mut key_dirty = Vec::new();
             for (i, now) in digests.iter().enumerate() {
                 let was = self
@@ -584,32 +586,134 @@ impl WriteSession {
         Ok(rebuilt)
     }
 
-    /// Whether every real index of the table can be rebuilt: each column of
-    /// each has a key encoding and is no calculated column, no finding of the
-    /// source is about an index of the table, and every index has a gate
-    /// scope with a digest. B7 adds the relationship rules here.
-    fn keyable(&self, table: &str, def: &TableDef, raw: &RawTdef) -> bool {
-        let finding = self
+    /// Whether the table's indexes can be maintained (docs/write-plan-p3a.md,
+    /// Semantics 1): `Ok(())`, or why not, naming the index and the column
+    /// where one is at fault.
+    ///
+    /// All of these are needed:
+    /// - every real index has a gate scope with a digest. Scopes exist only
+    ///   below the checker's `MAX_INDEXES`, so this also bounds the count;
+    /// - no finding of the source is about an index of the table (an index
+    ///   the checker does not understand is not "healed");
+    /// - every column of every real index is a column of the table, is not
+    ///   calculated, and has a key encoding (BigInt only exists in a cohort
+    ///   that is refused anyway);
+    /// - no logical index is a foreign-key one;
+    /// - the table is neither side of a relationship that enforces
+    ///   referential integrity (names compare case-insensitively, as in
+    ///   Access), and MSysRelationships was read completely: a skipped row
+    ///   could be such a relationship, so every table refuses then.
+    pub(super) fn keyable(
+        &mut self,
+        table: &str,
+        def: &TableDef,
+        raw: &RawTdef,
+    ) -> Result<(), String> {
+        if let Some(f) = self
             .source_report
             .findings
             .iter()
-            .any(|f| f.object.as_deref() == Some(table) && f.index.is_some());
-        !finding
-            && raw.real_idxs.iter().enumerate().all(|(i, idx)| {
-                let scoped = self
-                    .source_report
-                    .index_scopes
-                    .get(&(table.to_string(), i as u16))
-                    .is_some_and(|s| s.digest.is_some());
-                scoped
-                    && !idx.cols.is_empty()
-                    && idx.cols.iter().all(|&(n, _)| {
-                        def.columns
-                            .iter()
-                            .find(|c| c.col_num == n)
-                            .is_some_and(|c| !c.is_calculated && KeyType::of(&c.col_type).is_some())
-                    })
-            })
+            .find(|f| f.object.as_deref() == Some(table) && f.index.is_some())
+        {
+            let at = f.index.map_or(String::new(), |i| {
+                format!(
+                    "index {} on {}",
+                    index_label(def, raw, i as usize),
+                    index_columns(def, raw, i as usize)
+                )
+            });
+            return Err(format!(
+                "{at} has a finding in the file that no save passes ({:?}: {})",
+                f.kind, f.detail
+            ));
+        }
+        for (i, idx) in raw.real_idxs.iter().enumerate() {
+            let label = index_label(def, raw, i);
+            let scoped = self
+                .source_report
+                .index_scopes
+                .get(&(table.to_string(), i as u16))
+                .is_some_and(|s| s.digest.is_some());
+            if !scoped {
+                return Err(format!(
+                    "index {label} on {} cannot be fully checked in the file (no digest of \
+                     its key columns)",
+                    index_columns(def, raw, i)
+                ));
+            }
+            if idx.cols.is_empty() {
+                return Err(format!("index {label} has no key column"));
+            }
+            for &(n, _) in &idx.cols {
+                let Some(c) = def.columns.iter().find(|c| c.col_num == n) else {
+                    return Err(format!(
+                        "index {label} uses column {n}, which does not exist"
+                    ));
+                };
+                if c.is_calculated {
+                    return Err(format!(
+                        "index {label} column {} is calculated, which an index key cannot be \
+                         rebuilt from",
+                        c.name
+                    ));
+                }
+                if KeyType::of(&c.col_type).is_none_or(|k| k == KeyType::BigInt) {
+                    return Err(format!(
+                        "index {label} column {} is a {:?} column, whose keys are not built yet",
+                        c.name, c.col_type
+                    ));
+                }
+            }
+        }
+        for l in &raw.logical {
+            if l.index_type == format::index_type::FOREIGN_KEY {
+                let name = def
+                    .indexes
+                    .get(l.name_index)
+                    .map_or("?", |d| d.name.as_str());
+                return Err(format!(
+                    "index \"{name}\" is a foreign-key index of a relationship, whose rules \
+                     are not enforced"
+                ));
+            }
+        }
+        for r in self.relationships()? {
+            if r.has_referential_integrity()
+                && (r.from_table.eq_ignore_ascii_case(table)
+                    || r.to_table.eq_ignore_ascii_case(table))
+            {
+                return Err(format!(
+                    "relationship \"{}\" ({} to {}) enforces referential integrity, which is \
+                     not enforced here",
+                    r.name, r.from_table, r.to_table
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The relationships of the database, or why they were not all read:
+    /// `read_relationships_in` only logs a skipped MSysRelationships row, so
+    /// the rows are read here once more to count the skipped ones.
+    fn relationships(&mut self) -> Result<Vec<Relationship>, String> {
+        const UNREAD: &str = "relationships could not all be read";
+        let catalog = read_catalog(&mut self.reader).map_err(|e| format!("{UNREAD}: {e}"))?;
+        if let Some(e) = catalog
+            .iter()
+            .find(|e| e.name == "MSysRelationships" && e.object_type == ObjectType::Table)
+        {
+            let tdef = read_table_def(&mut self.reader, &e.name, e.table_page)
+                .map_err(|e| format!("{UNREAD}: {e}"))?;
+            let rows = data::read_table_rows(&mut self.reader, &tdef)
+                .map_err(|e| format!("{UNREAD}: {e}"))?;
+            if rows.skipped_rows > 0 {
+                return Err(format!(
+                    "{UNREAD}: {} row(s) of MSysRelationships are unreadable",
+                    rows.skipped_rows
+                ));
+            }
+        }
+        read_relationships_in(&mut self.reader, &catalog).map_err(|e| format!("{UNREAD}: {e}"))
     }
 
     /// Write the tree of the real index `idx` of one table again.
@@ -942,9 +1046,25 @@ struct Rebuild<'a> {
     owned: &'a BTreeSet<u32>,
 }
 
+/// The names of the key columns of the real index `i`, for a message.
+fn index_columns(def: &TableDef, raw: &RawTdef, i: usize) -> String {
+    let names: Vec<String> = raw.real_idxs.get(i).map_or_else(Vec::new, |idx| {
+        idx.cols
+            .iter()
+            .map(|&(n, _)| {
+                def.columns
+                    .iter()
+                    .find(|c| c.col_num == n)
+                    .map_or_else(|| format!("column {n}"), |c| format!("column {}", c.name))
+            })
+            .collect()
+    });
+    names.join(", ")
+}
+
 /// The real index `i` for a message: its number and the names of the logical
 /// indexes stored in it.
-fn index_label(def: &TableDef, raw: &RawTdef, i: usize) -> String {
+pub(super) fn index_label(def: &TableDef, raw: &RawTdef, i: usize) -> String {
     let names: Vec<String> = raw
         .logical
         .iter()
@@ -1064,6 +1184,9 @@ mod tests_edit;
 #[cfg(test)]
 #[path = "tests_fixtures.rs"]
 mod tests_fixtures;
+#[cfg(test)]
+#[path = "tests_keyed.rs"]
+mod tests_keyed;
 #[cfg(test)]
 #[path = "tests_place.rs"]
 mod tests_place;

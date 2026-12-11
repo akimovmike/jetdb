@@ -6,23 +6,23 @@
 //! names the table and the column. An operation then runs as one staged step,
 //! so a failure leaves the session as it was.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::encode::encode;
 use super::fsck::Finding;
-use super::keys::Raw;
+use super::keys::{self, KeyColumn, KeyType, Raw};
 use super::lval::{self, INLINE_MAX};
 use super::pages::{
     add_row, empty_data_page, overwrite_row, parse_data_page, set_flags, Pages, FLAG_DELETED,
     FLAG_STUB, FLAG_TARGET, TYPE_DATA,
 };
 use super::rows::{self, check_var_rule, raw_row, Encoded, RawRow, MAX_ROW};
-use super::session::WriteSession;
+use super::session::{index_label, WriteSession};
 use super::tdef_raw::{self, RawLval, RawTdef};
 use super::{umap, WriteError};
 use crate::catalog::{find_table, read_catalog, CatalogEntry};
 use crate::data::{self, Value};
-use crate::format::{column_flags, ColumnType, ObjectType};
+use crate::format::{column_flags, index_flags, index_type, ColumnType, ObjectType};
 use crate::prop::{entry_properties, PropMapType, PropertyMap};
 use crate::table::{read_table_def, ColumnDef, TableDef};
 
@@ -170,19 +170,6 @@ impl Table {
     /// The refusals about the table as a whole, for `op`.
     pub(super) fn refuse_table(&self, op: Op) -> Result<(), WriteError> {
         let name = &self.name;
-        // An update keeps every byte of the key columns, so the indexes stay
-        // right; `plan_update` refuses a set column that is in one.
-        if op != Op::Update
-            && (!self.raw.real_idxs.is_empty()
-                || !self.raw.logical.is_empty()
-                || self.raw.num_real_idxs != 0)
-        {
-            return refuse(
-                name,
-                "it has an index (a key, a unique or foreign-key constraint, or a plain \
-                 index), and an index is not maintained yet",
-            );
-        }
         if !self.inherited.is_empty() {
             return refuse(
                 name,
@@ -518,17 +505,6 @@ impl Table {
             if cols.iter().any(|c| c.col.col_num == col.col_num) {
                 return refuse(name, format!("column {cname} is given twice"));
             }
-            let in_index = self
-                .raw
-                .real_idxs
-                .iter()
-                .any(|i| i.cols.iter().any(|&(n, _)| n == col.col_num));
-            if in_index {
-                return refuse(
-                    name,
-                    format!("column {cname} is in an index, which is not maintained yet"),
-                );
-            }
             self.refuse_set(col)?;
             let (encoded, long) = self.plan_value(col, value)?;
             cols.push(PlannedColumn {
@@ -537,7 +513,16 @@ impl Table {
                 long,
             });
         }
-        Ok(UpdatePlan { cols })
+        let key_cols = cols.iter().any(|c| self.in_real_index(c.col.col_num));
+        Ok(UpdatePlan { cols, key_cols })
+    }
+
+    /// Whether the column number is a key column of a real index.
+    fn in_real_index(&self, col_num: u16) -> bool {
+        self.raw
+            .real_idxs
+            .iter()
+            .any(|i| i.cols.iter().any(|&(n, _)| n == col_num))
     }
 
     /// The row to insert for `values`, and the long values to write first.
@@ -625,6 +610,197 @@ impl Table {
     }
 }
 
+/// A real index whose keys a call must check: unique (flag 0x01, or the
+/// index of the primary key) and/or with NULL refused in every column (the
+/// primary key, or flag 0x08).
+struct CheckedIndex<'a> {
+    label: String,
+    unique: bool,
+    no_nulls: bool,
+    cols: Vec<&'a ColumnDef>,
+    kcols: Vec<KeyColumn>,
+}
+
+impl Table {
+    /// Refuse unless the indexes of the table can be maintained.
+    pub(super) fn require_keyable(&self, s: &mut WriteSession) -> Result<(), WriteError> {
+        s.keyable(&self.name, &self.def, &self.raw)
+            .or_else(|why| refuse(&self.name, why))
+    }
+
+    /// The indexes whose keys are checked (K4, Semantics 9).
+    fn checked_indexes(&self) -> Result<Vec<CheckedIndex<'_>>, WriteError> {
+        let mut out = Vec::new();
+        for (i, idx) in self.raw.real_idxs.iter().enumerate() {
+            let pk = self
+                .raw
+                .logical
+                .iter()
+                .any(|l| l.real as usize == i && l.index_type == index_type::PRIMARY);
+            let unique = pk || idx.flags & index_flags::UNIQUE != 0;
+            let no_nulls = pk || idx.flags & index_flags::REQUIRED != 0;
+            if !unique && !no_nulls {
+                continue;
+            }
+            let label = index_label(&self.def, &self.raw, i);
+            let mut cols = Vec::new();
+            let mut kcols = Vec::new();
+            for &(n, order) in &idx.cols {
+                let col = self.def.columns.iter().find(|c| c.col_num == n);
+                let Some((col, ty)) = col.and_then(|c| Some((c, KeyType::of(&c.col_type)?))) else {
+                    return refuse(
+                        &self.name,
+                        format!("index {label} column {n} has no key encoding"),
+                    );
+                };
+                cols.push(col);
+                kcols.push(KeyColumn {
+                    ty,
+                    ascending: order & 1 != 0,
+                });
+            }
+            out.push(CheckedIndex {
+                label,
+                unique,
+                no_nulls,
+                cols,
+                kcols,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The raw key columns of `row` in `idx`.
+    fn key_raw<'r>(
+        &self,
+        idx: &CheckedIndex,
+        row: &'r [u8],
+        has_var: bool,
+    ) -> Result<Vec<Raw<'r>>, WriteError> {
+        rows::key_columns(row, has_var, &idx.cols)
+            .or_else(|d| refuse(&self.name, format!("index {}: {}", idx.label, d.detail)))
+    }
+
+    /// The encoded key of `raw` in `idx`.
+    fn encode_key(&self, idx: &CheckedIndex, raw: &[Raw]) -> Result<Vec<u8>, WriteError> {
+        keys::encode(&idx.kcols, raw)
+            .or_else(|why| refuse(&self.name, format!("index {}: {why}", idx.label)))
+    }
+
+    /// The key columns of `row` as text, for a message.
+    fn key_text(&self, s: &mut WriteSession, idx: &CheckedIndex, row: &[u8]) -> String {
+        let values = data::row_values_of(&mut s.reader, row, &self.def, &self.calculated);
+        let shown: Vec<String> = idx
+            .cols
+            .iter()
+            .map(|c| {
+                let at = self.def.columns.iter().position(|d| d.col_num == c.col_num);
+                match (&values, at) {
+                    (Some(v), Some(at)) => {
+                        super::text::value_text(&v[at]).unwrap_or_else(|| "NULL".into())
+                    }
+                    _ => "?".into(),
+                }
+            })
+            .collect();
+        shown.join(", ")
+    }
+
+    /// The null and uniqueness rules for the rows a call is about to write
+    /// (`new_rows`: their bytes as they will be stored), before anything is
+    /// staged. `excluded` are the rows the call replaces: their old keys are
+    /// not compared, so a key may shift to a value another of them held.
+    ///
+    /// - A primary-key column, and a column of an index with flag 0x08,
+    ///   refuses NULL.
+    /// - In a unique index (flag 0x01, or the primary key) a key that has any
+    ///   NULL column never collides (Access accepts repeated all-null and
+    ///   partial-null keys, `docs/write-format-notes.md` §P3 fixtures); any
+    ///   other key must differ from every live row outside `excluded` and
+    ///   from the other rows of the call.
+    ///
+    /// `ponytail:` O(rows) per call (one walk of the table); cache the key
+    /// sets per session if bulk inserts get slow.
+    pub(super) fn check_keys(
+        &self,
+        s: &mut WriteSession,
+        new_rows: &[&[u8]],
+        excluded: &BTreeSet<RowId>,
+    ) -> Result<(), WriteError> {
+        let indexes = self.checked_indexes()?;
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        let has_var = self.def.columns.iter().any(|c| !c.is_fixed);
+        // Per index: the new keys and the row of the call that has each, and
+        // the bytes of the first key column of those, so that a live row whose
+        // first column differs from all of them is passed without encoding.
+        let mut news: Vec<HashMap<Vec<u8>, usize>> = vec![HashMap::new(); indexes.len()];
+        let mut firsts: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); indexes.len()];
+        for (r, row) in new_rows.iter().enumerate() {
+            for (k, idx) in indexes.iter().enumerate() {
+                let raw = self.key_raw(idx, row, has_var)?;
+                if let Some(at) = raw.iter().position(|c| matches!(c, Raw::Null)) {
+                    if idx.no_nulls {
+                        return Err(WriteError::KeyViolation(format!(
+                            "table {} index {}: column {} is NULL, which this index does not \
+                             allow",
+                            self.name, idx.label, idx.cols[at].name
+                        )));
+                    }
+                    // A key with a NULL column never collides.
+                    continue;
+                }
+                if !idx.unique {
+                    continue;
+                }
+                if let Some(Raw::Bytes(b)) = raw.first() {
+                    firsts[k].insert(b.to_vec());
+                }
+                let key = self.encode_key(idx, &raw)?;
+                if news[k].insert(key, r).is_some() {
+                    let shown = self.key_text(s, idx, row);
+                    return Err(WriteError::KeyViolation(format!(
+                        "table {} index {}: key ({shown}) would be held by two rows of this call",
+                        self.name, idx.label
+                    )));
+                }
+            }
+        }
+        if news.iter().all(HashMap::is_empty) {
+            return Ok(());
+        }
+        for e in walk(s, self)? {
+            if excluded.contains(&e.id) {
+                continue;
+            }
+            for (k, idx) in indexes.iter().enumerate() {
+                if news[k].is_empty() {
+                    continue;
+                }
+                let raw = self.key_raw(idx, &e.bytes, has_var)?;
+                if raw.iter().any(|c| matches!(c, Raw::Null)) {
+                    continue;
+                }
+                if let Some(Raw::Bytes(b)) = raw.first() {
+                    if !firsts[k].contains(*b) {
+                        continue;
+                    }
+                }
+                let key = self.encode_key(idx, &raw)?;
+                if let Some(&r) = news[k].get(&key) {
+                    let shown = self.key_text(s, idx, new_rows[r]);
+                    return Err(WriteError::KeyViolation(format!(
+                        "table {} index {}: key ({shown}) already held by row {}",
+                        self.name, idx.label, e.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One column of an update, as it goes into a row.
 #[derive(Debug)]
 struct PlannedColumn {
@@ -639,6 +815,9 @@ struct PlannedColumn {
 #[derive(Debug)]
 pub(super) struct UpdatePlan {
     cols: Vec<PlannedColumn>,
+    /// A column set is a key column of a real index: the call needs a keyable
+    /// table and the key checks. An update of other columns keeps every key.
+    pub(super) key_cols: bool,
 }
 
 impl UpdatePlan {
@@ -883,8 +1062,10 @@ pub(super) fn insert(
 ) -> Result<RowId, WriteError> {
     let mut t = Table::load(s, table)?;
     t.refuse_table(Op::Insert)?;
+    t.require_keyable(s)?;
     t.assign_auto(s)?;
     let plan = t.plan_insert(values)?;
+    t.check_keys(s, &[&plan.row.to_bytes()], &BTreeSet::new())?;
     s.staged(|s| {
         let mut row = plan.row;
         for long in &plan.longs {
@@ -923,6 +1104,7 @@ pub(super) fn delete(
 ) -> Result<usize, WriteError> {
     let t = Table::load(s, table)?;
     t.refuse_table(Op::Delete)?;
+    t.require_keyable(s)?;
     if ids.is_empty() {
         return refuse(table, "a delete with no row ids");
     }
@@ -990,6 +1172,9 @@ pub(super) fn update(
     let t = Table::load(s, table)?;
     t.refuse_table(Op::Update)?;
     let plan = t.plan_update(set)?;
+    if plan.key_cols {
+        t.require_keyable(s)?;
+    }
     if ids.is_empty() {
         return refuse(table, "an update with no row ids");
     }
@@ -1029,6 +1214,11 @@ pub(super) fn update(
             row,
             in_place,
         });
+    }
+    if plan.key_cols {
+        let news: Vec<Vec<u8>> = steps.iter().map(|st| st.row.to_bytes()).collect();
+        let news: Vec<&[u8]> = news.iter().map(Vec::as_slice).collect();
+        t.check_keys(s, &news, &seen)?;
     }
     s.staged(|s| {
         for step in steps {

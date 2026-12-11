@@ -361,11 +361,13 @@ fn edit_dry_run_writes_nothing_and_runs_gate() {
             s(&src),
             "insert",
             "-t",
-            "p2_keyed",
+            "p2_textkey",
             "--set",
-            "id=100",
+            "code=Q100",
             "--dry-run",
         ]);
+        // B7: the numeric-keyed p2_keyed is allowed now; the text-keyed
+        // p2_textkey (keys not built yet) still refuses, naming its index.
         assert!(failed(&o, 1).contains("index"));
 
         // So does the save check: a database that carries a finding in its
@@ -648,17 +650,25 @@ fn edit_refuses_system_table() {
 fn edit_refusal_message_names_guard() {
     each_fixture!("guard", |src, dir| {
         let out = dir.join("out.mdb");
-        // The key column of an index: the library names the guard.
+        // The key column of an index that is not keyable (text keys): the
+        // library names the guard. (B7: the numeric key of p2_keyed is
+        // allowed now.)
         let o = edit(
             &src,
             &out,
             &[
-                "update", "-t", "p2_keyed", "--where", "id=3", "--set", "id=99",
+                "update",
+                "-t",
+                "p2_textkey",
+                "--where",
+                "code=K001",
+                "--set",
+                "code=K999",
             ],
         );
         let err = failed(&o, 1);
         assert!(
-            err.starts_with("jetdb: ") && err.contains("p2_keyed") && err.contains("index"),
+            err.starts_with("jetdb: ") && err.contains("p2_textkey") && err.contains("index"),
             "{err}"
         );
         // A database that carries a finding in the table is refused at the

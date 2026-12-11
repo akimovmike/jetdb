@@ -57,10 +57,11 @@ enum Target {
 enum Repeat {
     /// Both rows have a value in every key column: the index holds a key twice.
     Violation,
-    /// Both rows have every key column null; Access lets those repeat.
-    AllNull,
-    /// Some key columns are null, or a row could not be read. Whether Access
-    /// lets such keys repeat is not evidenced.
+    /// Both rows have a null key column (all of them, or only some); Access
+    /// lets those repeat.
+    NullKey,
+    /// A row could not be read, or the rows disagree about having a null key
+    /// column (so their keys cannot be equal).
     Undecided,
 }
 
@@ -465,7 +466,7 @@ impl Checker<'_> {
                                         );
                                     }
                                 }
-                                Repeat::AllNull => {}
+                                Repeat::NullKey => {}
                                 Repeat::Undecided => partial_null_repeats += 1,
                             }
                         }
@@ -498,8 +499,8 @@ impl Checker<'_> {
                 FindingKind::IndexUniqueUnchecked,
                 idx.root,
                 format!(
-                    "index {i}: {partial_null_repeats} repeated key(s) with some null key columns \
-                     or unreadable rows in a unique index; only all-null repeats are known to be allowed"
+                    "index {i}: {partial_null_repeats} repeated key(s) in a unique index whose rows \
+                     could not be read; only repeats with a null key column are known to be allowed"
                 ),
             );
         }
@@ -662,15 +663,24 @@ impl Checker<'_> {
     }
 
     /// Classify two entries with equal keys by the null columns of their rows.
-    /// Only repeats of all-null keys are evidenced (the corpus has them in
-    /// `TableUnique1_temp` and `TableUnique2_temp`), so only those pass.
+    ///
+    /// A key with a null column is not a duplicate: the VM probe of
+    /// `docs/write-format-notes.md` (§P3 fixtures, "Unique indexes and nulls")
+    /// had Access accept, on Jet4, ACE12 and ACE14, a second row with an
+    /// all-null key and a second `(1, null)` in a unique `(x, y)` index; the
+    /// corpus holds all-null repeats in `TableUnique1_temp` and
+    /// `TableUnique2_temp`. Equal encoded keys have equal null positions (every
+    /// column's flag byte encodes null), so when both rows are readable and
+    /// have a null key column the repeat is allowed. No null column in both is
+    /// a violation. The rows disagreeing, or one that cannot be read, is
+    /// `Undecided`.
     fn repeated_key(&mut self, t: &TableInfo, idx: &RawRealIdx, a: u32, b: u32) -> Repeat {
         let Some(def) = &t.def else {
             return Repeat::Undecided;
         };
         let has_var = def.columns.iter().any(|c| !c.is_fixed);
-        // A boolean is never null (its value is the null-mask bit), so an
-        // index that has one never has an all-null key.
+        // A boolean is never null (its value is the null-mask bit), so it is
+        // left out: it cannot make a key a null key.
         let nums: Vec<u16> = idx
             .cols
             .iter()
@@ -681,7 +691,6 @@ impl Checker<'_> {
             })
             .map(|&(n, _)| n)
             .collect();
-        let all_possible = nums.len() == idx.cols.len();
         let mut kinds = [false; 2];
         for (k, p) in [a, b].into_iter().enumerate() {
             let Target::Row(row) = self.entry_target(t, p) else {
@@ -690,16 +699,11 @@ impl Checker<'_> {
             let Ok(nulls) = rows::null_columns(&row, has_var, &nums) else {
                 return Repeat::Undecided;
             };
-            if nulls.iter().any(|&n| n) {
-                if !(all_possible && nulls.iter().all(|&n| n)) {
-                    return Repeat::Undecided;
-                }
-                kinds[k] = true;
-            }
+            kinds[k] = nulls.iter().any(|&n| n);
         }
         match kinds {
             [false, false] => Repeat::Violation,
-            [true, true] => Repeat::AllNull,
+            [true, true] => Repeat::NullKey,
             _ => Repeat::Undecided,
         }
     }

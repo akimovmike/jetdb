@@ -45,6 +45,10 @@ pub enum WriteError {
     DestExists,
     /// The output failed the save gate.
     Refused(Vec<Finding>),
+    /// The change would give a unique or primary-key index a key twice, or
+    /// put NULL in a primary-key or Required-index column. Nothing was
+    /// staged.
+    KeyViolation(String),
 }
 
 impl fmt::Display for WriteError {
@@ -62,6 +66,7 @@ impl fmt::Display for WriteError {
             ),
             Self::DestIsSource => write!(f, "the destination is the source file"),
             Self::DestExists => write!(f, "the destination exists and overwrite is off"),
+            Self::KeyViolation(what) => write!(f, "key violation: {what}"),
             Self::Refused(findings) => {
                 write!(
                     f,

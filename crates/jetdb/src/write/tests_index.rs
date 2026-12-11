@@ -798,8 +798,13 @@ fn equal_keys_with_no_null_column_are_a_unique_violation() {
     ));
 }
 
+/// B7 (amended Semantics 9): Access accepts a repeated key that has a null
+/// column among non-null ones (VM probe, `docs/write-format-notes.md` §P3
+/// fixtures), so it is no finding of any severity. Before, it was
+/// `IndexUniqueUnchecked`, which the gate refuses on a rebuilt index.
+/// (Was `equal_keys_with_some_null_columns_are_unchecked`.)
 #[test]
-fn equal_keys_with_some_null_columns_are_unchecked() {
+fn partial_null_unique_repeat_is_not_a_finding() {
     let mut b = load(COMP);
     let (f, ptrs) = unique_pair(&b);
     repeat_first_key(&mut b, f.leaves[0]);
@@ -810,7 +815,7 @@ fn equal_keys_with_some_null_columns_are_unchecked() {
     }
     let rep = run_all(&b);
     assert!(
-        has(&rep, Severity::Unchecked, FindingKind::IndexUniqueUnchecked),
+        !has(&rep, Severity::Unchecked, FindingKind::IndexUniqueUnchecked),
         "{:#?}",
         rep.findings
     );
