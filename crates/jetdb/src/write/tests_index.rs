@@ -211,14 +211,81 @@ fn leaf_next_pointer_broken() {
     assert_kinds(&run(&b), &[(E, FindingKind::IndexLeafChain)]);
 }
 
+/// The root of `f` (one node entry, for the first leaf) rewritten so that its
+/// entry is `entry` followed by the first leaf's page number.
+fn set_node_entry(b: &mut [u8], f: &Found, mut entry: Vec<u8>) {
+    entry.extend_from_slice(&f.leaves[0].to_be_bytes());
+    rewrite(b, f.idx.root, &[entry], 0);
+}
+
 #[test]
-fn node_entry_differs_from_the_last_entry_of_its_child() {
+fn node_entry_below_the_last_entry_of_its_child() {
     let mut b = load(COMP);
     let f = two_leaf_index(&b);
-    let (_, end) = ranges(&b, f.idx.root)[0];
-    // The last key byte: key, then 3 + 1 bytes of row pointer and 4 of child.
-    b[end - 9] ^= 0x01;
+    let first = fulls(&b, f.leaves[0]);
+    set_node_entry(&mut b, &f, first[first.len() - 2].clone());
     assert_kinds(&run(&b), &[(E, FindingKind::IndexNodeEntry)]);
+}
+
+#[test]
+fn node_entry_not_below_the_first_entry_after_its_child() {
+    let mut b = load(COMP);
+    let f = two_leaf_index(&b);
+    let next = fulls(&b, f.leaves[1])[0].clone();
+    set_node_entry(&mut b, &f, next);
+    assert_kinds(&run(&b), &[(E, FindingKind::IndexNodeEntry)]);
+}
+
+/// Access leaves a node entry above the last entry of its child when it
+/// deletes that entry (VM run 2026-12-11: 43 such entries in 6 files, each
+/// naming a deleted row). The tree reads right, so it is no finding, but an
+/// index that holds one is not `checked`, so a rebuild may not write one.
+#[test]
+fn stale_node_entry_is_no_finding_but_not_checked() {
+    let mut b = load(COMP);
+    let f = two_leaf_index(&b);
+    let before = run(&b);
+    let scope = before
+        .index_scopes
+        .iter()
+        .find(|(_, s)| s.root == f.idx.root)
+        .map(|(k, s)| (k.clone(), s.checked))
+        .expect("scope of the index");
+    assert!(scope.1, "the fixture index is checked");
+    let mut last = fulls(&b, f.leaves[0]).pop().expect("entries");
+    let row = last.len() - 1;
+    assert!(last[row] < u8::MAX);
+    last[row] += 1;
+    assert!(
+        last < fulls(&b, f.leaves[1])[0],
+        "still below the next leaf"
+    );
+    set_node_entry(&mut b, &f, last);
+    let rep = assert_clean(&b);
+    assert!(!rep.index_scopes[&scope.0].checked);
+    let mut r = reader(b.clone());
+    let mut pc = Pages::new(&mut r);
+    let tree = btree::walk(&mut pc, &mut BTreeSet::new(), f.idx.root);
+    assert!(tree.defects.is_empty());
+    assert_eq!(tree.stale_separators, 1);
+}
+
+/// A stale node entry with nothing after it (the tail leaf is empty) is
+/// counted at the end of the walk and raises nothing.
+#[test]
+fn stale_node_entry_over_an_empty_tail() {
+    let mut b = load(COMP);
+    let f = two_leaf_index(&b);
+    let mut last = fulls(&b, f.leaves[0]).pop().expect("entries");
+    let row = last.len() - 1;
+    last[row] += 1;
+    set_node_entry(&mut b, &f, last);
+    rewrite(&mut b, f.leaves[1], &[], 0);
+    let mut r = reader(b.clone());
+    let mut pc = Pages::new(&mut r);
+    let tree = btree::walk(&mut pc, &mut BTreeSet::new(), f.idx.root);
+    assert!(tree.defects.is_empty(), "{:?}", tree.defects.len());
+    assert_eq!(tree.stale_separators, 1);
 }
 
 #[test]

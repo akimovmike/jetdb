@@ -371,6 +371,61 @@ fn insert_5000_into_k_wide_grows_levels() {
     });
 }
 
+/// Access leaves a node entry above the last entry of its child when it
+/// deletes that entry (VM run 2026-12-11). Such a table stays keyable, and the
+/// rebuild writes exact node entries again.
+#[test]
+fn stale_node_entry_keeps_table_keyable_and_rebuild_makes_it_exact() {
+    for (name, mut bytes) in p3() {
+        let fsck_of = |b: &[u8]| {
+            let mut r = PageReader::open_reader(Cursor::new(b.to_vec())).unwrap();
+            fsck(&mut r).unwrap()
+        };
+        let key = ("k_wide".to_string(), 0u16);
+        let src = fsck_of(&bytes);
+        assert!(src.index_scopes[&key].checked, "{name}: exact before");
+        let root = src.index_scopes[&key].root;
+        // The root of k_wide is a node: its first entry, stored whole, gets
+        // the row byte of its pointer raised by one.
+        let base = root as usize * 4096;
+        assert_eq!(bytes[base], 3, "{name}: root is a node");
+        let mut end = 0;
+        while bytes[base + 27 + end / 8] >> (end % 8) & 1 == 0 {
+            end += 1;
+        }
+        let row = base + 0x1E0 + end - 5;
+        assert!(bytes[row] < u8::MAX);
+        bytes[row] += 1;
+        let rep = fsck_of(&bytes);
+        let wide: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.object.as_deref() == Some("k_wide"))
+            .collect();
+        assert!(wide.is_empty(), "{name}: {wide:#?}");
+        assert!(!rep.index_scopes[&key].checked, "{name}");
+
+        let mut s = session(&bytes);
+        s.insert(
+            "k_wide",
+            &[
+                ("c1", Value::Double(-7.0)),
+                ("c2", Value::Double(0.0)),
+                ("c3", Value::Double(0.0)),
+                ("c4", Value::Double(0.0)),
+                ("c5", Value::Double(0.0)),
+                ("c6", Value::Double(0.0)),
+                ("c7", Value::Double(0.0)),
+                ("c8", Value::Double(0.0)),
+                ("k", Value::Long(-7)),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = save(&mut s);
+        verify(&out, &["k_wide"]);
+    }
+}
+
 // -- the unique / PK / Required rules -----------------------------------------
 
 #[test]

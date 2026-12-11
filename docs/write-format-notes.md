@@ -64,7 +64,7 @@ Types: **0x03 node, 0x04 leaf**.
 
 - Mask: bit *b* (LSB-first from byte 27) set ⇔ an entry ends *b* bytes after 0x1E0; entry = `body[prev_b .. b]`.
 - **Free space = 4096 − (0x1E0 + last set bit)**; bytes after the last entry are not always zero (don't require zero residue).
-- Leaf entry: key bytes + data page (3 bytes **BE**) + row (1 byte). Node entry: same + child page (4 bytes **BE**); a node entry equals the last entry of its child.
+- Leaf entry: key bytes + data page (3 bytes **BE**) + row (1 byte). Node entry: same + child page (4 bytes **BE**); a node entry equals the last entry of its child in every corpus tree and in every tree Access builds or compacts. After Access deletes the last entry of a leaf it leaves the node entry as it was: above the new last entry of the child and still below the first entry after it (VM run 2026-12-11: 43 such entries in 6 files, each naming a row Access deleted). The checker accepts that (it only requires last of child ≤ node entry < first entry after the child); an index holding one is not `checked`, so a rebuilt index must have exact node entries.
 - Prefix compression: first entry on a page is full; entries 2..n omit the first *prefix count* bytes. The count may be less than the true common prefix (even 0) → check `count ≤ common prefix`.
 - Leaf chain: prev/next across the whole index, 0 at both ends.
 - An index's usage map lists every page of its tree (nodes and leaves) — matched the walked trees.

@@ -539,7 +539,10 @@ impl Checker<'_> {
             );
         }
         let exact = self.check_cardinality(t, i, idx, entries, live);
-        let clean = tree.defects.is_empty() && tree.more.is_empty() && tree.node_chain_ok;
+        let clean = tree.defects.is_empty()
+            && tree.more.is_empty()
+            && tree.node_chain_ok
+            && tree.stale_separators == 0;
         let compared = plan.is_some()
             && unkeyed.0 == 0
             && keyed == entries

@@ -187,6 +187,11 @@ pub(super) struct Tree {
     /// in child order, with 0 at both ends. Informational: no finding is
     /// raised for it; only the gate scope's `checked` flag consumes it.
     pub node_chain_ok: bool,
+    /// Node entries above the last entry of their child and below the first
+    /// entry after that child. Access leaves these when it deletes the last
+    /// entry of a leaf (VM run 2026-12-11), so they are not a finding; a
+    /// rebuilt index must have none (`checked`).
+    pub stale_separators: usize,
 }
 
 /// The last entry of a subtree.
@@ -215,6 +220,9 @@ struct Walker<'p, 'f> {
     /// The last node page seen at each depth below the root: `(page, next)`.
     node_prev: BTreeMap<usize, (u32, u32)>,
     node_chain_ok: bool,
+    /// Node entries above the last entry of their child, still to be compared
+    /// with the first entry of the next leaf: `(node page, child, key, ptr)`.
+    above: Vec<(u32, u32, Vec<u8>, u32)>,
 }
 
 /// Walk the tree under `root`, a page of type 0x03 or 0x04. `visited` holds
@@ -231,12 +239,15 @@ pub(super) fn walk(pc: &mut Pages, visited: &mut BTreeSet<u32>, root: u32) -> Tr
         stopped: false,
         node_prev: BTreeMap::new(),
         node_chain_ok: true,
+        above: Vec::new(),
     };
     w.visit(root, None, 0);
     if w.node_prev.values().any(|&(_, next)| next != 0) {
         w.node_chain_ok = false;
     }
     w.tree.node_chain_ok = w.node_chain_ok && !w.stopped;
+    // No entry follows: nothing bounds them from above.
+    w.tree.stale_separators += w.above.len();
     if let Some(p) = &w.prev {
         if p.next != 0 {
             w.defect(
@@ -376,14 +387,17 @@ impl Walker<'_, '_> {
         for e in &ip.entries {
             let sub = self.visit(e.child, Some(child_level), depth + 1);
             match sub {
-                Last::Entry(key, ptr) if (key.as_slice(), ptr) != e.order() => self.defect(
+                Last::Entry(key, ptr) if e.order() < (key.as_slice(), ptr) => self.defect(
                     FindingKind::IndexNodeEntry,
                     page_no,
                     format!(
-                        "node entry for child {} differs from the last entry of that child",
+                        "node entry for child {} is below the last entry of that child",
                         e.child
                     ),
                 ),
+                Last::Entry(key, ptr) if e.order() > (key.as_slice(), ptr) => {
+                    self.above.push((page_no, e.child, e.key.clone(), e.ptr()));
+                }
                 Last::Empty => self.defect(
                     FindingKind::IndexNodeEntry,
                     page_no,
@@ -392,10 +406,6 @@ impl Walker<'_, '_> {
                 _ => {}
             }
         }
-        let own_last = ip
-            .entries
-            .last()
-            .map_or(Last::Empty, |e| Last::Entry(e.key.clone(), e.ptr()));
         if ip.tail == 0 {
             self.defect(
                 FindingKind::IndexChildPointer,
@@ -405,7 +415,12 @@ impl Walker<'_, '_> {
             return Last::Unknown;
         }
         match self.visit(ip.tail, Some(child_level), depth + 1) {
-            Last::Empty => own_last,
+            // An empty tail: the subtree ends with the last leaf entry met,
+            // not with the node's own last entry, which may be stale.
+            Last::Empty => match self.prev.as_ref().and_then(|p| p.last.clone()) {
+                Some((k, p)) if !ip.entries.is_empty() => Last::Entry(k, p),
+                _ => Last::Empty,
+            },
             other => other,
         }
     }
@@ -460,6 +475,21 @@ impl Walker<'_, '_> {
                             format!("leaf does not start above the end of leaf {}", p.page),
                         ));
                     }
+                }
+            }
+        }
+        if let Some(f) = first {
+            for (node, child, key, ptr) in std::mem::take(&mut self.above) {
+                if (key.as_slice(), ptr) >= f {
+                    self.defect(
+                        FindingKind::IndexNodeEntry,
+                        node,
+                        format!(
+                            "node entry for child {child} is not below the first entry after that child (leaf {page_no})"
+                        ),
+                    );
+                } else {
+                    self.tree.stale_separators += 1;
                 }
             }
         }
