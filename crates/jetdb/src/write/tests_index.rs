@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use super::btree::{self, Entry};
+use super::ibuild::{build_tree, pages_needed, IdxEntry};
 use super::keys::{self, KeyColumn, KeyType};
 use super::pages::Pages;
 use super::rows::{self, tests_rows::for_each_table};
@@ -2031,4 +2032,505 @@ fn checked_false_on_key_mismatch_and_on_wrong_count() {
     assert_all_errors_in(&rep, &[FindingKind::IndexCardinality]);
     assert!(has(&rep, E, FindingKind::IndexCardinality));
     assert!(!checked_of(&rep, &t, i));
+}
+
+// ---- B3: the page builder ----
+
+/// Whether `extra` would still fit the leaf `ip` after its last entry: the
+/// packing rule of E4, worked out again from the parsed page.
+fn leaf_takes(ip: &btree::IndexPage, extra: &Entry) -> bool {
+    let mut fulls: Vec<Vec<u8>> = ip.entries.iter().map(|e| full_bytes(e, false)).collect();
+    fulls.push(full_bytes(extra, false));
+    let shortest = ip
+        .entries
+        .iter()
+        .chain([extra])
+        .map(|e| e.key.len())
+        .min()
+        .unwrap_or(0);
+    let pc = common_prefix2(&fulls[0], fulls.last().unwrap()).min(shortest);
+    let size = fulls[0].len() + fulls[1..].iter().map(|f| f.len() - pc).sum::<usize>();
+    size <= PS - BODY
+}
+
+fn idx_entries(tree: &btree::Tree, pc: &mut Pages) -> Vec<IdxEntry> {
+    let mut out = Vec::new();
+    for &leaf in &tree.leaves {
+        let page = pc.get(leaf).expect("leaf");
+        for e in btree::parse_page(&page.bytes).entries {
+            out.push(IdxEntry {
+                key: e.key.clone(),
+                ptr: e.ptr(),
+            });
+        }
+    }
+    out
+}
+
+/// Counts of what the rebuilt trees were.
+#[derive(Default, Debug)]
+struct Rebuilt {
+    indexes: u64,
+    empty: u64,
+    entries: u64,
+    leaves: u64,
+    nodes: u64,
+    /// Trees with a root above level 1.
+    deep: u64,
+    /// Leaves of Access's trees, for the print.
+    access_leaves: u64,
+    /// Indexes the walk of Access's tree has defects in, left out.
+    skipped: u64,
+}
+
+/// Build `entries` onto fresh pages of `r` (a scratch scope, rolled back),
+/// walk the result and check it against everything the builder promises.
+/// Returns the failures.
+fn check_rebuilt(
+    r: &mut crate::file::PageReader,
+    entries: &[IdxEntry],
+    owner: u32,
+    count: &mut Rebuilt,
+) -> Vec<String> {
+    let mut bad = Vec::new();
+    r.begin();
+    let numbers: Vec<u32> = (0..pages_needed(entries))
+        .map(|_| r.append_page(vec![0; PS]).expect("append"))
+        .collect();
+    match build_tree(entries, owner, &numbers) {
+        Err(e) => bad.push(format!("build_tree: {e}")),
+        Ok(built) => {
+            if built.iter().map(|(n, _)| *n).ne(numbers.iter().copied()) {
+                bad.push("the pages are not in the order of the numbers".into());
+            }
+            for (n, b) in &built {
+                r.write_page(*n, b.clone()).expect("write");
+            }
+            let mut pc = Pages::new(r);
+            let tree = btree::walk(&mut pc, &mut BTreeSet::new(), numbers[0]);
+            for d in &tree.defects {
+                bad.push(format!("walk {:?} page {}: {}", d.kind, d.page, d.detail));
+            }
+            if !tree.node_chain_ok {
+                bad.push("a node level is not chained".into());
+            }
+            if idx_entries(&tree, &mut pc) != entries {
+                bad.push("the walk does not read the entries back".into());
+            }
+            if tree.pages != numbers.iter().copied().collect::<BTreeSet<_>>() {
+                bad.push("the walk does not reach exactly the pages given".into());
+            }
+            let img = Image {
+                root: numbers[0],
+                pages: tree
+                    .pages
+                    .iter()
+                    .map(|&p| (p, pc.get(p).expect("page").bytes.clone()))
+                    .collect(),
+            };
+            bad.extend(census_tree(&img, &mut Census::default()));
+            // Our own form: the prefix count is the bound itself, every page
+            // names the owner, and every node page holds an entry.
+            for (&page, bytes) in &img.pages {
+                let ip = btree::parse_page(bytes);
+                if u32_at(bytes, 4) != owner {
+                    bad.push(format!("page {page} has another owner"));
+                }
+                if let Some(bound) = pc_bound(&ip) {
+                    let pcount = usize::from(u16_at(bytes, 24));
+                    if pcount != bound {
+                        bad.push(format!("page {page}: pc {pcount}, the bound is {bound}"));
+                    }
+                } else if ip.node {
+                    bad.push(format!("node {page} holds no entry"));
+                }
+            }
+            // E4: a leaf that has a successor cannot take its first entry.
+            for w in tree.leaves.windows(2) {
+                let (a, b) = (&img.pages[&w[0]], &img.pages[&w[1]]);
+                let (ia, ib) = (btree::parse_page(a), btree::parse_page(b));
+                if leaf_takes(&ia, &ib.entries[0]) {
+                    bad.push(format!(
+                        "leaf {} has room for the first entry of {}",
+                        w[0], w[1]
+                    ));
+                }
+            }
+            count.indexes += 1;
+            count.entries += entries.len() as u64;
+            count.empty += u64::from(entries.is_empty());
+            count.leaves += tree.leaves.len() as u64;
+            count.nodes += (tree.pages.len() - tree.leaves.len()) as u64;
+            count.deep += u64::from(img.pages[&img.root][26] >= 2);
+        }
+    }
+    r.rollback();
+    bad
+}
+
+/// `n` entries of `key_len` bytes: a counter, then filler.
+fn synthetic(n: usize, key_len: usize) -> Vec<IdxEntry> {
+    (0..n)
+        .map(|i| {
+            let mut key = (i as u32).to_be_bytes().to_vec();
+            key.resize(key_len, 0xA5);
+            IdxEntry {
+                key,
+                ptr: (i as u32 + 1) << 8 | (i % 7) as u32,
+            }
+        })
+        .collect()
+}
+
+fn scratch() -> crate::file::PageReader {
+    reader(load(COMP))
+}
+
+#[test]
+fn rebuilt_tree_reproduces_access_entries() {
+    let mut cohorts: BTreeMap<String, Rebuilt> = BTreeMap::new();
+    let mut failures = Vec::new();
+    let mut cur: Option<(PathBuf, crate::file::PageReader, BTreeSet<u32>)> = None;
+    for_each_table(|version, t| {
+        if cur.as_ref().map(|c| &c.0) != Some(&t.path) {
+            let r = crate::file::PageReader::open(&t.path).expect("open");
+            cur = Some((t.path.clone(), r, BTreeSet::new()));
+        }
+        let (_, reader, visited) = cur.as_mut().unwrap();
+        let count = cohorts.entry(format!("{version:?}")).or_default();
+        for idx in &t.raw.real_idxs {
+            let (entries, owner, leaves) = {
+                let mut pc = Pages::new(reader);
+                if !matches!(pc.page_type(idx.root), Ok(3 | 4)) || visited.contains(&idx.root) {
+                    continue;
+                }
+                let tree = btree::walk(&mut pc, visited, idx.root);
+                if !tree.defects.is_empty() {
+                    count.skipped += 1;
+                    continue;
+                }
+                let owner = u32_at(&pc.get(idx.root).expect("root").bytes, 4);
+                (idx_entries(&tree, &mut pc), owner, tree.leaves.len() as u64)
+            };
+            count.access_leaves += leaves;
+            for f in check_rebuilt(reader, &entries, owner, count) {
+                failures.push(format!("{} {} root {}: {f}", t.file, t.def.name, idx.root));
+            }
+        }
+    });
+    let mut total = Rebuilt::default();
+    for (name, c) in &cohorts {
+        println!("{name:6} {c:?}");
+        total.indexes += c.indexes;
+        total.entries += c.entries;
+        total.deep += c.deep;
+        total.leaves += c.leaves;
+        total.nodes += c.nodes;
+        total.skipped += c.skipped;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures, first 20: {:#?}",
+        failures.len(),
+        &failures[..failures.len().min(20)]
+    );
+    assert_eq!(
+        total.skipped, 0,
+        "an index of the corpus does not walk clean"
+    );
+    for (name, floor) in [("Jet4", 400), ("Ace12", 200), ("Ace14", 200)] {
+        let n = cohorts.get(name).map_or(0, |c| c.indexes);
+        assert!(n >= floor, "{name}: {n} indexes, floor {floor}");
+    }
+    assert!(
+        total.leaves > 4000 && total.nodes > 50 && total.deep >= 5 && total.entries > 100_000,
+        "{total:?}"
+    );
+}
+
+#[test]
+fn build_empty_index_is_empty_root_leaf() {
+    let built = build_tree(&[], 9, &[40]).expect("build");
+    assert_eq!(built.len(), 1);
+    let (n, page) = &built[0];
+    assert_eq!(*n, 40);
+    assert_eq!(page.len(), PS);
+    assert_eq!(page[0], btree::TYPE_LEAF);
+    assert_eq!(page[1], 1);
+    assert_eq!(u16_at(page, 2), 3616);
+    assert_eq!(u32_at(page, 4), 9);
+    assert!(page[8..].iter().all(|&b| b == 0), "the rest is zero");
+    assert_eq!(pages_needed(&[]), 1);
+    let mut r = scratch();
+    assert_eq!(
+        check_rebuilt(&mut r, &[], 9, &mut Rebuilt::default()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn build_single_leaf_has_no_chain() {
+    let entries = synthetic(5, 9);
+    assert_eq!(pages_needed(&entries), 1);
+    let built = build_tree(&entries, 3, &[77]).expect("build");
+    assert_eq!(built.len(), 1);
+    let (n, page) = &built[0];
+    assert_eq!(*n, 77);
+    let ip = btree::parse_page(page);
+    assert!(!ip.node && ip.level == 0);
+    assert_eq!((ip.prev, ip.next, ip.tail), (0, 0, 0));
+    assert!(ip.defects.is_empty(), "{:?}", ip.defects);
+    // 9-byte keys share 3 bytes of the counter: 13 + 4 * (13 - 3) bytes.
+    assert_eq!(u16_at(page, 24), 3);
+    assert_eq!(u16_at(page, 2) as usize, PS - BODY - (13 + 4 * 10));
+    let got: Vec<_> = ip
+        .entries
+        .iter()
+        .map(|e| (e.key.clone(), e.ptr()))
+        .collect();
+    let want: Vec<_> = entries.iter().map(|e| (e.key.clone(), e.ptr)).collect();
+    assert_eq!(got, want);
+    let mut r = scratch();
+    assert_eq!(
+        check_rebuilt(&mut r, &entries, 3, &mut Rebuilt::default()),
+        Vec::<String>::new()
+    );
+}
+
+/// The last entry under `page`, found through the tails.
+fn subtree_last(img: &Image, page: u32) -> (Vec<u8>, u32) {
+    let ip = btree::parse_page(&img.pages[&page]);
+    if ip.node {
+        subtree_last(img, ip.tail)
+    } else {
+        let e = ip.entries.last().expect("a leaf with entries");
+        (e.key.clone(), e.ptr())
+    }
+}
+
+#[test]
+fn build_three_levels_from_synthetic_entries() {
+    let entries = synthetic(3000, 200);
+    let n = pages_needed(&entries);
+    let mut r = scratch();
+    r.begin();
+    let numbers: Vec<u32> = (0..n)
+        .map(|_| r.append_page(vec![0; PS]).unwrap())
+        .collect();
+    let built = build_tree(&entries, 5, &numbers).expect("build");
+    let img = Image {
+        root: numbers[0],
+        pages: built.into_iter().collect(),
+    };
+    r.rollback();
+    let lv = levels(&img).expect("levels");
+    assert_eq!(lv.len(), 3, "a root over two node levels");
+    assert!(lv[1].len() >= 2, "level 1 is chained");
+    let root = btree::parse_page(&img.pages[&img.root]);
+    assert_eq!(root.level, 2);
+    assert!(!root.entries.is_empty());
+    for e in &root.entries {
+        let (key, ptr) = subtree_last(&img, e.child);
+        assert_eq!((&e.key, e.ptr()), (&key, ptr), "child {}", e.child);
+        // The child's own last entry is another one: the subtree's last
+        // entry sits under its tail.
+        let child = btree::parse_page(&img.pages[&e.child]);
+        let own = child.entries.last().unwrap();
+        assert_ne!((&own.key, own.ptr()), (&key, ptr));
+    }
+    let mut r = scratch();
+    let bad = check_rebuilt(&mut r, &entries, 5, &mut Rebuilt::default());
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn build_rebalances_last_node_page() {
+    // Entries with a fixed shape: a node page holds `cap` children. One leaf
+    // more than that would be a last node page with a tail and no entry.
+    let key_len = 200;
+    let big = synthetic(3000, key_len);
+    let mut r = scratch();
+    r.begin();
+    let numbers: Vec<u32> = (0..pages_needed(&big))
+        .map(|_| r.append_page(vec![0; PS]).unwrap())
+        .collect();
+    let img = Image {
+        root: numbers[0],
+        pages: build_tree(&big, 1, &numbers).unwrap().into_iter().collect(),
+    };
+    r.rollback();
+    let lv = levels(&img).unwrap();
+    let first = btree::parse_page(&img.pages[&lv[1][0]]);
+    let cap = first.entries.len() + 1;
+    assert!(cap > 3, "{cap}");
+    let leaves_of = |n: usize| {
+        let e = synthetic(n, key_len);
+        let numbers: Vec<u32> = (100..100 + pages_needed(&e) as u32).collect();
+        build_tree(&e, 1, &numbers)
+            .unwrap()
+            .iter()
+            .filter(|(_, b)| b[0] == btree::TYPE_LEAF)
+            .count()
+    };
+    let n = (1..3000)
+        .find(|&n| leaves_of(n) == cap + 1)
+        .expect("a size with one leaf more than a node page covers");
+    let e = synthetic(n, key_len);
+    let numbers: Vec<u32> = (100..100 + pages_needed(&e) as u32).collect();
+    let pages: BTreeMap<u32, Vec<u8>> = build_tree(&e, 1, &numbers).unwrap().into_iter().collect();
+    let nodes: Vec<_> = pages
+        .iter()
+        .filter(|(_, b)| b[0] == btree::TYPE_NODE && b[26] == 1)
+        .map(|(&p, b)| (p, btree::parse_page(b)))
+        .collect();
+    assert_eq!(nodes.len(), 2, "two level-1 pages");
+    let counts: Vec<usize> = nodes.iter().map(|(_, ip)| ip.entries.len()).collect();
+    assert_eq!(
+        counts,
+        [cap - 2, 1],
+        "the last page took a child of the one before"
+    );
+    for (page, ip) in pages.iter().map(|(&p, b)| (p, btree::parse_page(b))) {
+        assert!(
+            !ip.node || !ip.entries.is_empty(),
+            "node {page} has no entry"
+        );
+    }
+    let mut r = scratch();
+    let bad = check_rebuilt(&mut r, &e, 1, &mut Rebuilt::default());
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn pages_needed_matches_build() {
+    let all = synthetic(20_000, 8);
+    let wide = synthetic(20_000, 40);
+    let check = |entries: &[IdxEntry], n: usize| {
+        let need = pages_needed(&entries[..n]);
+        let numbers: Vec<u32> = (1000..1000 + need as u32).collect();
+        let built = build_tree(&entries[..n], 1, &numbers).expect("build");
+        assert_eq!(built.len(), need, "{n} entries");
+        need
+    };
+    for entries in [&all, &wide] {
+        // Every size of the first levels.
+        for n in 0..=1500 {
+            check(entries, n);
+        }
+        // Then the page boundaries: where the count changes between grid
+        // points is found by bisection, and both sides are built.
+        let step = 250;
+        let mut lo = 1500;
+        let mut need_lo = pages_needed(&entries[..lo]);
+        let mut boundaries = 0;
+        for hi in (lo + step..=20_000).step_by(step) {
+            let need_hi = pages_needed(&entries[..hi]);
+            if need_hi != need_lo {
+                let (mut a, mut b) = (lo, hi);
+                while b - a > 1 {
+                    let m = (a + b) / 2;
+                    if pages_needed(&entries[..m]) == need_lo {
+                        a = m;
+                    } else {
+                        b = m;
+                    }
+                }
+                for n in [a, b, b + 1] {
+                    check(entries, n);
+                }
+                boundaries += 1;
+            }
+            check(entries, hi);
+            lo = hi;
+            need_lo = need_hi;
+        }
+        println!("{boundaries} grid steps with a page boundary");
+        assert!(boundaries > 20);
+    }
+    check(&all, 20_000);
+}
+
+#[test]
+fn build_refuses_entry_longer_than_page() {
+    // A leaf entry of 3616 bytes fills an empty page; one byte more is refused.
+    let fits = vec![IdxEntry {
+        key: vec![7; 3612],
+        ptr: 1 << 8,
+    }];
+    assert_eq!(pages_needed(&fits), 1);
+    let built = build_tree(&fits, 1, &[5]).expect("a full page");
+    assert_eq!(u16_at(&built[0].1, 2), 0);
+    let long = vec![IdxEntry {
+        key: vec![7; 3613],
+        ptr: 1 << 8,
+    }];
+    assert_eq!(pages_needed(&long), 0);
+    assert!(build_tree(&long, 1, &[5]).is_err());
+    // Three leaves of one 1900-byte entry each: a node entry (1908 bytes)
+    // leaves no room for a second, so the last node page could not be given
+    // an entry by taking a child of the one before.
+    let three = synthetic(3, 1900);
+    assert_eq!(pages_needed(&three), 0);
+    assert!(build_tree(&three, 1, &[1, 2, 3, 4, 5]).is_err());
+    // The other refusals of the contract.
+    let two = synthetic(2, 8);
+    assert!(
+        build_tree(&two, 1, &[1, 2]).is_err(),
+        "page numbers do not match"
+    );
+    let mut swapped = two.clone();
+    swapped.reverse();
+    assert!(build_tree(&swapped, 1, &[1]).is_err(), "unsorted entries");
+}
+
+#[test]
+fn ignore_nulls_all_null_entry_is_error() {
+    // A tree built for an index that ignores nulls: it holds the entry of a
+    // row whose key columns are all null, and lacks the entry of a non-null
+    // row. The count rule is met (n - 1 entries + 1 all-null row), only the
+    // entry rule sees it. The index and rows are those of the corpus file
+    // `testIndexPropertiesV2000`; their text keys are not encodable, but the
+    // entry rule needs no key, and the builder takes the keys as they stand.
+    let b = load(IGNORE_NULLS);
+    let mut tried = 0;
+    for f in ignoring_indexes(&b) {
+        let mut r = reader(b.clone());
+        let mut pc = Pages::new(&mut r);
+        let tree = btree::walk(&mut pc, &mut BTreeSet::new(), f.idx.root);
+        let mut entries = idx_entries(&tree, &mut pc);
+        if entries.len() < 2 || f.leaves != [f.idx.root] {
+            continue;
+        }
+        tried += 1;
+        // The clean file has no cardinality error.
+        assert!(!run_all(&b)
+            .findings
+            .iter()
+            .any(|x| x.kind == FindingKind::IndexCardinality));
+        let mut c = b.clone();
+        for &(col, _) in &f.idx.cols {
+            null_out(&mut c, entries[0].ptr, col);
+        }
+        entries.pop();
+        let built = build_tree(&entries, f.tdef, &[f.idx.root]).expect("build");
+        let at = f.idx.root as usize * PS;
+        c[at..at + PS].copy_from_slice(&built[0].1);
+        let rep = run_all(&c);
+        let errors: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|x| x.severity == E && x.kind == FindingKind::IndexCardinality)
+            .collect();
+        assert!(
+            errors.iter().any(|x| x.detail.contains("all null")),
+            "{:#?}",
+            rep.findings
+        );
+        // Only the entry rule: the count rule is satisfied.
+        assert!(
+            errors.iter().all(|x| x.detail.contains("all null")),
+            "{errors:#?}"
+        );
+    }
+    assert!(tried > 0, "no index of {IGNORE_NULLS} to build the case on");
 }

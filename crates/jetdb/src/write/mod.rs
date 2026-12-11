@@ -7,6 +7,7 @@ mod caps;
 mod edit;
 mod encode;
 mod fsck;
+mod ibuild;
 mod keys;
 mod lval;
 mod pages;
