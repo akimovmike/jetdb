@@ -386,10 +386,12 @@ Available dialects: [`ddl::Sqlite`], [`ddl::Postgres`], [`ddl::Mysql`], [`ddl::A
 
 With the `write` feature (`jetdb = { version = "...", features = ["write"] }`), `jetdb::write::WriteSession` edits a copy of a Jet4, ACE12 or ACE14 database in memory and saves it to a new file. The input file is never modified. `save` and `save_to` run the strict checker `jetdb::write::fsck` on the bytes they are about to write, and refuse with `WriteError::Refused` when the edit left a problem the input did not have.
 
-- `insert` and `delete`: tables with no index at all (no primary key, no index, no relationship).
-- `update`: columns that are in no index, on any table. A row that grows past its place moves; its `RowId` stays the same, so the index entries still find it.
+- `insert`, `delete` and updates of key columns: tables whose every index is keyed by Byte, Integer, Long, Currency, Single, Double, Date/Time, Yes/No or GUID columns, that are in no enforced relationship and have no foreign-key index. Text-keyed indexes are still refused (planned). The indexes are rebuilt on save.
+- `update` of columns that are in no index: any table. A row that grows past its place moves; its `RowId` stays the same, so the index entries still find it.
+- Long AutoNumber: leave the column out of an insert and the next number (the counter + 1) is assigned. GUID and defaulted AutoNumbers, and an explicit value for an AutoNumber column, are refused. A Random AutoNumber cannot be told apart in the file; an insert is refused when the column holds a value above the counter.
+- `WriteError::KeyViolation` (nothing is staged): a duplicate key in a unique index or a primary key, or a NULL in a primary-key or required-index column. As in Access, keys with a NULL column may repeat in a unique index.
 - `rows` lists the live rows with their `RowId`, edits made so far included. `parse_value` reads a value from the text `jetdb export` prints, and `value_text` gives that text.
-- Refused with `WriteError::Unsupported`, before anything changes: linked tables, data macros, validation rules, AutoNumber, calculated, complex, append-only, replication and hyperlink columns, a required or defaulted column left out of an insert, and values that do not fit their column. A failed call leaves the session as it was.
+- Refused with `WriteError::Unsupported`, before anything changes: linked tables, data macros, validation rules, tables with a text-keyed index, an enforced relationship or a foreign-key index, the AutoNumbers above, calculated, complex, append-only, replication and hyperlink columns, a required or defaulted column left out of an insert, and values that do not fit their column. A failed call leaves the session as it was.
 - A table on which the input already has a checker finding that is not about one index (a row count that does not match its rows, a page it owns that nothing uses) is refused for every operation. An edit can also be refused at save time, with `WriteError::Refused`, when it rewrites a usage-map page shared with another table that has such a finding; `save_to(&mut std::io::sink())` runs every check without writing. `open` refuses encrypted and Jet3 (Access 97) files.
 
 ```rust,no_run
@@ -482,6 +484,6 @@ A Jet3 (Access 97) file stores text in the code page of the database, such as 12
 
 # Limitations
 
-- Read-only without the `write` feature; with it, inserts and deletes on tables with no index and updates of columns in no index (see [Writing Rows](#writing-rows-feature-write))
+- Read-only without the `write` feature; with it, inserts, deletes and key updates on tables whose indexes are all numeric, date, Yes/No or GUID keyed, and updates of columns in no index (see [Writing Rows](#writing-rows-feature-write))
 - No index-based lookups (full table scan only)
 - Password-protected .accdb files require [`PageReader::open_with_password`] (Agile Encryption, RC4 CryptoAPI, Standard/NonStandard AES)

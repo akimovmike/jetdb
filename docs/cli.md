@@ -780,10 +780,12 @@ Writes the edited database to a new file; the input file is never modified. Befo
 
 What can be edited (Jet4, ACE12 and ACE14 files):
 
-- `insert` and `delete`: tables with no index at all (no primary key, no index, no relationship).
-- `update`: columns that are in no index, on any table. A row that no longer fits where it is moves to a new place, and the index entries still find it.
+- `insert`, `delete` and updates of key columns: tables whose every index is keyed by Byte, Integer, Long, Currency, Single, Double, Date/Time, Yes/No or GUID columns, that are in no enforced relationship and have no foreign-key index. Text-keyed indexes (Text, Memo, Decimal, Binary) are still refused; support is planned. The indexes are rebuilt on save.
+- `update` of columns that are in no index: any table. A row that no longer fits where it is moves to a new place, and the index entries still find it.
+- Long AutoNumber: leave the column out of `insert` and jetdb assigns the next number (the counter + 1). GUID and defaulted AutoNumbers, and an explicit value for an AutoNumber column, are refused. A Random AutoNumber cannot be told apart in the file; an insert is refused when the column holds a value above the counter.
+- Keys: a duplicate key in a unique index or a primary key, or a NULL in a primary-key or required-index column, is refused with exit 1 and nothing is written. As in Access, keys with a NULL column may repeat in a unique index.
 
-Refused, with a message naming the table and the reason: encrypted files (`--password` has no use here), Jet3 files, system and hidden tables, linked tables, tables with data macros or a validation rule, AutoNumber, calculated, complex (multiple values, attachments), append-only and replication columns, a value for a hyperlink column, and on insert a column with a default value or a required column left out. Nothing is written when a refusal happens.
+Refused, with a message naming the table and the reason: encrypted files (`--password` has no use here), Jet3 files, system and hidden tables, linked tables, tables with data macros or a validation rule, tables with a text-keyed index, an enforced relationship or a foreign-key index, an AutoNumber of the kinds above, calculated, complex (multiple values, attachments), append-only and replication columns, a value for a hyperlink column, and on insert a column with a default value or a required column left out. Nothing is written when a refusal happens.
 
 #### Options
 
@@ -804,7 +806,7 @@ Values are given in the text form of `export`: numbers with `.` as the decimal p
 #### Exit codes
 
 - 0 — Done (or would be done, with `--dry-run`)
-- 1 — Refused: no `--set` or `--where`, unknown table or column, refused table or column, bad value, wrong match count, `OUT` exists, or the save checks failed
+- 1 — Refused: no `--set` or `--where`, unknown table or column, refused table or column, bad value, wrong match count, a key violation, `OUT` exists, or the save checks failed
 - 2 — Usage error (an argument with no `=`, `--expect 0`)
 
 #### Output examples

@@ -780,3 +780,261 @@ fn edit_unknown_and_duplicate_column() {
         assert!(!out.exists());
     });
 }
+
+const KEYED_FIXTURES: [&str; 2] = ["p3-jet4.mdb", "p3-ace14.accdb"];
+
+/// Like `each_fixture!`, over the P3 fixtures (keyed tables).
+macro_rules! each_keyed_fixture {
+    ($test:expr, |$src:ident, $dir:ident| $body:block) => {
+        for name in KEYED_FIXTURES {
+            let Some($src) = fixture(name) else {
+                eprintln!("SKIP: write fixture not found: {name}");
+                continue;
+            };
+            let $dir = scratch($test, name);
+            $body
+        }
+    };
+}
+
+#[test]
+fn edit_insert_into_autonumber_table_omits_id() {
+    each_keyed_fixture!("autonumber", |src, dir| {
+        let (header, before) = table_rows(&src, "k_auto");
+        let id = column(&header, "id");
+        let counter = before
+            .iter()
+            .map(|r| r[id].parse::<i64>().unwrap())
+            .max()
+            .unwrap();
+        // `si` is in a Required index, `m` in a unique one: both are given.
+        let out = dir.join("out.mdb");
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "insert", "-t", "k_auto", "--set", "n=500", "--set", "m=99.5", "--set", "si=7",
+            ],
+        );
+        let stdout = ok(&o);
+        assert!(stdout.starts_with("inserted 1 row"), "{stdout}");
+        let (_, rows) = table_rows(&out, "k_auto");
+        assert_eq!(rows.len(), before.len() + 1);
+        assert_eq!(&rows[..before.len()], &before[..], "old rows are unchanged");
+        let new = rows.last().unwrap();
+        assert_eq!(new[id], (counter + 1).to_string());
+        assert_eq!(new[column(&header, "n")], "500");
+        assert_eq!(new[column(&header, "m")], "99.5000");
+
+        // The counter moved: a second insert, on the output, gets the next number.
+        let out2 = dir.join("out2.mdb");
+        ok(&edit(
+            &out,
+            &out2,
+            &[
+                "insert", "-t", "k_auto", "--set", "n=501", "--set", "m=100.5", "--set", "si=8",
+            ],
+        ));
+        let (_, rows) = table_rows(&out2, "k_auto");
+        assert_eq!(rows.last().unwrap()[id], (counter + 2).to_string());
+
+        // A value for the AutoNumber column is refused, nothing written.
+        let out3 = dir.join("out3.mdb");
+        let o = edit(
+            &src,
+            &out3,
+            &[
+                "insert", "-t", "k_auto", "--set", "id=900", "--set", "m=98.5", "--set", "si=7",
+            ],
+        );
+        let err = failed(&o, 1);
+        assert!(err.contains("AutoNumber"), "{err}");
+        assert!(!out3.exists());
+    });
+}
+
+#[test]
+fn edit_duplicate_key_exits_1_writes_nothing() {
+    each_keyed_fixture!("duplicate", |src, dir| {
+        let out = dir.join("out.mdb");
+        // A unique index: m = 2.5 is held by row 2.
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "insert", "-t", "k_auto", "--set", "n=500", "--set", "m=2.5", "--set", "si=7",
+            ],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.starts_with("jetdb: ")
+                && err.contains("key violation")
+                && err.contains("ix_m")
+                && err.contains("k_auto"),
+            "{err}"
+        );
+        // A primary key.
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "insert",
+                "-t",
+                "k_guid",
+                "--set",
+                "g={00001EEF-1234-4321-8000-000000002501}",
+                "--set",
+                "v=99",
+            ],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.contains("key violation") && err.contains("pk_guid"),
+            "{err}"
+        );
+        // A NULL in a Required index column.
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "insert", "-t", "k_auto", "--set", "n=500", "--set", "m=99.5",
+            ],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.contains("key violation") && err.contains("ix_si") && err.contains("NULL"),
+            "{err}"
+        );
+        // An update into a duplicate.
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "update", "-t", "k_auto", "--where", "id=3", "--set", "m=2.5",
+            ],
+        );
+        assert!(failed(&o, 1).contains("ix_m"));
+        assert!(!out.exists(), "no output file");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "no temporary file left"
+        );
+    });
+}
+
+#[test]
+fn edit_delete_on_keyed_table() {
+    each_keyed_fixture!("keyed_delete", |src, dir| {
+        let (header, before) = table_rows(&src, "k_auto");
+        let id = column(&header, "id");
+        let out = dir.join("out.mdb");
+        let o = edit(&src, &out, &["delete", "-t", "k_auto", "--where", "id=7"]);
+        let stdout = ok(&o);
+        assert!(stdout.starts_with("deleted 1 row"), "{stdout}");
+        let (_, rows) = table_rows(&out, "k_auto");
+        assert_eq!(rows.len(), before.len() - 1);
+        assert!(rows.iter().all(|r| r[id] != "7"));
+        let kept: Vec<&Vec<String>> = before.iter().filter(|r| r[id] != "7").collect();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), kept);
+
+        // The output is a database jetdb reads and edits again; the index
+        // keys of the deleted row are free.
+        let out2 = dir.join("out2.mdb");
+        let m7 = &before.iter().find(|r| r[id] == "7").unwrap()[column(&header, "m")];
+        ok(&edit(
+            &out,
+            &out2,
+            &[
+                "insert",
+                "-t",
+                "k_auto",
+                "--set",
+                &format!("m={m7}"),
+                "--set",
+                "si=7",
+            ],
+        ));
+        let (_, rows) = table_rows(&out2, "k_auto");
+        assert_eq!(rows.len(), before.len());
+        let o = run(&["schema", s(&out2)]);
+        assert!(ok(&o).contains("pk_auto"));
+    });
+}
+
+#[test]
+fn edit_update_key_column() {
+    each_keyed_fixture!("key_update", |src, dir| {
+        let (header, before) = table_rows(&src, "k_auto");
+        let id = column(&header, "id");
+        let m = column(&header, "m");
+        // `m` is in the unique index ix_m.
+        let out = dir.join("out.mdb");
+        let o = edit(
+            &src,
+            &out,
+            &[
+                "update", "-t", "k_auto", "--where", "id=3", "--set", "m=77.5",
+            ],
+        );
+        let stdout = ok(&o);
+        assert!(stdout.starts_with("updated 1 row"), "{stdout}");
+        let (_, rows) = table_rows(&out, "k_auto");
+        assert_eq!(rows.len(), before.len());
+        for (b, a) in before.iter().zip(&rows) {
+            if b[id] == "3" {
+                assert_eq!(a[m], "77.5000");
+                for c in 0..header.len() {
+                    if c != m {
+                        assert_eq!(a[c], b[c], "column {}", header[c]);
+                    }
+                }
+            } else {
+                assert_eq!(a, b);
+            }
+        }
+        // The new key is held: a second row cannot take it.
+        let out2 = dir.join("out2.mdb");
+        let o = edit(
+            &out,
+            &out2,
+            &[
+                "update", "-t", "k_auto", "--where", "id=4", "--set", "m=77.5",
+            ],
+        );
+        assert!(failed(&o, 1).contains("ix_m"));
+        // The old key is free.
+        ok(&edit(
+            &out,
+            &out2,
+            &[
+                "update", "-t", "k_auto", "--where", "id=4", "--set", "m=3.75",
+            ],
+        ));
+    });
+}
+
+#[test]
+fn edit_text_keyed_table_still_refuses_insert() {
+    each_fixture!("text_keyed", |src, dir| {
+        let out = dir.join("out.mdb");
+        let o = edit(
+            &src,
+            &out,
+            &["insert", "-t", "p2_textkey", "--set", "code=ZZZ"],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.starts_with("jetdb: ") && err.contains("p2_textkey") && err.contains("index"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let o = edit(
+            &src,
+            &out,
+            &["delete", "-t", "p2_textkey", "--where", "code=K001"],
+        );
+        assert!(failed(&o, 1).contains("index"));
+        assert!(!out.exists());
+    });
+}
