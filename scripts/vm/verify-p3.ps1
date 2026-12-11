@@ -9,21 +9,24 @@
 #   4. AUTONEXT: AddNew on an AutoNumber table gets the id the .tsv expects (the
 #      probe row is deleted again),
 #   5. MUTATE: 500 inserts with random valid keys and 200 deletes in k_auto and
-#      k_wide through Access, then each index of both is scanned and compared with
-#      a copy of the table sorted in PowerShell (ORDER_MUT),
-#   6. copies the mutated file to <Dir>\mutated\ (for fsck on the Mac), compacts,
+#      k_wide through Access, then each index of both is scanned (Access reading our
+#      trees with its own changes in them); ORDER_MUT, after Compact, compares those
+#      scans with the scans of the indexes Access rebuilt (same keys in the same
+#      order, same ids per run of equal keys),
+#   6. copies the mutated file to <Dir>\mutated\ (for fsck on the Mac), compacts
+#      (the compacted copy goes to <Dir>\compacted\),
 #      and checks the lines again (CHECK_COMPACT, ORDER and SEEK again; ties are
 #      compared as sets because Compact changes the row pointers; rows the
 #      mutation deleted are skipped; rows it added are ignored in the scans).
 # Run from the Mac:
 #   scripts/vm/vmrun.sh scripts/vm/verify-p3.ps1 -Dir 'Z:\...\vm-p3'
 # Output per file: FILE, SHA256_IN, SHA256_MATCH, CHECK n/m, ORDER n/m, SEEK n/m,
-# AUTONEXT, MUTATE, ORDER_MUT, SHA256_MUTATED, COMPACT, CHECK_COMPACT n/m,
-# ORDER_COMPACT n/m, SEEK_COMPACT n/m, RESULT PASS|FAIL, MISMATCH lines.
+# AUTONEXT, MUTATE, SHA256_MUTATED, COMPACT, CHECK_COMPACT n/m, ORDER_COMPACT n/m,
+# SEEK_COMPACT n/m, ORDER_MUT, SHA256_COMPACTED, RESULT PASS|FAIL, MISMATCH lines.
 # <Dir>\progress.log gets one line per file per phase (prlctl shows output only
 # at exit). Exit code 1 if any file FAILs. The .tsv format is documented by the
 # test. This file is ASCII: PowerShell 5.1 reads a BOM-less script in the ANSI code page.
-param([Parameter(Mandatory)] [string] $Dir)
+param([Parameter(Mandatory)] [string] $Dir, [string] $Only = '')   # -Only: one file name
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $work = 'C:\jetdb-vm\p3verify'
@@ -32,6 +35,8 @@ New-Item -ItemType Directory $work -Force | Out-Null
 $progress = Join-Path $Dir 'progress.log'
 function Log([string] $m) { Add-Content $progress "$(Get-Date -Format 'HH:mm:ss') $m" }
 Log 'start'
+# prlctl returns output only at exit: keep a copy in -Dir in case the host side dies.
+Start-Transcript -Path (Join-Path $Dir 'transcript.log') -Force | Out-Null
 $rnd = New-Object System.Random
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -96,9 +101,18 @@ function KeyValue([string] $part, [bool] $bare) {
     'Byte' { return [byte]::Parse($t, $inv) }
     'Int' { return [int16]::Parse($t, $inv) }
     'Long' { return [int]::Parse($t, $inv) }
-    'Single' { return [single]::Parse($t.TrimStart('~'), $inv) }
-    'Double' { return [double]::Parse($t.TrimStart('~'), $inv) }
-    'Currency' { return [decimal]::Parse($t, $inv) }
+    # .NET Framework parses "-0" as +0, and -0.0 has its own index key: Seek(+0) misses it.
+    'Single' { if ($t.TrimStart('~') -eq '-0') { return [BitConverter]::ToSingle([BitConverter]::GetBytes([int]::MinValue), 0) }; return [single]::Parse($t.TrimStart('~'), $inv) }
+    'Double' { if ($t.TrimStart('~') -eq '-0') { return [BitConverter]::Int64BitsToDouble([long]::MinValue) }; return [double]::Parse($t.TrimStart('~'), $inv) }
+    # Seek given a decimal or a CurrencyWrapper lands on the wrong row (probe 2026-12-11); a double works.
+    # The Currency extremes do not fit as doubles: seek the nearest in-range value with <= / >=
+    # (the id of the row found is still checked).
+    'Currency' {
+      $d = [decimal]::Parse($t, $inv)
+      if ($d -lt [decimal]-922337203685477) { $script:seekOp = '<='; return [double]-922337203685477 }
+      if ($d -gt [decimal]922337203685477) { $script:seekOp = '>='; return [double]922337203685477 }
+      return [double]$d
+    }
     'Date' { return [DateTime]::ParseExact($t, [string[]]@('yyyy-MM-dd', 'yyyy-MM-dd HH:mm:ss'), $inv, 'None') }
     'Guid' { if ($bare) { return $t } else { return ('{guid ' + $t + '}') } }
     default { throw "key of type $type" }
@@ -210,14 +224,17 @@ function RunChecks($db, $lines, $gone, $delta, [bool] $exact) {
           foreach ($alt in 0, 1) {                                          # a GUID key: '{guid {..}}', else '{..}'
             if ($alt -eq 1 -and -not $exp.Contains('Guid:')) { break }
             try {
-              $sargs = @('=') + @($exp.Split('|') | ForEach-Object { KeyValue $_ ($alt -eq 1) })
+              $script:seekOp = '='
+              $parts = @($exp.Split('|') | ForEach-Object { KeyValue $_ ($alt -eq 1) })
+              $sargs = @($script:seekOp) + $parts
               [void][System.__ComObject].InvokeMember('Seek', [Reflection.BindingFlags]::InvokeMethod, $null, $rs, $sargs)
               if (-not $rs.NoMatch) { $found = $true; break }
             } catch { if ($alt -eq 1 -or -not $exp.Contains('Guid:')) { throw } }
           }
           $want = -not $gone.ContainsKey("$table|$key")
-          if (-not $found) { $got = 'NOMATCH' }
-          else { $got = 'FOUND ' + (RenderField $rs.Fields.Item($keycol) $type) }
+          if ($found) { $got = 'FOUND ' + (RenderField $rs.Fields.Item($keycol) $type) }
+          # A '<=' / '>=' seek lands on the nearest other key once the row is gone.
+          if (-not $found -or ($script:seekOp -ne '=' -and $got -ne "FOUND $key")) { $got = 'NOMATCH' }
           $exp = if ($want) { "FOUND $key" } else { 'NOMATCH' }
         }
         default { $got = 'UNKNOWN KIND' }
@@ -306,54 +323,61 @@ function Mutate($db, [string] $table, [string] $idcol, [int] $ins, [int] $del, $
   $r
 }
 
-# Each index of $table as the index-order scan lists it, against a copy of the table sorted in
-# PowerShell (nulls first ascending, last descending; ties as sets). Returns problem texts.
-function OrderDerived($db, [string] $table, [string] $idcol) {
-  $problems = New-Object System.Collections.ArrayList
+# Every index of $table scanned in index order through Access: name -> list of "key<TAB>id",
+# the key being the index columns rendered and joined with '|'.
+function IndexScans($db, [string] $table, [string] $idcol) {
+  $res = @{}
   $td = $db.TableDefs.Item($table)
-  $names = @(foreach ($f in $td.Fields) { $f.Name })
-  $rs = $db.OpenRecordset("SELECT * FROM [$table]", 4)
-  $rows = New-Object System.Collections.ArrayList
-  while (-not $rs.EOF) {
-    $v = New-Object object[] $names.Count
-    for ($j = 0; $j -lt $names.Count; $j++) {
-      $x = $rs.Fields.Item($j).Value
-      if ($x -is [DBNull]) { $x = $null }
-      $v[$j] = $x
-    }
-    [void]$rows.Add([pscustomobject]@{ Id = [string]$v[[Array]::IndexOf($names, $idcol)]; V = $v })
-    $rs.MoveNext()
-  }
-  CloseRs $rs
-  $idtype = if ($td.Fields.Item($idcol).Type -eq 15) { 'Guid' } else { 'Long' }
+  $tname = @{ 1 = 'Bool'; 2 = 'Byte'; 3 = 'Int'; 4 = 'Long'; 5 = 'Currency'; 6 = 'Single'; 7 = 'Double'; 8 = 'Date'; 15 = 'Guid' }
+  $idtype = $tname[[int]$td.Fields.Item($idcol).Type]
   foreach ($ix in $td.Indexes) {
     if ($ix.Foreign) { continue }
-    $cols = @(foreach ($f in $ix.Fields) { @{ pos = [Array]::IndexOf($names, $f.Name); desc = [bool]($f.Attributes -band 1) } })
-    $set = $rows
-    if ($ix.IgnoreNulls) { $set = @($rows | Where-Object { $r = $_; @($cols | Where-Object { $null -ne $r.V[$_.pos] }).Count -gt 0 }) }
-    $props = @(foreach ($c in $cols) { @{ Expression = [scriptblock]::Create('$_.V[' + $c.pos + ']'); Descending = $c.desc } })
-    $sorted = @($set | Sort-Object -Property $props)
-    $groups = @()
-    $cur = $null; $prev = $null
-    foreach ($r in $sorted) {
-      $tie = $false
-      if ($null -ne $prev) {
-        $tie = $true
-        foreach ($c in $cols) { if ($prev.V[$c.pos] -ne $r.V[$c.pos] -or ($null -eq $prev.V[$c.pos]) -ne ($null -eq $r.V[$c.pos])) { $tie = $false; break } }
-      }
-      if (-not $tie) { $cur = New-Object System.Collections.ArrayList; $groups += , $cur }
-      [void]$cur.Add($r.Id)
-      $prev = $r
-    }
+    $cols = @(foreach ($f in $ix.Fields) { @{ name = $f.Name; type = $tname[[int]$td.Fields.Item($f.Name).Type] } })
     $rs = $db.OpenRecordset($table, 1)
     SetIndex $rs $ix.Name
-    $act = ScanIds $rs $idcol $idtype
+    $list = New-Object System.Collections.ArrayList
+    $idf = $rs.Fields.Item($idcol)
+    $kf = @(foreach ($c in $cols) { @{ f = $rs.Fields.Item($c.name); type = $c.type } })
+    while (-not $rs.EOF) {
+      $key = (@(foreach ($k in $kf) { RenderField $k.f $k.type }) -join '|')
+      [void]$list.Add($key + $TAB + (RenderField $idf $idtype))
+      $rs.MoveNext()
+    }
     CloseRs $rs
-    $res = CompareOrder $act $groups $false @{} $table
-    if ($res -ne 'ok') { [void]$problems.Add("ORDER_MUT FAIL $table $($ix.Name) $res") }
-    elseif ($act.Count -ne $set.Count) { [void]$problems.Add("ORDER_MUT FAIL $table $($ix.Name) scan has $($act.Count) rows, table $($set.Count)") }
+    $res[$ix.Name] = $list
+  }
+  $res
+}
+
+# The scans of one table before Compact (Access reading our trees after its own inserts and
+# deletes) and after (indexes Access rebuilt from the rows): the same key sequence, and per run
+# of equal keys the same ids (Compact changes the row pointers, so ties are compared as sets).
+function CompareScans($before, $after, [string] $table) {
+  $problems = New-Object System.Collections.ArrayList
+  foreach ($name in $before.Keys) {
+    if (-not $after.ContainsKey($name)) { [void]$problems.Add("ORDER_MUT FAIL $table $name missing after Compact"); continue }
+    $b = @(Runs $before[$name]); $a = @(Runs $after[$name])
+    if ($b.Count -ne $a.Count) { [void]$problems.Add("ORDER_MUT FAIL $table $name $($b.Count) keys before Compact, $($a.Count) after"); continue }
+    for ($i = 0; $i -lt $b.Count; $i++) {
+      if ($b[$i] -cne $a[$i]) { [void]$problems.Add("ORDER_MUT FAIL $table $name run $i before: $($b[$i]) after: $($a[$i])"); break }
+    }
   }
   $problems.ToArray()
+}
+
+# "key<TAB>id" lines as runs of equal keys: "key<TAB>sorted ids".
+function Runs($list) {
+  $cur = $null; $ids = $null
+  foreach ($l in $list) {
+    $i = $l.LastIndexOf($TAB)
+    $k = $l.Substring(0, $i)
+    if ($k -cne $cur) {
+      if ($null -ne $cur) { $cur + $TAB + ((@($ids | Sort-Object)) -join ',') }
+      $cur = $k; $ids = New-Object System.Collections.ArrayList
+    }
+    [void]$ids.Add($l.Substring($i + 1))
+  }
+  if ($null -ne $cur) { $cur + $TAB + ((@($ids | Sort-Object)) -join ',') }
 }
 
 function Report($prefix, $res, [ref] $ok) {
@@ -374,7 +398,7 @@ if (Test-Path -LiteralPath $sumFile) {
     if ($l -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') { $sums[$Matches[2].Trim()] = $Matches[1].ToLower() }
   }
 }
-$files = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -in '.mdb', '.accdb' } | Sort-Object Name)
+$files = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -in '.mdb', '.accdb' -and ($Only -eq '' -or $_.Name -eq $Only) } | Sort-Object Name)
 $ran = 0
 foreach ($src in $files) {
   $name = $src.Name
@@ -419,9 +443,8 @@ foreach ($src in $files) {
       $delta[$t[0]] = $m.inserted - $m.deleted
       Log "$name mutated $($t[0])"
     }
-    $bad = @()
-    foreach ($t in @(@('k_auto', 'id'), @('k_wide', 'k'))) { $bad += @(OrderDerived $db $t[0] $t[1]) }
-    if ($bad.Count -eq 0) { 'ORDER_MUT ok' } else { $bad; $ok = $false }
+    $scans = @{}
+    foreach ($t in @(@('k_auto', 'id'), @('k_wide', 'k'))) { $scans[$t[0]] = IndexScans $db $t[0] $t[1] }
     $db.Close(); Release $db; $db = $null
 
     $mdir = Join-Path $Dir 'mutated'
@@ -437,7 +460,14 @@ foreach ($src in $files) {
       'COMPACT ok'
       $c = RunChecks $db $checks $gone $delta $false
       Report 'COMPACT' $c ([ref]$ok)
+      $bad = @()
+      foreach ($t in @(@('k_auto', 'id'), @('k_wide', 'k'))) { $bad += @(CompareScans $scans[$t[0]] (IndexScans $db $t[0] $t[1]) $t[0]) }
+      if ($bad.Count -eq 0) { 'ORDER_MUT ok' } else { $bad; $ok = $false }
       $db.Close(); Release $db; $db = $null
+      $cdir = Join-Path $Dir 'compacted'
+      New-Item -ItemType Directory $cdir -Force | Out-Null
+      Copy-Item $compact (Join-Path $cdir $name) -Force
+      'SHA256_COMPACTED ' + (Get-FileHash $compact -Algorithm SHA256).Hash.ToLower()
     } catch { 'COMPACT FAIL ' + $_.Exception.Message; $ok = $false }
   } catch {
     'ERROR ' + $_.Exception.Message
@@ -451,4 +481,5 @@ foreach ($src in $files) {
 if ($ran -eq 0) { 'ERROR no .mdb/.accdb with a .values.tsv in ' + $Dir; $failed++ }
 Release $dbe
 Log 'end'
+Stop-Transcript | Out-Null
 exit ([int]($failed -gt 0))

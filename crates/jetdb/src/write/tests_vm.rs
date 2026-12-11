@@ -969,7 +969,8 @@ fn cmp_val(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Null, Null) => Equal,
         (Null, _) => Less,
         (_, Null) => Greater,
-        (Bool(x), Bool(y)) => x.cmp(y),
+        // Access holds Yes as -1, so an ascending Yes/No index lists Yes first (VM run 2026-12-11).
+        (Bool(x), Bool(y)) => y.cmp(x),
         (Byte(x), Byte(y)) => x.cmp(y),
         (Int(x), Int(y)) => x.cmp(y),
         (Long(x), Long(y)) => x.cmp(y),
