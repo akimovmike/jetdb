@@ -442,7 +442,10 @@ fn check_tsv(file: &Path, tsv: &str) {
         let (kind, table) = (f[0], f[1]);
         if !matches!(kind, "value" | "count" | "absent") {
             others += 1;
-            assert!(matches!(kind, "seek" | "touch"), "{name}: {line:?}");
+            assert!(
+                matches!(kind, "seek" | "touch" | "order" | "autonext"),
+                "{name}: {line:?}"
+            );
             continue;
         }
         let (def, rows) = tables.entry(table.to_string()).or_insert_with(|| {
@@ -833,6 +836,932 @@ fn emit_p2_vm_outputs() {
         let name = f.file_name().unwrap().to_string_lossy();
         writeln!(sums, "{}  {name}", sha256_hex(f)).unwrap();
         println!("{name}");
+    }
+    std::fs::write(out.join("sha256.txt"), sums).unwrap();
+}
+
+// -- P3 ----------------------------------------------------------------------
+//
+// `emit_p3_vm_outputs` writes `target/vm-p3/` for `scripts/vm/verify-p3.ps1`.
+// Each output has a `.values.tsv` in the P2 format (seven tab-separated
+// fields, `TSV_HEADER`) with the P2 kinds `value`, `count`, `absent` and
+// these:
+//
+//   order  <table> <id col> -  <index> <id type> <groups>
+//       Scanning the index in order (table-type recordset, `.Index`,
+//       MoveFirst to EOF) lists the id column in this order. `groups` are
+//       separated by `;`, the ids of one group (rows with equal key values,
+//       NULL equal to NULL) by `,`. Before Compact the ties are in the order of
+//       the rows' pointers (page, slot); after it (the pointers change) each
+//       group is compared as a set. A group is listed in index order only:
+//       a row IGNORE_NULLS leaves out of the index is not listed. The order is
+//       computed from the rows' VALUES (`cmp_val`), never from `keys::encode`
+//       or `index_entries`: Access scans OUR tree, so an expectation built
+//       from our own encoding would be circular.
+//   seek   <table> <id col> <id> <index> <id type> <Type:value|Type:value...>
+//       Seek on the unique index with that key finds a row whose id is <id>.
+//       Only keys with no NULL part (a repeated NULL part is no duplicate).
+//   autonext <table> id - - - <id>
+//       Access `AddNew` on the table gets exactly this AutoNumber; the script
+//       deletes the probe row. It is the last AutoNumber we assigned + 1.
+//
+// `ace14-cli-keys.accdb` is made by the `jetdb edit` binary (not available to
+// this test): the orchestrator runs, from the repo root,
+//
+//   cargo test -p jetdb --features write --lib -- --ignored emit_p3_vm_outputs
+//   cd target/vm-p3
+//   jetdb edit ../../crates/jetdb/tests/write-fixtures/p3-ace14.accdb -o 1.accdb \
+//       insert -t k_auto --set n=9001 --set d="2031-05-06 07:08:09" --set m=9001.5 \
+//       --set b=1 --set f=0.25 --set s=0.5 --set bt=9 --set si=4
+//   jetdb edit 1.accdb -o 2.accdb update -t k_auto --where id=3 --set n=9002
+//   jetdb edit 2.accdb -o ace14-cli-keys.accdb delete -t k_auto --where id=8
+//   rm 1.accdb 2.accdb
+//   sha256sum ace14-cli-keys.accdb >> sha256.txt     # shasum -a 256 on macOS
+//
+// The test writes that file's `.values.tsv` from a session that makes the same
+// three edits (its own output is a scratch copy, not listed in sha256.txt).
+
+/// `(table, identity column)` of every `k_*` table.
+const K_TABLES: [(&str, &str); 9] = [
+    ("k_auto_noidx", "id"),
+    ("k_auto", "id"),
+    ("k_wide", "k"),
+    ("k_empty", "id"),
+    ("k_guid", "g"),
+    ("k_guidauto", "id"),
+    ("k_random", "id"),
+    ("k_rel_parent", "id"),
+    ("k_rel_child", "id"),
+];
+
+/// The Long AutoNumber tables that get inserts.
+const AUTO_TABLES: [&str; 2] = ["k_auto_noidx", "k_auto"];
+
+/// Value lines of a table with this many rows or more are capped.
+const VALUE_CAP: usize = 30;
+/// Absent lines per table are capped.
+const ABSENT_CAP: usize = 60;
+
+/// A Currency value of `scaled` ten-thousandths.
+fn money(scaled: i128) -> Value {
+    let a = scaled.unsigned_abs();
+    let sign = if scaled < 0 { "-" } else { "" };
+    Value::Money(format!("{sign}{}.{:04}", a / 10_000, a % 10_000))
+}
+
+fn money_scaled(s: &str) -> i128 {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let frac = format!("{frac:0<4}");
+    let v = int.parse::<i128>().unwrap() * 10_000 + frac[..4].parse::<i128>().unwrap();
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A Date/Time value, the double `DateTime.ToOADate` gives for the same
+/// instant (milliseconds over 86 400 000), so that PowerShell's `[DateTime]`
+/// built from the text of the value seeks the very same key. Before
+/// 1899-12-30 only midnight (OLE dates there are negative days, the time of
+/// day counts upwards from the day's own number).
+fn date(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Value {
+    let days = days_from_civil(y, mo, d) + 25_569;
+    let secs = h * 3600 + mi * 60 + s;
+    assert!(days >= 0 || secs == 0, "{y}-{mo}-{d} has a time of day");
+    Value::Timestamp((days * 86_400_000 + secs * 1000) as f64 / 86_400_000.0)
+}
+
+fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Value {
+    Value::Guid(format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]
+    ))
+}
+
+/// The order of two values of one column as Access orders them in an index:
+/// NULL first, then by value (booleans false first, GUIDs by their canonical
+/// text, which is the order of the big-endian Data1..Data4 bytes).
+fn cmp_val(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    use Value::*;
+    let f = |x: f64, y: f64| {
+        assert!(!x.is_nan() && !y.is_nan());
+        assert!(x != 0.0 || x.is_sign_positive(), "-0.0 in a key");
+        x.partial_cmp(&y).unwrap()
+    };
+    match (a, b) {
+        (Null, Null) => Equal,
+        (Null, _) => Less,
+        (_, Null) => Greater,
+        (Bool(x), Bool(y)) => x.cmp(y),
+        (Byte(x), Byte(y)) => x.cmp(y),
+        (Int(x), Int(y)) => x.cmp(y),
+        (Long(x), Long(y)) => x.cmp(y),
+        (Float(x), Float(y)) => f(f64::from(*x), f64::from(*y)),
+        (Double(x), Double(y)) | (Timestamp(x), Timestamp(y)) => f(*x, *y),
+        (Money(x), Money(y)) => money_scaled(x).cmp(&money_scaled(y)),
+        (Guid(x), Guid(y)) => x.to_uppercase().cmp(&y.to_uppercase()),
+        (x, y) => panic!("no order of {x:?} and {y:?}"),
+    }
+}
+
+/// The key columns of `idx`: `(position in the row, ascending)`.
+fn index_cols(def: &crate::table::TableDef, idx: &crate::table::IndexDef) -> Vec<(usize, bool)> {
+    idx.columns
+        .iter()
+        .map(|c| {
+            let pos = def
+                .columns
+                .iter()
+                .position(|d| d.col_num == c.col_num)
+                .unwrap();
+            (pos, c.order == crate::table::IndexColumnOrder::Ascending)
+        })
+        .collect()
+}
+
+/// The rows of an index in index order as groups of ids (rows with equal key
+/// values), ties in the order of the row pointers.
+fn expected_order(
+    def: &crate::table::TableDef,
+    idx: &crate::table::IndexDef,
+    rows: &[(RowId, Vec<Value>)],
+    id_col: usize,
+) -> Vec<Vec<String>> {
+    use std::cmp::Ordering::Equal;
+    let cols = index_cols(def, idx);
+    let ignore_nulls = idx.flags & crate::format::index_flags::IGNORE_NULLS != 0;
+    let mut kept: Vec<&(RowId, Vec<Value>)> = rows
+        .iter()
+        .filter(|(_, r)| !(ignore_nulls && cols.iter().all(|&(c, _)| matches!(r[c], Value::Null))))
+        .collect();
+    let by_key = |a: &Vec<Value>, b: &Vec<Value>| {
+        for &(c, asc) in &cols {
+            let o = cmp_val(&a[c], &b[c]);
+            let o = if asc { o } else { o.reverse() };
+            if o != Equal {
+                return o;
+            }
+        }
+        Equal
+    };
+    kept.sort_by(|a, b| by_key(&a.1, &b.1).then(a.0.cmp(&b.0)));
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut prev: Option<&Vec<Value>> = None;
+    for (_, r) in kept {
+        let tie = prev.is_some_and(|p| by_key(p, r) == Equal);
+        if !tie {
+            groups.push(Vec::new());
+        }
+        groups.last_mut().unwrap().push(render(&r[id_col]));
+        prev = Some(r);
+    }
+    groups
+}
+
+/// The level of the root of the index `table`.`index` in `file`.
+fn root_level(file: &Path, table: &str, index: &str) -> u8 {
+    let mut reader = PageReader::open(file).unwrap();
+    let def = {
+        let catalog = read_catalog(&mut reader).unwrap();
+        let entry = find_table(&catalog, table).unwrap();
+        read_table_def(&mut reader, table, entry.table_page).unwrap()
+    };
+    let n = def.indexes.iter().position(|i| i.name == index).unwrap();
+    let rep = super::super::fsck(&mut reader).unwrap();
+    let root = rep.index_scopes[&(table.to_string(), n as u16)].root;
+    reader.read_page_copy(root).unwrap()[26]
+}
+
+/// One output of P3: a session over a P3 fixture and a record of what the
+/// edits did, from which `finish` writes the values file.
+struct P3Out {
+    name: String,
+    s: WriteSession,
+    /// Rows inserted or key-updated (get `value` lines).
+    changed: BTreeMap<String, Vec<RowId>>,
+    /// Ids of deleted rows, as rendered.
+    absent: BTreeMap<String, Vec<String>>,
+    /// The last AutoNumber assigned to each table by us.
+    last_auto: BTreeMap<String, i32>,
+}
+
+impl P3Out {
+    fn open(fixture: &str, name: &str) -> Self {
+        let s = WriteSession::open(fixture_path(fixture)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Self {
+            name: name.into(),
+            s,
+            changed: BTreeMap::new(),
+            absent: BTreeMap::new(),
+            last_auto: BTreeMap::new(),
+        }
+    }
+
+    fn id_col(table: &str) -> &'static str {
+        K_TABLES.iter().find(|t| t.0 == table).unwrap().1
+    }
+
+    fn id_pos(&mut self, table: &str) -> usize {
+        let def = self.s.table_def(table).unwrap();
+        def.columns
+            .iter()
+            .position(|c| c.name == Self::id_col(table))
+            .unwrap()
+    }
+
+    fn insert(&mut self, table: &str, vals: &[(&str, Value)]) -> RowId {
+        let id = self
+            .s
+            .insert(table, vals)
+            .unwrap_or_else(|e| panic!("{}: insert into {table}: {e}", self.name));
+        self.changed.entry(table.into()).or_default().push(id);
+        if AUTO_TABLES.contains(&table) {
+            let pos = self.id_pos(table);
+            let row = self
+                .s
+                .rows(table)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.0 == id)
+                .unwrap();
+            let Value::Long(n) = row.1[pos] else {
+                panic!("{table}: AutoNumber {:?}", row.1[pos])
+            };
+            let last = self.last_auto.entry(table.into()).or_insert(0);
+            assert!(
+                n > *last,
+                "{}: {table} AutoNumber {n} after {last}",
+                self.name
+            );
+            *last = n;
+        }
+        id
+    }
+
+    /// The id of the live row of `table` whose id column renders as `key`.
+    fn find(&mut self, table: &str, key: &str) -> RowId {
+        let pos = self.id_pos(table);
+        let ids: Vec<RowId> = self
+            .s
+            .rows(table)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, r)| render(&r[pos]) == key)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids.len(), 1, "{}: {table} id {key}", self.name);
+        ids[0]
+    }
+
+    fn update(&mut self, table: &str, key: &str, set: &[(&str, Value)]) {
+        let id = self.find(table, key);
+        let n = self
+            .s
+            .update(table, &[id], set)
+            .unwrap_or_else(|e| panic!("{}: update {table} {key}: {e}", self.name));
+        assert_eq!(n, 1);
+        self.changed.entry(table.into()).or_default().push(id);
+    }
+
+    /// Delete the rows for which `pred(position among the live rows, row)`.
+    fn delete_where(&mut self, table: &str, pred: impl Fn(usize, &[Value]) -> bool) -> usize {
+        let pos = self.id_pos(table);
+        let rows = self.s.rows(table).unwrap();
+        let (mut ids, mut keys) = (Vec::new(), Vec::new());
+        for (i, (id, r)) in rows.iter().enumerate() {
+            if pred(i, r) {
+                ids.push(*id);
+                keys.push(render(&r[pos]));
+            }
+        }
+        assert!(
+            !ids.is_empty(),
+            "{}: nothing to delete in {table}",
+            self.name
+        );
+        assert_eq!(self.s.delete(table, &ids).unwrap(), ids.len());
+        if let Some(ch) = self.changed.get_mut(table) {
+            ch.retain(|c| !ids.contains(c));
+        }
+        self.absent.entry(table.into()).or_default().extend(keys);
+        ids.len()
+    }
+
+    fn delete_keys(&mut self, table: &str, keys: &[&str]) {
+        let pos = self.id_pos(table);
+        let n = self.delete_where(table, |_, r| keys.contains(&render(&r[pos]).as_str()));
+        assert_eq!(n, keys.len(), "{}: {table} {keys:?}", self.name);
+    }
+
+    /// Value lines for `n` rows spread over the live rows of `table`.
+    fn watch(&mut self, table: &str, n: usize) {
+        let rows = self.s.rows(table).unwrap();
+        let step = (rows.len() / n).max(1);
+        let ids: Vec<RowId> = rows.iter().step_by(step).take(n).map(|r| r.0).collect();
+        self.changed.entry(table.into()).or_default().extend(ids);
+    }
+
+    /// The lines of the values file, from the rows as they are now.
+    fn lines(&mut self) -> Vec<String> {
+        let mut out = vec![TSV_HEADER.to_string()];
+        let mut tail = Vec::new();
+        for (table, id_name) in K_TABLES {
+            let def = self.s.table_def(table).unwrap();
+            let rows = self.s.rows(table).unwrap();
+            let idp = self.id_pos(table);
+            let idty = type_name(def.columns[idp].col_type);
+            let by_ptr: BTreeMap<RowId, &Vec<Value>> = rows.iter().map(|(i, r)| (*i, r)).collect();
+            let mut live: Vec<RowId> = self.changed.get(table).cloned().unwrap_or_default();
+            live.sort();
+            live.dedup();
+            live.retain(|i| by_ptr.contains_key(i));
+            if rows.len() >= 1000 {
+                live.truncate(VALUE_CAP);
+            }
+            for id in live {
+                let row = by_ptr[&id];
+                for (c, v) in def.columns.iter().zip(row.iter()) {
+                    out.push(format!(
+                        "value\t{table}\t{id_name}\t{}\t{}\t{}\t{}",
+                        render(&row[idp]),
+                        c.name,
+                        type_name(c.col_type),
+                        render(v)
+                    ));
+                }
+            }
+            out.push(format!("count\t{table}\t-\t-\t-\t-\t{}", rows.len()));
+            let mut gone = self.absent.get(table).cloned().unwrap_or_default();
+            gone.sort();
+            for key in gone.iter().take(ABSENT_CAP) {
+                out.push(format!("absent\t{table}\t{id_name}\t{key}\t-\t-\t-"));
+            }
+            for idx in def.indexes.iter().filter(|i| i.index_type != 2) {
+                let cols = index_cols(&def, idx);
+                let groups = expected_order(&def, idx, &rows, idp);
+                let list = if groups.is_empty() {
+                    "-".to_string()
+                } else {
+                    groups
+                        .iter()
+                        .map(|g| g.join(","))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                };
+                tail.push(format!(
+                    "order\t{table}\t{id_name}\t-\t{}\t{idty}\t{list}",
+                    idx.name
+                ));
+                let unique = idx.flags & crate::format::index_flags::UNIQUE != 0
+                    || idx.index_type == crate::format::index_type::PRIMARY;
+                if !unique {
+                    continue;
+                }
+                for (_, r) in &rows {
+                    if cols.iter().any(|&(c, _)| matches!(r[c], Value::Null)) {
+                        continue;
+                    }
+                    let key: Vec<String> = cols
+                        .iter()
+                        .map(|&(c, _)| {
+                            format!("{}:{}", type_name(def.columns[c].col_type), render(&r[c]))
+                        })
+                        .collect();
+                    tail.push(format!(
+                        "seek\t{table}\t{id_name}\t{}\t{}\t{idty}\t{}",
+                        render(&r[idp]),
+                        idx.name,
+                        key.join("|")
+                    ));
+                }
+            }
+            if let Some(last) = self.last_auto.get(table) {
+                tail.push(format!(
+                    "autonext\t{table}\t{id_name}\t-\t-\t-\t{}",
+                    last + 1
+                ));
+            }
+        }
+        out.extend(tail);
+        out
+    }
+
+    /// Saves through `save`, writes the values file next to the output, checks
+    /// it against the plain reader and prints what it holds. `dir` gets the
+    /// output unless `values_only`, where the output goes to a scratch
+    /// directory below it (the file is made by another program).
+    fn finish(mut self, dir: &Path, values_only: bool) -> Option<PathBuf> {
+        let scratch = dir.join("scratch");
+        let target = if values_only {
+            std::fs::create_dir_all(&scratch).unwrap();
+            scratch.clone()
+        } else {
+            dir.to_path_buf()
+        };
+        let dest = target.join(&self.name);
+        self.s
+            .save(&dest, false)
+            .unwrap_or_else(|e| panic!("{}: save: {e:?}", self.name));
+        let mut tsv = self.lines().join("\n");
+        tsv.push('\n');
+        std::fs::write(dir.join(format!("{}.values.tsv", self.name)), &tsv).unwrap();
+        check_tsv(&dest, &tsv);
+        check_p3_lines(&dest, &tsv);
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for l in tsv.lines().skip(1) {
+            *kinds.entry(l.split('\t').next().unwrap()).or_default() += 1;
+        }
+        println!(
+            "{}: {} bytes, lines {kinds:?}",
+            self.name,
+            std::fs::metadata(&dest).unwrap().len()
+        );
+        if values_only {
+            std::fs::remove_dir_all(&scratch).unwrap();
+            None
+        } else {
+            Some(dest)
+        }
+    }
+}
+
+/// The `order`, `seek` and `autonext` lines of `tsv` against what the plain
+/// reader finds in `file` (which reads the rows, never an index): every
+/// order lists exactly the rows its index holds, every seek line names a row
+/// with those key values, and a unique index has a seek line for each row
+/// without a NULL key part.
+fn check_p3_lines(file: &Path, tsv: &str) {
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    let mut reader = PageReader::open(file).unwrap();
+    let catalog = read_catalog(&mut reader).unwrap();
+    let mut seeks: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut orders = 0;
+    for line in tsv.lines().skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if !matches!(f[0], "order" | "seek" | "autonext") {
+            continue;
+        }
+        let table = f[1];
+        let entry = find_table(&catalog, table).unwrap();
+        let def = read_table_def(&mut reader, table, entry.table_page).unwrap();
+        let rows = read_table_rows(&mut reader, &def).unwrap().rows;
+        let idp = def.columns.iter().position(|c| c.name == f[2]).unwrap();
+        if f[0] == "autonext" {
+            let want: i32 = f[6].parse().unwrap();
+            assert!(
+                rows.iter()
+                    .all(|r| matches!(r[idp], Value::Long(n) if n < want)),
+                "{name}: {line}"
+            );
+            continue;
+        }
+        let idx = def.indexes.iter().find(|i| i.name == f[4]).unwrap();
+        let cols = index_cols(&def, idx);
+        if f[0] == "order" {
+            orders += 1;
+            let ignore = idx.flags & crate::format::index_flags::IGNORE_NULLS != 0;
+            let want: BTreeSet<String> = rows
+                .iter()
+                .filter(|r| !(ignore && cols.iter().all(|&(c, _)| matches!(r[c], Value::Null))))
+                .map(|r| render(&r[idp]))
+                .collect();
+            let listed: Vec<&str> = if f[6] == "-" {
+                Vec::new()
+            } else {
+                f[6].split([';', ',']).collect()
+            };
+            let got: BTreeSet<String> = listed.iter().map(|s| s.to_string()).collect();
+            assert_eq!(listed.len(), got.len(), "{name}: {table} {} twice", f[4]);
+            assert!(got == want, "{name}: {table} {}: rows differ", f[4]);
+            continue;
+        }
+        let hits: Vec<&Vec<Value>> = rows.iter().filter(|r| render(&r[idp]) == f[3]).collect();
+        assert_eq!(hits.len(), 1, "{name}: {line}");
+        let parts: Vec<&str> = f[6].split('|').collect();
+        assert_eq!(parts.len(), cols.len(), "{name}: {line}");
+        for (&(c, _), part) in cols.iter().zip(parts) {
+            let want = format!(
+                "{}:{}",
+                type_name(def.columns[c].col_type),
+                render(&hits[0][c])
+            );
+            assert_eq!(part, want, "{name}: {line}");
+        }
+        seeks
+            .entry((table.to_string(), f[4].to_string()))
+            .or_default()
+            .insert(f[3].to_string());
+    }
+    // Every row without a NULL key part is sought, in each unique index.
+    for ((table, index), ids) in &seeks {
+        let entry = find_table(&catalog, table).unwrap();
+        let def = read_table_def(&mut reader, table, entry.table_page).unwrap();
+        let rows = read_table_rows(&mut reader, &def).unwrap().rows;
+        let idx = def.indexes.iter().find(|i| &i.name == index).unwrap();
+        let cols = index_cols(&def, idx);
+        let n = rows
+            .iter()
+            .filter(|r| cols.iter().all(|&(c, _)| !matches!(r[c], Value::Null)))
+            .count();
+        assert_eq!(ids.len(), n, "{name}: seeks of {table} {index}");
+    }
+    assert!(orders > 0, "{name}: no order line");
+}
+
+// The edits of the P3 outputs.
+
+/// One `k_auto` row to insert: `(n, d, m in ten-thousandths, b, f, s, bt, si)`.
+type AutoRow = (
+    Option<i32>,
+    Option<Value>,
+    Option<i128>,
+    bool,
+    f64,
+    f32,
+    u8,
+    i16,
+);
+
+fn auto_set(r: &AutoRow) -> Vec<(&'static str, Value)> {
+    vec![
+        ("n", r.0.map_or(Value::Null, Value::Long)),
+        ("d", r.1.clone().unwrap_or(Value::Null)),
+        ("m", r.2.map_or(Value::Null, money)),
+        ("b", Value::Bool(r.3)),
+        ("f", Value::Double(r.4)),
+        ("s", Value::Float(r.5)),
+        ("bt", Value::Byte(r.6)),
+        ("si", Value::Int(r.7)),
+    ]
+}
+
+/// The `i`th inserted `k_auto` row: the first ones are the shapes a key
+/// encoding can get wrong, the rest vary every column.
+fn auto_row(i: usize) -> AutoRow {
+    let ii = i as i64;
+    match i {
+        0 => (
+            Some(i32::MIN),
+            Some(date(1000, 1, 1, 0, 0, 0)),
+            Some(i128::from(i64::MIN)),
+            false,
+            -1.7976931348623157e308,
+            -3.4e38,
+            0,
+            i16::MIN,
+        ),
+        1 => (
+            Some(i32::MAX),
+            Some(date(9999, 12, 31, 0, 0, 0)),
+            Some(i128::from(i64::MAX)),
+            true,
+            1.7976931348623157e308,
+            3.4e38,
+            255,
+            i16::MAX,
+        ),
+        2 => (
+            Some(0),
+            Some(Value::Timestamp(0.0)),
+            Some(0),
+            false,
+            0.0,
+            0.0,
+            0,
+            0,
+        ),
+        // The all-null (n, d) key, three times, and IGNORE_NULLS ix_n skips them.
+        3 => (None, None, Some(30_000), true, 0.5, 0.5, 1, 1),
+        4 => (None, None, Some(-30_000), true, 0.25, 0.25, 2, 2),
+        5 => (None, None, Some(50_001), false, 1.5, 1.5, 3, 3),
+        // The same partial null key, twice on each side.
+        6 => (Some(7000), None, Some(60_000), true, 2.5, 2.5, 4, 4),
+        7 => (Some(7000), None, Some(70_000), false, 3.5, 3.5, 5, 5),
+        8 => (
+            None,
+            Some(date(2150, 6, 15, 8, 30, 0)),
+            Some(80_000),
+            true,
+            4.5,
+            4.5,
+            6,
+            6,
+        ),
+        9 => (
+            None,
+            Some(date(2150, 6, 15, 8, 30, 0)),
+            None,
+            false,
+            5.5,
+            5.5,
+            7,
+            7,
+        ),
+        // m = 2001, 2002, 2003: shifted up by one in `k_auto_cases`.
+        10..=12 => (
+            Some(-5),
+            Some(date(1850, 3, 4 + ii, 0, 0, 0)),
+            Some(i128::from(2000 + ii - 9) * 10_000),
+            true,
+            -0.5,
+            -0.5,
+            8,
+            -1,
+        ),
+        _ => {
+            let d = if i.is_multiple_of(13) {
+                None
+            } else {
+                let y = 1700 + (ii * 53) % 600;
+                let time = if y < 1900 {
+                    (0, 0, 0)
+                } else {
+                    (ii % 24, ii % 60, ii % 59)
+                };
+                Some(date(y, 1 + ii % 12, 1 + ii % 28, time.0, time.1, time.2))
+            };
+            let n = if i.is_multiple_of(13) {
+                Some(7000)
+            } else if i % 6 == 3 {
+                None
+            } else {
+                Some(((ii * 37) % 11 * 100 - 300) as i32)
+            };
+            let abs = 1_000_000 + i128::from(ii) * 12_345_678;
+            let m = if i.is_multiple_of(9) {
+                None
+            } else if i % 2 == 1 {
+                Some(-abs)
+            } else {
+                Some(abs)
+            };
+            let f = [-1.5, 0.0, 2.5e-3, 123_456.789, -9.9e10][i % 5];
+            let s = [-0.125f32, 1e-30, 7.5, 0.0, -3.0e10][i % 5];
+            (
+                n,
+                d,
+                m,
+                !i.is_multiple_of(3),
+                f,
+                s,
+                (ii * 29 % 256) as u8,
+                ((ii * 1531) % 65_536 - 32_768) as i16,
+            )
+        }
+    }
+}
+
+/// `n` inserts into `k_auto`, 3 into `k_auto_noidx`, then the deletes and
+/// key updates. `full`: all of the cases; else the first `n` inserts and 3
+/// deletes.
+fn k_auto_cases(o: &mut P3Out, n: usize, full: bool) {
+    for i in 0..n {
+        let id = o.insert("k_auto", &auto_set(&auto_row(i)));
+        let want = 51 + i as u32;
+        let pos = o.id_pos("k_auto");
+        let got =
+            o.s.rows("k_auto")
+                .unwrap()
+                .into_iter()
+                .find(|r| r.0 == id)
+                .unwrap()
+                .1[pos]
+                .clone();
+        assert_eq!(got, Value::Long(want as i32), "{}: AutoNumber", o.name);
+    }
+    for i in 1..=3 {
+        o.insert("k_auto_noidx", &[("t", text(&format!("noidx {i}")))]);
+    }
+    if !full {
+        o.delete_keys("k_auto", &["7", "13", "52"]);
+        return;
+    }
+    // Ten deletes, five seed rows and five of ours (never the last).
+    o.delete_keys(
+        "k_auto",
+        &["7", "13", "21", "29", "37", "66", "71", "75", "80", "86"],
+    );
+    o.delete_keys("k_auto_noidx", &["12"]);
+    // Key updates. m of the rows with ids 61..=63 is 2001..=2003: shifted up
+    // by one, highest first, so that no step meets an equal key.
+    o.update("k_auto", "63", &[("m", money(2004 * 10_000))]);
+    o.update("k_auto", "62", &[("m", money(2003 * 10_000))]);
+    o.update("k_auto", "61", &[("m", money(2002 * 10_000))]);
+    // The composite (n, d DESC): one part of a partial null key, the other.
+    o.update("k_auto", "57", &[("n", Value::Long(7001))]);
+    o.update("k_auto", "58", &[("d", date(2101, 1, 1, 0, 0, 0))]);
+    // Seed rows: n (ix_n, ix_nd), d to NULL, m to NULL, si (ix_si), m.
+    o.update("k_auto", "5", &[("n", Value::Long(9999))]);
+    o.update("k_auto", "6", &[("d", Value::Null)]);
+    o.update("k_auto", "9", &[("m", Value::Null)]);
+    o.update("k_auto", "11", &[("si", Value::Int(32_000))]);
+    o.update("k_auto", "3", &[("m", money(77_777_777))]);
+}
+
+/// `n` more rows in `k_wide`, keys scattered between and beyond the seed's.
+fn k_wide_insert(o: &mut P3Out, n: i64) {
+    for j in 0..n {
+        let jj = (j * 7919) % n;
+        let (c1, c2, c3) = match j {
+            0 => (-1e300, 0.0, 0.0),
+            1 => (1e300, -1.5, 1e-200),
+            _ => (
+                (jj % 97) as f64 + 0.5,
+                ((jj / 3) % 89) as f64 * 1.5 - 20.0,
+                (jj % 83) as f64 - 40.25,
+            ),
+        };
+        o.insert(
+            "k_wide",
+            &[
+                ("c1", Value::Double(c1)),
+                ("c2", Value::Double(c2)),
+                ("c3", Value::Double(c3)),
+                ("c4", Value::Double((jj % 79) as f64 / 8.0)),
+                ("c5", Value::Double((jj % 73) as f64 * -2.0 + 0.5)),
+                ("c6", Value::Double((jj % 71) as f64)),
+                ("c7", Value::Double((jj % 67) as f64 + 0.125)),
+                ("c8", Value::Double((jj % 61) as f64 - 0.5)),
+                ("k", Value::Long(10_000 + jj as i32)),
+            ],
+        );
+    }
+}
+
+fn k_empty_cases(o: &mut P3Out, n: i32) {
+    for j in 0..n {
+        let id = (j * 37) % n * 3 - 20;
+        o.insert("k_empty", &[("id", Value::Long(id)), ("v", Value::Long(j))]);
+    }
+}
+
+fn k_guid_cases(o: &mut P3Out) {
+    // Differences in each of Data1's bytes (a byte order mistake shows), the
+    // sign bit, and in Data2..Data4.
+    let new = [
+        (0x0000_0001, 0x0000, 0x0000, [0; 8]),
+        (0x0100_0000, 0x0000, 0x0000, [0; 8]),
+        (0x0001_0000, 0x0000, 0x0000, [0; 8]),
+        (0xFFFF_FFFF, 0xFFFF, 0xFFFF, [0xFF; 8]),
+        (0x8000_0000, 0x0001, 0x0100, [0x01, 0, 0, 0, 0, 0, 0, 0xFE]),
+        (0x7FFF_FFFF, 0x0100, 0x0001, [0x80, 0, 0, 0, 0, 0, 0, 0x01]),
+        (
+            0x0000_1F00,
+            0x1234,
+            0x4321,
+            [0x80, 0, 0, 0, 0, 0, 0x12, 0x34],
+        ),
+        (
+            0x0000_001F,
+            0x1234,
+            0x4321,
+            [0x80, 0, 0, 0, 0, 0, 0x12, 0x34],
+        ),
+        (
+            0x0000_1F00,
+            0x3412,
+            0x4321,
+            [0x80, 0, 0, 0, 0, 0, 0x12, 0x34],
+        ),
+        (
+            0x1234_5678,
+            0x9ABC,
+            0xDEF0,
+            [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0],
+        ),
+    ];
+    for (i, (d1, d2, d3, d4)) in new.into_iter().enumerate() {
+        o.insert(
+            "k_guid",
+            &[
+                ("g", guid(d1, d2, d3, d4)),
+                ("v", Value::Long(100 + i as i32)),
+            ],
+        );
+    }
+    // Three seed rows and two of ours.
+    let ours: Vec<String> = [3, 6].map(|i| render(&guid_at(&new, i))).to_vec();
+    let seed_pos = [2usize, 11, 17];
+    let pos = o.id_pos("k_guid");
+    let seed_keys: Vec<String> =
+        o.s.rows("k_guid")
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| seed_pos.contains(i))
+            .map(|(_, r)| render(&r.1[pos]))
+            .collect();
+    assert_eq!(seed_keys.len(), 3);
+    let keys: Vec<&str> = seed_keys.iter().chain(&ours).map(String::as_str).collect();
+    o.delete_keys("k_guid", &keys);
+}
+
+fn guid_at(list: &[(u32, u16, u16, [u8; 8])], i: usize) -> Value {
+    let (a, b, c, d) = list[i];
+    guid(a, b, c, d)
+}
+
+/// The edits `jetdb edit` makes for `ace14-cli-keys.accdb`, as the texts of
+/// the command lines (see the comment above).
+fn cli_cases(o: &mut P3Out) {
+    fn parsed(o: &mut P3Out, c: &str, text: &str) -> Value {
+        let def = o.s.table_def("k_auto").unwrap();
+        let col = def.columns.iter().find(|d| d.name == c).unwrap();
+        parse_value(col, text).unwrap()
+    }
+    let mut vals: Vec<(&str, Value)> = Vec::new();
+    for (c, t) in [
+        ("n", "9001"),
+        ("d", "2031-05-06 07:08:09"),
+        ("m", "9001.5"),
+        ("b", "1"),
+        ("f", "0.25"),
+        ("s", "0.5"),
+        ("bt", "9"),
+        ("si", "4"),
+    ] {
+        let v = parsed(o, c, t);
+        vals.push((c, v));
+    }
+    o.insert("k_auto", &vals);
+    let n = parsed(o, "n", "9002");
+    o.update("k_auto", "3", &[("n", n)]);
+    o.delete_keys("k_auto", &["8"]);
+}
+
+#[test]
+#[ignore = "writes target/vm-p3/ for the VM check"]
+fn emit_p3_vm_outputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = root.join("../../target/vm-p3");
+    if out.exists() {
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    let mut files = Vec::new();
+
+    for (fixture, name) in [
+        ("p3-jet4.mdb", "jet4-keys.mdb"),
+        ("p3-ace14.accdb", "ace14-keys.accdb"),
+    ] {
+        let level_before = root_level(&fixture_path(fixture), "k_wide", "pk_wide");
+        let mut o = P3Out::open(fixture, name);
+        k_auto_cases(&mut o, 40, true);
+        k_wide_insert(&mut o, 2000);
+        k_empty_cases(&mut o, 20);
+        k_guid_cases(&mut o);
+        let dest = o.finish(&out, false).unwrap();
+        let level_after = root_level(&dest, "k_wide", "pk_wide");
+        println!("{name}: k_wide root level {level_before} -> {level_after} (5000 rows)");
+        files.push(dest);
+    }
+
+    for (fixture, name) in [
+        ("p3-jet4.mdb", "jet4-shrink.mdb"),
+        ("p3-ace14.accdb", "ace14-shrink.accdb"),
+    ] {
+        let mut o = P3Out::open(fixture, name);
+        let n = o.delete_where("k_wide", |i, _| i % 10 != 0);
+        assert_eq!(n, 2700);
+        o.watch("k_wide", 20);
+        let dest = o.finish(&out, false).unwrap();
+        println!(
+            "{name}: k_wide root level {} (300 rows)",
+            root_level(&dest, "k_wide", "pk_wide")
+        );
+        files.push(dest);
+    }
+
+    let mut o = P3Out::open("p3-ace12.accdb", "ace12-keys.accdb");
+    k_auto_cases(&mut o, 10, false);
+    k_wide_insert(&mut o, 200);
+    files.push(o.finish(&out, false).unwrap());
+
+    let mut o = P3Out::open("p3-ace14.accdb", "ace14-cli-keys.accdb");
+    cli_cases(&mut o);
+    assert!(o.finish(&out, true).is_none());
+
+    let mut sums = String::new();
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy();
+        writeln!(sums, "{}  {name}", sha256_hex(f)).unwrap();
     }
     std::fs::write(out.join("sha256.txt"), sums).unwrap();
 }
