@@ -11,15 +11,18 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::edit::{self, RowId};
-use super::fsck::{fsck, gate, FsckReport};
+use super::fsck::{fsck, gate, index_digests, FsckReport};
+use super::ibuild::{build_tree, index_entries, pages_needed};
+use super::keys::KeyType;
 use super::pages::{empty_data_page, parse_data_page, Pages, TYPE_DATA};
-use super::{caps, tdef_raw, umap, WriteError};
+use super::tdef_raw::{RawRealIdx, RawTdef};
+use super::{btree, caps, tdef_raw, umap, WriteError};
 use crate::catalog::{find_table, read_catalog};
 use crate::data::Value;
 #[cfg(any(unix, windows, test))]
 use crate::file::MAX_PAGES;
 use crate::file::{mask_header, FileError, PageReader};
-use crate::table::TableDef;
+use crate::table::{read_table_def, TableDef};
 
 /// The most bytes a database can have (2 GiB).
 #[cfg(any(unix, windows, test))]
@@ -45,6 +48,43 @@ pub struct WriteSession {
     #[cfg(any(unix, windows))]
     source: Option<SourceId>,
     pub(super) source_report: FsckReport,
+}
+
+/// The save scope: opened on creation, rolled back when dropped, on every
+/// path out of the save, a panic included (unwinding runs the drop). It
+/// holds the session, which it derefs to, so the rebuild can write through it.
+struct SaveScope<'a>(&'a mut WriteSession);
+
+impl<'a> SaveScope<'a> {
+    /// Open the scope. The caller has checked that no other scope is open.
+    fn open(session: &'a mut WriteSession) -> Self {
+        session.reader.begin();
+        Self(session)
+    }
+}
+
+impl std::ops::Deref for SaveScope<'_> {
+    type Target = WriteSession;
+
+    fn deref(&self) -> &WriteSession {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for SaveScope<'_> {
+    fn deref_mut(&mut self) -> &mut WriteSession {
+        self.0
+    }
+}
+
+impl Drop for SaveScope<'_> {
+    fn drop(&mut self) {
+        // A panic inside a staged step leaves that step's scope open above
+        // ours; the save started with none, so undo them all.
+        while self.0.reader.in_scope() {
+            self.0.reader.rollback();
+        }
+    }
 }
 
 impl WriteSession {
@@ -171,17 +211,28 @@ impl WriteSession {
     /// The serialized output, after fsck and the gate passed on those very
     /// bytes (not on the overlay view), so nothing can change between the
     /// check and the write.
+    ///
+    /// Everything runs inside one save scope that is **always rolled back**,
+    /// on every path (an error, a refusal, a panic): the scope rebuilds the
+    /// key-dirty indexes ([`rebuild_indexes`](Self::rebuild_indexes)),
+    /// serializes, runs fsck and the gate on the bytes. The overlay of the
+    /// session is therefore byte-identical before and after, whatever the
+    /// outcome (docs/write-plan-p3a.md, D2).
     fn checked_output(&mut self) -> Result<Vec<u8>, WriteError> {
-        let bytes = serialize(&mut self.reader)?;
+        // A scope someone else holds open (a panic in a staged step leaves
+        // one) refuses here, before the save scope exists: the save scope is
+        // then the only one `serialize` is told to expect.
+        if self.reader.in_scope() {
+            return Err(WriteError::Unsupported(
+                "a staging scope is still open".into(),
+            ));
+        }
+        let mut scope = SaveScope::open(self);
+        let rebuilt = scope.rebuild_indexes()?;
+        let touched = scope.reader.dirty_pages();
+        let bytes = serialize(&mut scope.reader, 1)?;
         let report = fsck(&mut PageReader::open_reader(Cursor::new(bytes.clone()))?)?;
-        let rebuilt = BTreeSet::new();
-        gate(
-            &report,
-            &self.source_report,
-            &self.reader.dirty_pages(),
-            &rebuilt,
-        )
-        .map_err(WriteError::Refused)?;
+        gate(&report, &scope.source_report, &touched, &rebuilt).map_err(WriteError::Refused)?;
         Ok(bytes)
     }
 
@@ -422,6 +473,207 @@ impl WriteSession {
         })
     }
 
+    /// Rebuild, inside the save scope, every index whose rows changed
+    /// (docs/write-plan-p3a.md, Semantics 4), and give the `(table, index)` of
+    /// each, for the gate.
+    ///
+    /// Candidates are the tables with an owned page in the overlay. Each real
+    /// index is digested with the very inputs fsck uses and compared with the
+    /// digest of the source: a different one makes the index key-dirty, and a
+    /// digest that is missing on either side does so only for a keyable table
+    /// (otherwise it stays as it was, and the gate decides, as in P2). A
+    /// key-dirty index of a table that is not keyable is refused, naming it,
+    /// before anything is written.
+    ///
+    /// The tree of a key-dirty index is written again from the live rows: the
+    /// root page and the pages of the old tree are reused, pages beyond them
+    /// are appended through `alloc_page`, and the surplus is freed. The tdef
+    /// is not written.
+    ///
+    /// Needs the open save scope; the pages it writes never outlive it.
+    fn rebuild_indexes(&mut self) -> Result<BTreeSet<(String, u16)>, WriteError> {
+        #[cfg(test)]
+        if REBUILD_PANIC.with(std::cell::Cell::get) {
+            panic!("injected panic in rebuild_indexes");
+        }
+        let mut rebuilt = BTreeSet::new();
+        let dirty = self.reader.dirty_pages();
+        let names: BTreeSet<String> = self
+            .source_report
+            .index_scopes
+            .keys()
+            .map(|(t, _)| t.clone())
+            .collect();
+        if dirty.is_empty() || names.is_empty() {
+            return Ok(rebuilt);
+        }
+        let catalog = read_catalog(&mut self.reader)?;
+        let mut plans = Vec::new();
+        for name in names {
+            let Ok(entry) = find_table(&catalog, &name) else {
+                continue;
+            };
+            let tdef = entry.table_page;
+            // What fsck could not parse, it reports; the gate decides on that.
+            let Ok(raw) = tdef_raw::parse(&mut Pages::new(&mut self.reader), tdef) else {
+                continue;
+            };
+            let Ok(def) = read_table_def(&mut self.reader, &name, tdef) else {
+                continue;
+            };
+            let Ok(owned) = umap::decode(&mut Pages::new(&mut self.reader), raw.owned_map) else {
+                continue;
+            };
+            if owned.pages.is_disjoint(&dirty) {
+                continue;
+            }
+            let digests = index_digests(
+                &mut Pages::new(&mut self.reader),
+                Some(&owned.pages),
+                Some(&def),
+                &raw.real_idxs,
+            );
+            let keyable = self.keyable(&name, &def, &raw);
+            let mut key_dirty = Vec::new();
+            for (i, now) in digests.iter().enumerate() {
+                let was = self
+                    .source_report
+                    .index_scopes
+                    .get(&(name.clone(), i as u16))
+                    .and_then(|s| s.digest);
+                let changed = match (was, now) {
+                    (Some(a), Some(b)) => a != *b,
+                    _ => keyable,
+                };
+                if !changed {
+                    continue;
+                }
+                if !keyable {
+                    return Err(WriteError::Unsupported(format!(
+                        "table {name} index {}: its rows changed, and an index of this \
+                         table cannot be rebuilt (a column without a key encoding, or \
+                         an index the checker does not fully understand)",
+                        index_label(&def, &raw, i)
+                    )));
+                }
+                key_dirty.push(i);
+            }
+            if !key_dirty.is_empty() {
+                plans.push((name, tdef, def, raw, owned.pages, key_dirty));
+            }
+        }
+        // One walk set for the whole save: a page two trees share is a defect.
+        let mut visited = BTreeSet::new();
+        for (name, tdef, def, raw, owned, key_dirty) in plans {
+            for i in key_dirty {
+                let label = index_label(&def, &raw, i);
+                self.rebuild_index(
+                    &Rebuild {
+                        table: &name,
+                        label: &label,
+                        tdef,
+                        def: &def,
+                        owned: &owned,
+                    },
+                    &raw.real_idxs[i],
+                    &mut visited,
+                )?;
+                rebuilt.insert((name.clone(), i as u16));
+            }
+        }
+        Ok(rebuilt)
+    }
+
+    /// Whether every real index of the table can be rebuilt: each column of
+    /// each has a key encoding and is no calculated column, no finding of the
+    /// source is about an index of the table, and every index has a gate
+    /// scope with a digest. B7 adds the relationship rules here.
+    fn keyable(&self, table: &str, def: &TableDef, raw: &RawTdef) -> bool {
+        let finding = self
+            .source_report
+            .findings
+            .iter()
+            .any(|f| f.object.as_deref() == Some(table) && f.index.is_some());
+        !finding
+            && raw.real_idxs.iter().enumerate().all(|(i, idx)| {
+                let scoped = self
+                    .source_report
+                    .index_scopes
+                    .get(&(table.to_string(), i as u16))
+                    .is_some_and(|s| s.digest.is_some());
+                scoped
+                    && !idx.cols.is_empty()
+                    && idx.cols.iter().all(|&(n, _)| {
+                        def.columns
+                            .iter()
+                            .find(|c| c.col_num == n)
+                            .is_some_and(|c| !c.is_calculated && KeyType::of(&c.col_type).is_some())
+                    })
+            })
+    }
+
+    /// Write the tree of the real index `idx` of one table again.
+    fn rebuild_index(
+        &mut self,
+        t: &Rebuild,
+        idx: &RawRealIdx,
+        visited: &mut BTreeSet<u32>,
+    ) -> Result<(), WriteError> {
+        let refuse = |why: String| {
+            WriteError::Unsupported(format!("table {} index {}: {why}", t.table, t.label))
+        };
+        let (tree, map) = {
+            let mut pc = Pages::new(&mut self.reader);
+            let tree = btree::walk(&mut pc, visited, idx.root);
+            let map = umap::decode(&mut pc, idx.usage_map)
+                .map_err(|e| refuse(format!("its usage map: {e}")))?;
+            (tree, map)
+        };
+        if let Some(d) = tree.defects.first() {
+            return Err(refuse(format!(
+                "its tree has a defect on page {}: {}",
+                d.page, d.detail
+            )));
+        }
+        if !tree.more.is_empty() {
+            return Err(refuse("its tree has defects".into()));
+        }
+        if !tree.pages.contains(&idx.root) || !tree.pages.is_subset(&map.pages) {
+            return Err(refuse(
+                "its tree has a page its usage map does not have".into(),
+            ));
+        }
+        let entries = index_entries(&mut Pages::new(&mut self.reader), t.owned, t.def, idx)
+            .map_err(&refuse)?;
+        let needed = pages_needed(&entries);
+        if needed == 0 {
+            return Err(refuse("its entries cannot be packed into pages".into()));
+        }
+        // The root keeps its number; the rest of the old tree follows
+        // ascending, then new pages. The surplus is the highest old pages.
+        let mut numbers = vec![idx.root];
+        numbers.extend(tree.pages.iter().copied().filter(|&p| p != idx.root));
+        let surplus = numbers.split_off(needed.min(numbers.len()));
+        let blank = vec![0u8; self.reader.format().page_size];
+        while numbers.len() < needed {
+            numbers.push(self.alloc_page(blank.clone(), &[idx.usage_map])?);
+        }
+        let images = build_tree(&entries, t.tdef, &numbers).map_err(&refuse)?;
+        for (page, image) in images {
+            self.reader.write_page(page, image)?;
+        }
+        for page in surplus {
+            // Only a page of this tree and of its map is ever given back.
+            if !tree.pages.contains(&page) || !map.pages.contains(&page) {
+                return Err(refuse(format!(
+                    "page {page} is not in both its old tree and its usage map"
+                )));
+            }
+            self.free_page(page, &[idx.usage_map])?;
+        }
+        Ok(())
+    }
+
     /// Give `table` a new empty data page, in its owned-pages map and, when it
     /// has one, its free-space map. Returns the page number.
     #[cfg_attr(
@@ -527,18 +779,24 @@ impl WriteSession {
     /// A page the map does not have stays absent. Like `map_add`, it needs an
     /// open staging scope.
     pub(crate) fn map_remove(&mut self, pg_row: u32, n: u32) -> Result<(), WriteError> {
+        self.map_clear(pg_row, n).map(|_| ())
+    }
+
+    /// [`map_remove`](Self::map_remove), saying whether the map had `n`.
+    fn map_clear(&mut self, pg_row: u32, n: u32) -> Result<bool, WriteError> {
         let (host, mut page, start, end) = self.map_row(pg_row)?;
         match page[start] {
             0 => {
+                let had = umap::inline_bit(&page[start..end], n) == Some(true);
                 if umap::inline_set(&mut page[start..end], n, false) {
                     self.reader.write_page(host, page)?;
                 }
-                Ok(())
+                Ok(had)
             }
             1 => {
                 let (_, ptr) = umap::reference_slot(&page[start..end], n)?;
                 if ptr == 0 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let mut map = self.reader.read_page_copy(ptr)?;
                 if map[0] != 0x05 {
@@ -546,9 +804,10 @@ impl WriteSession {
                         "usage map pointer to page {ptr}, which is not a bitmap page"
                     )));
                 }
+                let had = umap::map_page_has(&map, n);
                 umap::map_page_clear(&mut map, n);
                 self.reader.write_page(ptr, map)?;
-                Ok(())
+                Ok(had)
             }
             t => Err(WriteError::Unsupported(format!("a usage map of type {t}"))),
         }
@@ -575,6 +834,51 @@ impl WriteSession {
         umap::grow_global(&mut page, n)?;
         self.reader.write_page(host, page)?;
         Ok(())
+    }
+
+    /// Mark page `n` free in the global map (page 1, row 0): the inverse of
+    /// `clear_global`. Refused, with nothing written: a page at or past the
+    /// end of the file; a map that is not inline with start page 0; a page
+    /// the map does not cover (it is never grown here); a page that is free
+    /// already, which means the caller's idea of who owns it is wrong.
+    fn set_global_free(&mut self, n: u32) -> Result<(), WriteError> {
+        let bad = |why: String| WriteError::Unsupported(format!("freeing page {n}: {why}"));
+        let count = self.reader.page_count();
+        if n >= count {
+            return Err(bad(format!("the file has {count} pages")));
+        }
+        let (host, mut page, start, end) = self.map_row(1 << 8)?;
+        let row = &mut page[start..end];
+        if row[0] != 0 || row.len() < 5 || row[1..5] != [0; 4] {
+            return Err(bad("the global map is not inline with start page 0".into()));
+        }
+        match umap::inline_bit(row, n) {
+            None => return Err(bad("the global map does not cover it".into())),
+            Some(true) => return Err(bad("the global map already has it free".into())),
+            Some(false) => {}
+        }
+        if !umap::inline_set(row, n, true) {
+            return Err(bad("the global map does not cover it".into()));
+        }
+        self.reader.write_page(host, page)?;
+        Ok(())
+    }
+
+    /// Give page `n` back: remove it from each usage map of `maps` (it must
+    /// be in every one) and mark it free in the global map, as one staged
+    /// step. The content of the page is kept. Jackcess `deallocatePage`
+    /// likewise only touches the global map.
+    pub(crate) fn free_page(&mut self, n: u32, maps: &[u32]) -> Result<(), WriteError> {
+        self.staged(|s| {
+            for &map in maps {
+                if !s.map_clear(map, n)? {
+                    return Err(WriteError::Unsupported(format!(
+                        "freeing page {n}: the usage map in row {map:#x} does not have it"
+                    )));
+                }
+            }
+            s.set_global_free(n)
+        })
     }
 
     /// Add page `n` to the usage map in row `pg_row`, rewriting the row in
@@ -626,6 +930,41 @@ impl WriteSession {
     }
 }
 
+/// What `rebuild_index` needs to know of the table of the index.
+struct Rebuild<'a> {
+    table: &'a str,
+    /// How an error names the index.
+    label: &'a str,
+    /// The first page of the table definition, the owner of its index pages.
+    tdef: u32,
+    def: &'a TableDef,
+    /// The data pages of the table.
+    owned: &'a BTreeSet<u32>,
+}
+
+/// The real index `i` for a message: its number and the names of the logical
+/// indexes stored in it.
+fn index_label(def: &TableDef, raw: &RawTdef, i: usize) -> String {
+    let names: Vec<String> = raw
+        .logical
+        .iter()
+        .filter(|l| l.real as usize == i)
+        .filter_map(|l| def.indexes.get(l.name_index))
+        .map(|d| format!("\"{}\"", d.name))
+        .collect();
+    if names.is_empty() {
+        i.to_string()
+    } else {
+        format!("{i} ({})", names.join(", "))
+    }
+}
+
+// Test hook: make `rebuild_indexes` panic on this thread.
+#[cfg(test)]
+thread_local! {
+    static REBUILD_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The lock file Access keeps next to a database: `.ldb` for .mdb, `.laccdb`
 /// for .accdb, with the same stem. `None` for any other extension.
 #[cfg(any(unix, windows))]
@@ -674,13 +1013,27 @@ fn snapshot(r: &mut (impl Read + Seek)) -> Result<Vec<u8>, WriteError> {
 /// The bytes of the database as `reader` now reads, overlay included, in
 /// their stored form: page 0 with its header encrypted again, the others raw
 /// (a plain database has no per-page cipher).
-pub(crate) fn serialize(reader: &mut PageReader) -> Result<Vec<u8>, WriteError> {
+///
+/// `scopes_allowed` is how many staging scopes the caller has opened itself
+/// and knows about: 0 for anyone but the save, which opens exactly one (its
+/// save scope) after checking that none was open. Any scope open with 0
+/// allowed is refused. The reader has no scope count, so the number itself is
+/// not compared: the save's own pre-check stands in for it.
+///
+/// **After P3a this is not a valid output for a key-dirty session**: the
+/// overlay holds the rows of an insert or a delete but not the rebuilt
+/// indexes, so `serialize` emits stale ones. Only `save` and `save_to` rebuild
+/// them, check the bytes and give valid output.
+pub(crate) fn serialize(
+    reader: &mut PageReader,
+    scopes_allowed: usize,
+) -> Result<Vec<u8>, WriteError> {
     if !reader.is_plain() {
         return Err(WriteError::Unsupported(
             "a database with a page key or Office encryption".into(),
         ));
     }
-    if reader.in_scope() {
+    if reader.in_scope() && scopes_allowed == 0 {
         return Err(WriteError::Unsupported(
             "a staging scope is still open".into(),
         ));
@@ -714,6 +1067,9 @@ mod tests_fixtures;
 #[cfg(test)]
 #[path = "tests_place.rs"]
 mod tests_place;
+#[cfg(test)]
+#[path = "tests_rebuild.rs"]
+mod tests_rebuild;
 #[cfg(test)]
 #[path = "tests_save.rs"]
 mod tests_save;
@@ -787,7 +1143,7 @@ mod tests {
             r.commit();
             assert_eq!(r.dirty_pages().len(), r.page_count() as usize);
             assert!(
-                serialize(&mut r).unwrap() == bytes,
+                serialize(&mut r, 0).unwrap() == bytes,
                 "{}: output differs from the source",
                 path.display()
             );
@@ -811,7 +1167,7 @@ mod tests {
         r.write_page(0, p0).unwrap();
         r.write_page(k, pk).unwrap();
         r.commit();
-        let out = serialize(&mut r).unwrap();
+        let out = serialize(&mut r, 0).unwrap();
         assert_eq!(out.len(), src.len());
         let diff: Vec<usize> = (0..src.len()).filter(|&i| out[i] != src[i]).collect();
         assert_eq!(diff, [0x300, k as usize * PS + 100]);
@@ -828,7 +1184,7 @@ mod tests {
         r.begin();
         r.write_page(0, p0).unwrap();
         r.commit();
-        let out = serialize(&mut r).unwrap();
+        let out = serialize(&mut r, 0).unwrap();
         assert!(MASKED.contains(&at));
         // Stored masked: the byte is not the plaintext one.
         assert_ne!(out[at], plain);
@@ -842,9 +1198,12 @@ mod tests {
     fn serialize_refuses_an_open_scope_and_a_keyed_database() {
         let mut r = reader(load("V2003/testV2003.mdb"));
         r.begin();
-        assert!(matches!(serialize(&mut r), Err(WriteError::Unsupported(_))));
+        assert!(matches!(
+            serialize(&mut r, 0),
+            Err(WriteError::Unsupported(_))
+        ));
         r.rollback();
-        assert!(serialize(&mut r).is_ok());
+        assert!(serialize(&mut r, 0).is_ok());
 
         // A page key in the header, set through the header cipher.
         let mut bytes = load("V2003/testV2003.mdb");
@@ -854,7 +1213,7 @@ mod tests {
         let mut keyed = reader(bytes);
         assert!(!keyed.is_plain());
         assert!(matches!(
-            serialize(&mut keyed),
+            serialize(&mut keyed, 0),
             Err(WriteError::Unsupported(_))
         ));
     }
@@ -1055,7 +1414,7 @@ mod tests {
             assert_eq!(id.dev_ino, (m.dev(), m.ino()));
         }
         std::fs::write(&path, vec![0xAB; original.len()]).unwrap();
-        assert!(serialize(&mut s.reader).unwrap() == original);
+        assert!(serialize(&mut s.reader, 0).unwrap() == original);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1075,7 +1434,7 @@ mod tests {
         s.reader.begin();
         s.reader.write_page(5, p).unwrap();
         s.reader.commit();
-        assert!(serialize(&mut s.reader).unwrap() != std::fs::read(&path).unwrap());
+        assert!(serialize(&mut s.reader, 0).unwrap() != std::fs::read(&path).unwrap());
         let after = (
             Sha256::digest(std::fs::read(&path).unwrap()),
             std::fs::metadata(&path).unwrap().modified().unwrap(),

@@ -124,7 +124,7 @@ fn save_output_report_matches_reopened_bytes() {
             s.append_empty_data_page(table).unwrap();
         }
         let out = save_bytes(&mut s).unwrap();
-        assert!(out == serialize(&mut s.reader).unwrap(), "{file}");
+        assert!(out == serialize(&mut s.reader, 0).unwrap(), "{file}");
         let report = super::super::fsck(&mut super::super::tests::reader(out)).unwrap();
         let dirty = s.reader.dirty_pages();
         assert!(
@@ -240,7 +240,7 @@ fn save_overwrite_replaces() {
     std::fs::write(&dest, b"old").unwrap();
     s.save(&dest, true).unwrap();
     let out = std::fs::read(&dest).unwrap();
-    assert!(out == serialize(&mut s.reader).unwrap());
+    assert!(out == serialize(&mut s.reader, 0).unwrap());
     assert_eq!(out.len(), load(CLEAN).len() + 4096);
     assert!(std::fs::read(&source).unwrap() == load(CLEAN));
     assert_eq!(leftovers(&dir), Vec::<String>::new());
@@ -352,7 +352,7 @@ fn save_failure_leaves_no_tmp_and_session_usable() {
     s.append_empty_data_page("jobDB1").unwrap();
     let good = dir.join("good.mdb");
     s.save(&good, false).unwrap();
-    assert!(std::fs::read(&good).unwrap() == serialize(&mut s.reader).unwrap());
+    assert!(std::fs::read(&good).unwrap() == serialize(&mut s.reader, 0).unwrap());
     assert_eq!(leftovers(&dir), Vec::<String>::new());
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -28,7 +28,6 @@ const LEAF_TAIL: usize = 4;
 const NODE_TAIL: usize = 8;
 
 /// One entry of an index: the encoded key and the row it names.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IdxEntry {
     pub key: Vec<u8>,
@@ -56,7 +55,6 @@ const ORDER_ASCENDING: u8 = 0x01;
 /// derives what an entry must be from the other end, the tree.
 ///
 /// Any row that cannot be read, or whose key cannot be encoded, is an error.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn index_entries(
     pc: &mut Pages,
     owned: &BTreeSet<u32>,
@@ -312,7 +310,6 @@ fn plan(entries: &[IdxEntry]) -> Result<Plan, String> {
 
 /// How many pages [`build_tree`] makes of `entries`: the same packing, without
 /// the pages. 0 where `build_tree` refuses the entries.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn pages_needed(entries: &[IdxEntry]) -> usize {
     plan(entries).map_or(0, |p| p.pages())
 }
@@ -371,7 +368,6 @@ fn page_image(head: &Head, keys: &[&[u8]], fulls: &[Vec<u8>]) -> Result<Vec<u8>,
 /// `page_numbers`, which holds [`pages_needed`] numbers: the first is the
 /// root, the others go to the leaves left to right, then to each node level
 /// from the bottom up.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn build_tree(
     entries: &[IdxEntry],
     owner: u32,

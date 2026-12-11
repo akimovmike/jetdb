@@ -288,7 +288,7 @@ fn open(name: &str) -> WriteSession {
 
 pub(super) fn state(s: &mut WriteSession) -> (Vec<u8>, BTreeSet<u32>, u32) {
     (
-        serialize(&mut s.reader).unwrap(),
+        serialize(&mut s.reader, 0).unwrap(),
         s.reader.dirty_pages(),
         s.reader.page_count(),
     )
@@ -338,7 +338,7 @@ fn assert_clean_hosts(s: &WriteSession, table: &str, maps: &[u32]) {
 
 /// fsck of the serialized session: no `Error`, save-eligible.
 pub(super) fn check(s: &mut WriteSession) -> FsckReport {
-    let bytes = serialize(&mut s.reader).unwrap();
+    let bytes = serialize(&mut s.reader, 0).unwrap();
     let rep = fsck(&mut super::super::tests::reader(bytes)).unwrap();
     let errors: Vec<_> = rep
         .findings

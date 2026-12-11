@@ -137,7 +137,7 @@ fn add_row_refuses_256th_row_and_overfull() {
 
 fn state(s: &mut WriteSession) -> (Vec<u8>, BTreeSet<u32>, u32) {
     (
-        serialize(&mut s.reader).unwrap(),
+        serialize(&mut s.reader, 0).unwrap(),
         s.reader.dirty_pages(),
         s.reader.page_count(),
     )
@@ -600,7 +600,7 @@ fn lval_multi_page_fault_at_every_step_restores_state() {
             .unwrap_or_else(|d| panic!("{:?} {}", d.kind, d.detail));
         assert!(read_lval_data(&var, Some(&mut s.reader)).unwrap() == data);
         let rep = super::super::fsck(&mut super::super::tests::reader(
-            serialize(&mut s.reader).unwrap(),
+            serialize(&mut s.reader, 0).unwrap(),
         ))
         .unwrap();
         assert!(gate(

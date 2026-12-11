@@ -17,7 +17,6 @@ use crate::format::{db_header, JetVersion, ObjectType};
 use crate::table::{read_table_def, TableDef};
 
 mod indexes;
-#[cfg(test)]
 pub(in crate::write) use indexes::index_digests;
 
 /// How serious a finding is.

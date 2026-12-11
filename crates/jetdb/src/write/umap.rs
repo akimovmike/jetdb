@@ -153,6 +153,18 @@ pub(super) fn inline_set(row: &mut [u8], page: u32, on: bool) -> bool {
     true
 }
 
+/// Whether the bit of `page` is set in an inline map row `[0][start u32][bitmap]`;
+/// `None`: the page is outside the range of the map.
+pub(super) fn inline_bit(row: &[u8], page: u32) -> Option<bool> {
+    if row.len() < 5 {
+        return None;
+    }
+    let start = u32::from_le_bytes([row[1], row[2], row[3], row[4]]);
+    let off = page.checked_sub(start)?;
+    let byte = *row.get(5 + (off / 8) as usize)?;
+    Some(byte & (1 << (off % 8)) != 0)
+}
+
 /// Bytes of page-1 free space `grow_global` leaves, so that Access can still
 /// grow the global map itself.
 const GLOBAL_RESERVE: usize = 64;
@@ -309,4 +321,11 @@ pub(super) fn map_page_set(map: &mut [u8], page: u32) {
 pub(super) fn map_page_clear(map: &mut [u8], page: u32) {
     let bit = page % MAP_PAGE_BITS;
     map[4 + (bit / 8) as usize] &= !(1 << (bit % 8));
+}
+
+/// Whether the bit of `page` is set in the type-0x05 bitmap page `map` of its
+/// slot.
+pub(super) fn map_page_has(map: &[u8], page: u32) -> bool {
+    let bit = page % MAP_PAGE_BITS;
+    map[4 + (bit / 8) as usize] & (1 << (bit % 8)) != 0
 }
