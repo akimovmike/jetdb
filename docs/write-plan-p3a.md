@@ -650,3 +650,8 @@ R3 (fresh Sonnet, rc 0) found 1 P1 and no P0. The reviewer explicitly re-checked
 - comprehension-probe: 1 gap fixed (mask end semantics) (trial to 2027-01-15)
 - open P2 backlog: none. Every R1 P2 was folded.
 - disclosure: the planner run (`claude-run --role plan`) exited rc 3 (tree-changed: `target/`, a build directory; `git status` clean apart from `.serena/`). Its output was used rather than rerun.
+
+## Amendments after B1 (2026-12-11)
+- **Semantics 9 / K4 / D6 / OQ6:** B1's probe recorded `accepted` for both a repeated all-null key and a repeated partial-null key in a unique index without IGNORE NULLS, on Jet4, ACE12 and ACE14. B7 therefore lets keys with a null column repeat: only keys with no null column can collide. PK and Required-index columns still refuse nulls.
+- **Semantics 10 (Random AutoNumber):** the DAO-built `k_random` stored no `DefaultValue`, has the same column flags as an incremental AutoNumber, and Access numbered it 1..5. No file marker for Random is known (`docs/write-format-notes.md` §P3 fixtures). B6 keeps refusing an AutoNumber column with any `DefaultValue` and relies on the counter-below-column-max refusal to stop a real Random table. `autonumber_refuses_guid_and_random` becomes `autonumber_refuses_guid_and_random_like`: a GUID AutoNumber (`k_guidauto`) and a table whose column max exceeds the counter.
+- **B1:** `k_wide` has 3 000 rows, not 15 000; `p3_fixtures_open_and_select` asserts its root level ≥ 2 on every cohort.
