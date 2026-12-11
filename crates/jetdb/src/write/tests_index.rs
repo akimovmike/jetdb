@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use super::btree::{self, Entry};
-use super::ibuild::{build_tree, pages_needed, IdxEntry};
+use super::ibuild::{build_tree, index_entries, pages_needed, IdxEntry};
 use super::keys::{self, KeyColumn, KeyType};
 use super::pages::Pages;
 use super::rows::{self, tests_rows::for_each_table};
@@ -2533,4 +2533,306 @@ fn ignore_nulls_all_null_entry_is_error() {
         );
     }
     assert!(tried > 0, "no index of {IGNORE_NULLS} to build the case on");
+}
+
+// ---- B4: entries from rows ----
+
+/// Whether every column of `idx` is one the writer encodes keys for.
+fn key_encodable(def: &crate::table::TableDef, idx: &RawRealIdx) -> bool {
+    idx.cols.iter().all(|&(n, _)| {
+        def.columns
+            .iter()
+            .find(|c| c.col_num == n)
+            .is_some_and(|c| KeyType::of(&c.col_type).is_some() && !c.is_calculated)
+    })
+}
+
+/// What the oracle saw in one cohort.
+#[derive(Default, Debug)]
+struct Entered {
+    indexes: u64,
+    entries: u64,
+    /// Entries whose pointer names a stub.
+    moved: u64,
+    /// Indexes that ignore nulls, and those of them that left a row out.
+    ignore_nulls: u64,
+    /// Live rows of those indexes with every key column null (no entry) and
+    /// with some but not all null (an entry).
+    all_null_rows: u64,
+    part_null_rows: u64,
+    /// Indexes left out: not key-encodable, or the walk has defects.
+    unkeyed: u64,
+    unwalkable: u64,
+}
+
+#[test]
+fn entries_from_rows_equal_access_entries() {
+    use super::pages::FLAG_STUB;
+    let mut cohorts: BTreeMap<String, Entered> = BTreeMap::new();
+    let mut failures = Vec::new();
+    let mut cur: Option<(PathBuf, crate::file::PageReader, BTreeSet<u32>)> = None;
+    for_each_table(|version, t| {
+        if cur.as_ref().map(|c| &c.0) != Some(&t.path) {
+            let r = crate::file::PageReader::open(&t.path).expect("open");
+            cur = Some((t.path.clone(), r, BTreeSet::new()));
+        }
+        let (_, reader, visited) = cur.as_mut().unwrap();
+        let count = cohorts.entry(format!("{version:?}")).or_default();
+        let owned: BTreeSet<u32> = t.def.data_pages.iter().copied().collect();
+        for idx in &t.raw.real_idxs {
+            let mut pc = Pages::new(reader);
+            if !matches!(pc.page_type(idx.root), Ok(3 | 4)) || visited.contains(&idx.root) {
+                continue;
+            }
+            if !key_encodable(&t.def, idx) {
+                count.unkeyed += 1;
+                continue;
+            }
+            let tree = btree::walk(&mut pc, visited, idx.root);
+            if !tree.defects.is_empty() {
+                count.unwalkable += 1;
+                continue;
+            }
+            let want: Vec<(Vec<u8>, u32)> = idx_entries(&tree, &mut pc)
+                .into_iter()
+                .map(|e| (e.key, e.ptr))
+                .collect();
+            let got = match index_entries(&mut pc, &owned, &t.def, idx) {
+                Ok(g) => g,
+                Err(e) => {
+                    failures.push(format!("{} {} root {}: {e}", t.file, t.def.name, idx.root));
+                    continue;
+                }
+            };
+            count.indexes += 1;
+            count.entries += got.len() as u64;
+            for e in &got {
+                if pc.row(e.ptr).is_ok_and(|r| r.slot.flags == FLAG_STUB) {
+                    count.moved += 1;
+                }
+            }
+            if idx.flags & 2 != 0 {
+                count.ignore_nulls += 1;
+                // Live rows (stubs resolved, so the target slots) that a
+                // null-skipping index leaves out, all-null and part-null.
+                let has_var = t.def.columns.iter().any(|c| !c.is_fixed);
+                let nums: Vec<u16> = idx
+                    .cols
+                    .iter()
+                    .map(|&(n, _)| n)
+                    .filter(|n| {
+                        t.def.columns.iter().any(|c| {
+                            c.col_num == *n && c.col_type != crate::format::ColumnType::Boolean
+                        })
+                    })
+                    .collect();
+                let mut all_null = 0u64;
+                for row in &t.rows {
+                    let nulls = rows::null_columns(row, has_var, &nums)
+                        .unwrap_or_else(|d| panic!("{}", d.detail));
+                    if nums.len() == idx.cols.len() && nulls.iter().all(|&n| n) {
+                        all_null += 1;
+                    } else if nulls.iter().any(|&n| n) {
+                        count.part_null_rows += 1;
+                    }
+                }
+                count.all_null_rows += all_null;
+            }
+            let got: Vec<(Vec<u8>, u32)> = got.into_iter().map(|e| (e.key, e.ptr)).collect();
+            if got != want {
+                let at = got.iter().zip(&want).position(|(a, b)| a != b);
+                failures.push(format!(
+                    "{} {} root {}: {} entries from rows, {} in the tree, first difference at {at:?}",
+                    t.file,
+                    t.def.name,
+                    idx.root,
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+    });
+    let mut total = Entered::default();
+    for (name, c) in &cohorts {
+        println!("{name:6} {c:?}");
+        total.indexes += c.indexes;
+        total.entries += c.entries;
+        total.moved += c.moved;
+        total.ignore_nulls += c.ignore_nulls;
+        total.all_null_rows += c.all_null_rows;
+        total.part_null_rows += c.part_null_rows;
+        total.unwalkable += c.unwalkable;
+    }
+    println!("total  {total:?}");
+    assert!(
+        failures.is_empty(),
+        "{} failures, first 20: {:#?}",
+        failures.len(),
+        &failures[..failures.len().min(20)]
+    );
+    assert_eq!(
+        total.unwalkable, 0,
+        "an index of the corpus does not walk clean"
+    );
+    // The corpus must be there, not skipped.
+    assert!(total.indexes > 100 && total.entries > 10_000, "{total:?}");
+    // The IGNORE_NULLS indexes of the corpus that are key-encodable have no
+    // null row at all, so the null rule is not tested here: see
+    // `entries_skip_all_null_rows_only`.
+    assert!(total.ignore_nulls > 0, "{total:?}");
+}
+
+#[test]
+fn entries_point_at_header_slot_of_moved_row() {
+    use super::edit::{walk, Table};
+    use super::WriteSession;
+    use crate::data::Value;
+    use crate::write::pages::{FLAG_STUB, FLAG_TARGET};
+
+    let mut ran = 0;
+    for name in ["p2-jet4.mdb", "p2-ace14.accdb"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/write-fixtures")
+            .join(name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("skipped: {name} is absent");
+            continue;
+        };
+        let mut s = WriteSession::from_bytes(bytes).expect("session");
+        let t = Table::load(&mut s, "p2_keyed").expect("table");
+        let owned: BTreeSet<u32> = t.def.data_pages.iter().copied().collect();
+        assert_eq!(t.raw.real_idxs.len(), 1);
+        let idx = t.raw.real_idxs[0].clone();
+        let before = {
+            let mut pc = Pages::new(&mut s.reader);
+            index_entries(&mut pc, &owned, &t.def, &idx).expect("entries")
+        };
+        // A row of the fullest page grows (a 510-byte name does not fit the
+        // page), so it moves behind a stub.
+        let ids: Vec<_> = s
+            .rows("p2_keyed")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        let pages: BTreeSet<u32> = ids.iter().map(|i| i.page).collect();
+        let fullest = {
+            let mut pc = Pages::new(&mut s.reader);
+            pages
+                .into_iter()
+                .min_by_key(|&p| pc.get(p).unwrap().data.as_ref().unwrap().free)
+                .unwrap()
+        };
+        let id = *ids.iter().find(|i| i.page == fullest).unwrap();
+        let long = Value::Text("x".repeat(255));
+        assert_eq!(s.update("p2_keyed", &[id], &[("name", long)]).unwrap(), 1);
+
+        let t = Table::load(&mut s, "p2_keyed").expect("table");
+        let owned: BTreeSet<u32> = t.def.data_pages.iter().copied().collect();
+        let moved = walk(&mut s, &t)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.target)
+            .expect("the row moved behind a stub");
+        let header = id.pg_row();
+        let after = {
+            let mut pc = Pages::new(&mut s.reader);
+            assert_eq!(pc.row(header).unwrap().slot.flags, FLAG_STUB, "{name}");
+            assert_eq!(pc.row(moved.pg_row()).unwrap().slot.flags, FLAG_TARGET);
+            index_entries(&mut pc, &owned, &t.def, &idx).expect("entries")
+        };
+        let ptrs: BTreeSet<u32> = after.iter().map(|e| e.ptr).collect();
+        assert!(
+            ptrs.contains(&header),
+            "{name}: the header slot is an entry"
+        );
+        assert!(
+            !ptrs.contains(&moved.pg_row()),
+            "{name}: the target slot is no entry"
+        );
+        // The key is that of the target row, which only the name changed in:
+        // the entries are the same keys on the same pointers.
+        assert_eq!(after, before, "{name}");
+        assert_eq!(after.len(), 60, "{name}");
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("skipped: no P2 fixture");
+    }
+}
+
+#[test]
+fn entries_skip_all_null_rows_only() {
+    // The corpus's key-encodable IGNORE_NULLS indexes hold no null row, so
+    // the rule is tried on a scratch copy of the composite (two long
+    // columns) index of `COMP`: nulls are set in the rows' masks and the
+    // index is read with the IGNORE_NULLS flag on and off.
+    use crate::format::ColumnType;
+    let mut found: Option<(PathBuf, crate::table::TableDef, RawRealIdx)> = None;
+    for_each_table(|_, t| {
+        if found.is_some() {
+            return;
+        }
+        for idx in &t.raw.real_idxs {
+            let plain = idx.cols.iter().all(|&(n, _)| {
+                t.def
+                    .columns
+                    .iter()
+                    .any(|c| c.col_num == n && c.col_type == ColumnType::Long)
+            });
+            if idx.cols.len() == 2 && plain && key_encodable(&t.def, idx) && t.rows.len() > 4 {
+                found = Some((t.path.clone(), t.def.clone(), idx.clone()));
+                return;
+            }
+        }
+    });
+    let (path, def, idx) = found.expect("a composite Long index in the corpus");
+    let b = std::fs::read(&path).expect("read");
+    let owned: BTreeSet<u32> = def.data_pages.iter().copied().collect();
+    let entries_of = |bytes: &[u8], flags: u8| {
+        let mut r = reader(bytes.to_vec());
+        let mut pc = Pages::new(&mut r);
+        let mut idx = idx.clone();
+        idx.flags = flags;
+        index_entries(&mut pc, &owned, &def, &idx).expect("entries")
+    };
+    let base = entries_of(&b, 0);
+    let n = base.len();
+    assert!(n > 4);
+    // Rows to null: one in both key columns, one in the first only, one in
+    // the second only.
+    // (rows in place: the mask of a stub is not the row's).
+    let plain: Vec<u32> = {
+        let mut r = reader(b.clone());
+        let mut pc = Pages::new(&mut r);
+        base.iter()
+            .map(|e| e.ptr)
+            .filter(|&p| pc.row(p).is_ok_and(|r| r.slot.flags == 0))
+            .take(3)
+            .collect()
+    };
+    assert_eq!(plain.len(), 3);
+    let (both, first, second) = (plain[0], plain[1], plain[2]);
+    let (c0, c1) = (idx.cols[0].0, idx.cols[1].0);
+    let mut c = b.clone();
+    null_out(&mut c, both, c0);
+    null_out(&mut c, both, c1);
+    null_out(&mut c, first, c0);
+    null_out(&mut c, second, c1);
+
+    // Without the flag every row has an entry.
+    let all = entries_of(&c, 0);
+    assert_eq!(all.len(), n);
+    let ptrs: BTreeSet<u32> = all.iter().map(|e| e.ptr).collect();
+    assert_eq!(ptrs, base.iter().map(|e| e.ptr).collect());
+    // With it only the all-null row is left out.
+    let ignoring = entries_of(&c, 2);
+    let ptrs: BTreeSet<u32> = ignoring.iter().map(|e| e.ptr).collect();
+    assert_eq!(ignoring.len(), n - 1);
+    assert!(!ptrs.contains(&both), "the all-null row has no entry");
+    assert!(ptrs.contains(&first) && ptrs.contains(&second));
+    // The kept entries are the unflagged ones, in the same order.
+    let want: Vec<_> = all.into_iter().filter(|e| e.ptr != both).collect();
+    assert_eq!(ignoring, want);
 }

@@ -6,8 +6,15 @@
 //! per child but its last, which is the page's tail pointer. A node entry
 //! carries the last entry of the whole subtree of its child.
 
+use std::collections::BTreeSet;
+
 use super::btree::{TYPE_LEAF, TYPE_NODE};
-use super::pages::PAGE_SIZE;
+use super::keys::{self, KeyColumn, KeyType};
+use super::pages::{Pages, FLAG_STUB, FLAG_TARGET, PAGE_SIZE};
+use super::rows;
+use super::tdef_raw::RawRealIdx;
+use crate::format::ColumnType;
+use crate::table::{ColumnDef, TableDef};
 
 /// Where the entry mask starts.
 const MASK: usize = 27;
@@ -27,6 +34,116 @@ pub(super) struct IdxEntry {
     pub key: Vec<u8>,
     /// The data page in the upper three bytes, the row in the low one.
     pub ptr: u32,
+}
+
+/// The real-index flag: a row whose key columns are all null has no entry.
+const FLAG_IGNORE_NULLS: u8 = 0x02;
+/// Order byte of an index column: set for ascending.
+const ORDER_ASCENDING: u8 = 0x01;
+
+/// The entries an index must hold, from the live rows of the table whose
+/// data pages are `owned`, sorted by `(key, ptr)`.
+///
+/// The walk is over the owned pages ascending, the slots of each ascending,
+/// for the slots flagged 0 (a live row) or 0x4000 (a stub). A stub is the
+/// header of a moved row: the key comes from its target (0x8000), the
+/// pointer is the stub's own page and row (P2 L3). A target slot is never an
+/// entry of its own. With IGNORE_NULLS (flag 0x02) a row whose key columns
+/// are all null has none; a boolean is never null.
+///
+/// Key bytes come from the shared primitives `rows::key_columns` and
+/// `keys::encode` only: nothing here is used by the checker (D5), which
+/// derives what an entry must be from the other end, the tree.
+///
+/// Any row that cannot be read, or whose key cannot be encoded, is an error.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) fn index_entries(
+    pc: &mut Pages,
+    owned: &BTreeSet<u32>,
+    def: &TableDef,
+    idx: &RawRealIdx,
+) -> Result<Vec<IdxEntry>, String> {
+    let mut cols: Vec<&ColumnDef> = Vec::with_capacity(idx.cols.len());
+    let mut kcols: Vec<KeyColumn> = Vec::with_capacity(idx.cols.len());
+    for &(num, order) in &idx.cols {
+        let col = def
+            .columns
+            .iter()
+            .find(|c| c.col_num == num)
+            .ok_or_else(|| format!("index column {num} is not in the table"))?;
+        if col.is_calculated {
+            return Err(format!("index column {} is calculated", col.name));
+        }
+        let ty = KeyType::of(&col.col_type)
+            .ok_or_else(|| format!("{:?} column {} has no key encoding", col.col_type, col.name))?;
+        cols.push(col);
+        kcols.push(KeyColumn {
+            ty,
+            ascending: order & ORDER_ASCENDING != 0,
+        });
+    }
+    if cols.is_empty() {
+        return Err("an index with no columns".to_string());
+    }
+    let has_var = def.columns.iter().any(|c| !c.is_fixed);
+    // A boolean is its null-mask bit and never null.
+    let nullable: Vec<u16> = cols
+        .iter()
+        .filter(|c| c.col_type != ColumnType::Boolean)
+        .map(|c| c.col_num)
+        .collect();
+    let all_can_be_null = nullable.len() == cols.len();
+    let skip_nulls = idx.flags & FLAG_IGNORE_NULLS != 0;
+
+    let mut out = Vec::new();
+    for &page in owned {
+        let p = pc.get(page).map_err(|e| format!("page {page}: {e}"))?;
+        let Some(data) = &p.data else {
+            return Err(format!("page {page} is not a data page"));
+        };
+        for (slot, s) in data.slots.iter().enumerate() {
+            if s.flags != 0 && s.flags != FLAG_STUB {
+                continue;
+            }
+            let row_no = u8::try_from(slot).map_err(|_| format!("page {page} has row {slot}"))?;
+            let ptr = page << 8 | u32::from(row_no);
+            let head = pc.row(ptr)?;
+            let target;
+            let row: &[u8] = if s.flags == FLAG_STUB {
+                let to = head
+                    .bytes()
+                    .get(..4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .ok_or_else(|| format!("stub {ptr:#x} is shorter than a pointer"))?;
+                if !owned.contains(&(to >> 8)) {
+                    return Err(format!("stub {ptr:#x} points outside the table: {to:#x}"));
+                }
+                target = pc.row(to)?;
+                if target.slot.flags != FLAG_TARGET {
+                    return Err(format!(
+                        "stub {ptr:#x} points at {to:#x}, flagged {:#x}, not a moved row",
+                        target.slot.flags
+                    ));
+                }
+                target.bytes()
+            } else {
+                head.bytes()
+            };
+            if skip_nulls && all_can_be_null {
+                let nulls = rows::null_columns(row, has_var, &nullable)
+                    .map_err(|d| format!("row {ptr:#x}: {}", d.detail))?;
+                if nulls.iter().all(|&n| n) {
+                    continue;
+                }
+            }
+            let raw = rows::key_columns(row, has_var, &cols)
+                .map_err(|d| format!("row {ptr:#x}: {}", d.detail))?;
+            let key = keys::encode(&kcols, &raw).map_err(|e| format!("row {ptr:#x}: {e}"))?;
+            out.push(IdxEntry { key, ptr });
+        }
+    }
+    out.sort_by(|a, b| (&a.key, a.ptr).cmp(&(&b.key, b.ptr)));
+    Ok(out)
 }
 
 /// Pages of one level: page `i` covers items `start..end` of the level
