@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::Path;
 
-use super::super::edit::{walk, Op, RowId, Table};
+use super::super::edit::{walk, AutoAssign, Op, RowId, Table};
 use super::super::pages::{parse_data_page, DataPage, Pages, FLAG_DELETED, FLAG_STUB, FLAG_TARGET};
 use super::super::rows::{raw_row, Encoded, RawRow};
 use super::super::tdef_raw::{self, RawTdef};
@@ -1844,17 +1844,38 @@ fn refuses_replication_columns() {
 
 #[test]
 fn refuses_autonumber() {
+    // B6: a Long AutoNumber with no DefaultValue no longer refuses the table
+    // (the insert numbers it); a value given for it still refuses, and so does
+    // an insert whose AutoNumber was not assigned.
     // A real table: MSysNameMap carries an AutoNumber Id.
     if let Some(mut s) = corpus_session("V2000/indexTestV2000.mdb") {
         let t = Table::load(&mut s, "MSysNameMap").unwrap();
-        only_insert_refuses(&t, &["MSysNameMap", "column Id", "AutoNumber"]);
+        t.refuse_table(Op::Insert).unwrap();
+        let m = refusal(t.plan_insert(&[("Id", Value::Long(1))]));
+        assert!(m.contains("MSysNameMap") && m.contains("column Id") && m.contains("AutoNumber"));
         save(&mut s);
     }
     let mut t = clean_table();
     let mut c = col("id", ColumnType::Long, 2, true, 4, 4);
     c.flags |= column_flags::AUTO_LONG;
     t.def.columns.push(c);
-    only_insert_refuses(&t, &["column id", "AutoNumber"]);
+    t.raw.max_cols = 3;
+    t.refuse_table(Op::Insert).unwrap();
+    // A given value refuses.
+    let m = refusal(t_insert(
+        &t,
+        &[("id", Value::Long(1)), ("n", Value::Long(1))],
+    ));
+    assert!(m.contains("column id") && m.contains("AutoNumber"), "{m}");
+    // No assigned value (`assign_auto` not run): refuses rather than a NULL id.
+    let m = refusal(t_insert(&t, &int_str(1, "a")));
+    assert!(m.contains("column id") && m.contains("AutoNumber"), "{m}");
+    // Assigned: the row has the id.
+    t.auto = Some(AutoAssign {
+        col_num: 2,
+        value: 7,
+    });
+    t_insert(&t, &int_str(1, "a")).unwrap();
 }
 
 #[test]
@@ -2614,4 +2635,397 @@ fn update_variable_binary_roundtrips() {
         !written.is_empty(),
         "no variable Binary column the session can update"
     );
+}
+
+// -- AutoNumber (B6) ---------------------------------------------------------
+
+const P3_FILES: [&str; 3] = ["p3-jet4.mdb", "p3-ace12.accdb", "p3-ace14.accdb"];
+
+/// Every P3 fixture that is present, as a session.
+fn p3_sessions() -> Vec<(&'static str, WriteSession)> {
+    P3_FILES
+        .iter()
+        .filter_map(|&name| Some((name, WriteSession::from_bytes(fixture(name)?).unwrap())))
+        .collect()
+}
+
+/// The AutoNumber counter of the table definition (+20 of its first page).
+fn counter_of(bytes_of_tdef: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes_of_tdef[20..24].try_into().unwrap())
+}
+
+fn counter(s: &mut WriteSession, table: &str) -> u32 {
+    let tdef = Table::load(s, table).unwrap().page;
+    counter_of(&s.reader.read_page_copy(tdef).unwrap())
+}
+
+/// A raw edit of the counter, as a synthetic file would carry.
+fn set_counter(s: &mut WriteSession, table: &str, v: u32) {
+    let tdef = Table::load(s, table).unwrap().page;
+    let mut page = s.reader.read_page_copy(tdef).unwrap();
+    put_u32(&mut page, 20, v);
+    s.reader.raw_overlay_insert(tdef, page);
+}
+
+/// The ids of the AutoNumber column `id` of `table`, in row order.
+fn ids_of(s: &mut WriteSession, table: &str) -> Vec<i32> {
+    s.rows(table)
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| match v[0] {
+            Value::Long(n) => n,
+            ref other => panic!("id is {other:?}"),
+        })
+        .collect()
+}
+
+fn ins(s: &mut WriteSession, text: &str) -> Result<RowId, WriteError> {
+    s.insert("k_auto_noidx", &[("t", Value::Text(text.into()))])
+}
+
+#[test]
+fn autonumber_assigns_counter_plus_one_and_writes_tdef() {
+    for (name, mut s) in p3_sessions() {
+        let before = ids_of(&mut s, "k_auto_noidx");
+        let max = *before.iter().max().unwrap();
+        assert_eq!(before.len(), 10, "{name}");
+        assert_eq!(counter(&mut s, "k_auto_noidx"), max as u32, "{name}: E8");
+        let a = ins(&mut s, "first").unwrap();
+        assert_eq!(counter(&mut s, "k_auto_noidx"), max as u32 + 1, "{name}");
+        let b = ins(&mut s, "second").unwrap();
+        assert_eq!(counter(&mut s, "k_auto_noidx"), max as u32 + 2, "{name}");
+        assert_eq!(tdef_count(&mut s, "k_auto_noidx"), 12, "{name}");
+        let rows = s.rows("k_auto_noidx").unwrap();
+        for (id, text, n) in [(a, "first", max + 1), (b, "second", max + 2)] {
+            let (_, v) = rows.iter().find(|(r, _)| *r == id).unwrap();
+            assert_eq!(v, &vec![Value::Long(n), Value::Text(text.into())], "{name}");
+        }
+        check_gate(&mut s);
+        // `save_to` runs fsck and the gate; the output reads back through the
+        // plain reader, counter included.
+        let out = save(&mut s);
+        let tdef = tdef_page_of(&out, "k_auto_noidx") as usize;
+        let size = s.reader.format().page_size;
+        assert_eq!(
+            counter_of(&out[tdef * size..]),
+            max as u32 + 2,
+            "{name}: saved counter"
+        );
+        let plain = plain_rows(out, "k_auto_noidx");
+        assert_eq!(plain.len(), 12, "{name}");
+        assert_eq!(
+            plain[10..].to_vec(),
+            vec![
+                vec![Value::Long(max + 1), Value::Text("first".into())],
+                vec![Value::Long(max + 2), Value::Text("second".into())],
+            ],
+            "{name}"
+        );
+        assert_eq!(plain[..10].len(), before.len());
+    }
+}
+
+#[test]
+fn autonumber_not_moved_by_delete() {
+    for (name, mut s) in p3_sessions() {
+        let rows = s.rows("k_auto_noidx").unwrap();
+        let last: Vec<RowId> = rows[7..].iter().map(|(id, _)| *id).collect();
+        assert_eq!(s.delete("k_auto_noidx", &last).unwrap(), 3);
+        // E8b: the counter stays above the column maximum.
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 10, "{name}");
+        assert_eq!(*ids_of(&mut s, "k_auto_noidx").iter().max().unwrap(), 7);
+        ins(&mut s, "after delete").unwrap();
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 11, "{name}");
+        let ids = ids_of(&mut s, "k_auto_noidx");
+        assert_eq!(
+            ids.last(),
+            Some(&11),
+            "{name}: an id of a deleted row is not reused"
+        );
+        // Delete everything, including the new row: the counter still holds.
+        let all: Vec<RowId> = s
+            .rows("k_auto_noidx")
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        s.delete("k_auto_noidx", &all).unwrap();
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 11, "{name}");
+        ins(&mut s, "from empty").unwrap();
+        assert_eq!(ids_of(&mut s, "k_auto_noidx"), vec![12], "{name}");
+        save(&mut s);
+    }
+}
+
+#[test]
+fn autonumber_refuses_overflow() {
+    for (name, mut s) in p3_sessions() {
+        for bad in [i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            set_counter(&mut s, "k_auto_noidx", bad);
+            refused_with(
+                &mut s,
+                &["k_auto_noidx", "column id", "counter", "range"],
+                |s| ins(s, "x"),
+            );
+        }
+        // The last counter that can still be assigned is i32::MAX - 1: the
+        // row gets i32::MAX, and the next insert refuses.
+        set_counter(&mut s, "k_auto_noidx", i32::MAX as u32 - 1);
+        ins(&mut s, "last").unwrap();
+        assert_eq!(counter(&mut s, "k_auto_noidx"), i32::MAX as u32, "{name}");
+        assert_eq!(ids_of(&mut s, "k_auto_noidx").last(), Some(&i32::MAX));
+        refused_with(&mut s, &["range"], |s| ins(s, "x"));
+    }
+}
+
+#[test]
+fn autonumber_refuses_counter_below_column_max() {
+    for (name, mut s) in p3_sessions() {
+        set_counter(&mut s, "k_auto_noidx", 9);
+        refused_with(&mut s, &["k_auto_noidx", "column id", "below", "10"], |s| {
+            ins(s, "x")
+        });
+        // Equal to the maximum is the normal case; above it is E8b.
+        set_counter(&mut s, "k_auto_noidx", 10);
+        ins(&mut s, "equal").unwrap();
+        set_counter(&mut s, "k_auto_noidx", 50);
+        ins(&mut s, "above").unwrap();
+        assert_eq!(
+            ids_of(&mut s, "k_auto_noidx")[10..].to_vec(),
+            vec![11, 51],
+            "{name}"
+        );
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 51, "{name}");
+    }
+}
+
+#[test]
+fn autonumber_refuses_explicit_value() {
+    for (name, mut s) in p3_sessions() {
+        for v in [Value::Long(99), Value::Null] {
+            refused_with(&mut s, &["k_auto_noidx", "column id", "AutoNumber"], |s| {
+                s.insert(
+                    "k_auto_noidx",
+                    &[("id", v.clone()), ("t", Value::Text("x".into()))],
+                )
+            });
+        }
+        // Setting it by update refuses as before.
+        let id = s.rows("k_auto_noidx").unwrap()[0].0;
+        refused_with(&mut s, &["column id", "AutoNumber"], |s| {
+            s.update("k_auto_noidx", &[id], &[("id", Value::Long(50))])
+        });
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 10, "{name}");
+    }
+}
+
+/// The id of the row `n` of `k_auto_noidx` raised to `v` by a raw page edit.
+fn raise_id(s: &mut WriteSession, n: usize, v: i32) {
+    let def = Table::load(s, "k_auto_noidx").unwrap().def;
+    let at = def.columns.iter().find(|c| c.name == "id").unwrap();
+    assert!(at.is_fixed);
+    let (rid, _) = s.rows("k_auto_noidx").unwrap()[n].clone();
+    let (mut page, parsed) = data_page(s, rid.page);
+    let slot = parsed.slots[usize::from(rid.row)];
+    let off = slot.start + 2 + usize::from(at.fixed_offset);
+    page[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    s.reader.raw_overlay_insert(rid.page, page);
+}
+
+#[test]
+fn autonumber_refuses_guid_and_random_like() {
+    for (name, mut s) in p3_sessions() {
+        // A GUID AutoNumber refuses at the table level, whatever the index.
+        let t = Table::load(&mut s, "k_guidauto").unwrap();
+        let m = refusal(t.refuse_unassignable_auto());
+        assert!(
+            m.contains("k_guidauto") && m.contains("column id") && m.contains("GUID"),
+            "{name}: {m}"
+        );
+        refused_with(&mut s, &["k_guidauto"], |s| {
+            s.insert("k_guidauto", &[("v", Value::Long(1))])
+        });
+
+        // A Random-like table: a column maximum above the counter.
+        raise_id(&mut s, 3, 2_000_000_000);
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 10, "{name}");
+        refused_with(&mut s, &["k_auto_noidx", "below", "2000000000"], |s| {
+            ins(s, "x")
+        });
+
+        // k_random stores nothing that marks it, and Access numbered it like an
+        // incremental AutoNumber, so it inserts.
+        s.insert("k_random", &[("v", Value::Long(60))]).unwrap();
+        assert_eq!(counter(&mut s, "k_random"), 6, "{name}");
+        let rows = s.rows("k_random").unwrap();
+        assert_eq!(rows.last().unwrap().1[0], Value::Long(6), "{name}");
+        save(&mut s);
+    }
+}
+
+#[test]
+fn autonumber_refuses_unassignable_shapes() {
+    let auto = |name: &str, ty: ColumnType, num: u16, flag: u8| {
+        let mut c = col(name, ty, num, true, 4, 4);
+        c.flags |= flag;
+        c
+    };
+    // A DefaultValue on the Long AutoNumber.
+    let mut t = clean_table();
+    t.def
+        .columns
+        .push(auto("id", ColumnType::Long, 2, column_flags::AUTO_LONG));
+    t.refuse_table(Op::Insert).unwrap();
+    let with = with_col_prop(t, "id", "DefaultValue", Value::Text("GenUniqueID()".into()));
+    let m = refusal(with.refuse_table(Op::Insert));
+    assert!(with.refuse_table(Op::Delete).is_ok());
+    assert!(m.contains("column id") && m.contains("DefaultValue"), "{m}");
+    // A second AutoNumber.
+    let mut t = clean_table();
+    t.def
+        .columns
+        .push(auto("a", ColumnType::Long, 2, column_flags::AUTO_LONG));
+    t.def
+        .columns
+        .push(auto("b", ColumnType::Long, 3, column_flags::AUTO_LONG));
+    let m = refusal(t.refuse_table(Op::Insert));
+    assert!(m.contains("2 AutoNumber") && m.contains("a, b"), "{m}");
+    // A GUID AutoNumber, by flag.
+    let mut t = clean_table();
+    t.def
+        .columns
+        .push(auto("g", ColumnType::Guid, 2, column_flags::AUTO_UUID));
+    let m = refusal(t.refuse_table(Op::Insert));
+    assert!(m.contains("column g") && m.contains("GUID"), "{m}");
+    // A GUID column whose default is GenGUID(), with no flag.
+    let mut t = clean_table();
+    t.def.columns.push(auto("g", ColumnType::Guid, 2, 0));
+    let t = with_col_prop(t, "g", "DefaultValue", Value::Text("GenGUID()".into()));
+    let m = refusal(t.refuse_table(Op::Insert));
+    assert!(m.contains("column g") && m.contains("GenGUID"), "{m}");
+    // A complex AutoNumber (the ID of a hidden table).
+    let mut t = clean_table();
+    let mut c = auto("files", ColumnType::ComplexType, 2, column_flags::AUTO_LONG);
+    c.complex_id = Some(7);
+    t.def.columns.push(c);
+    let m = refusal(t.refuse_table(Op::Insert));
+    assert!(m.contains("column files"), "{m}");
+    // The clean Long AutoNumber is allowed.
+    let mut t = clean_table();
+    t.def
+        .columns
+        .push(auto("id", ColumnType::Long, 2, column_flags::AUTO_LONG));
+    t.refuse_table(Op::Insert).unwrap();
+}
+
+#[test]
+fn autonumber_fault_restores_counter() {
+    for (name, mut s) in p3_sessions() {
+        let (first, steps) = fault_everywhere(&mut s, |s| ins(s, "one"));
+        // The data page, and the table definition with count and counter.
+        assert!(steps >= 2, "{name}: {steps} steps");
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 11, "{name}");
+        let (second, steps) = fault_everywhere(&mut s, |s| ins(s, "two"));
+        assert_eq!((steps, second.page), (2, first.page), "{name}");
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 12, "{name}");
+        assert_eq!(ids_of(&mut s, "k_auto_noidx")[10..].to_vec(), vec![11, 12]);
+        // A delete does not move it, at any step.
+        let (n, _) = fault_everywhere(&mut s, |s| s.delete("k_auto_noidx", &[first]));
+        assert_eq!(n, 1);
+        assert_eq!(counter(&mut s, "k_auto_noidx"), 12, "{name}");
+        check_gate(&mut s);
+        save(&mut s);
+    }
+}
+
+#[test]
+fn tdef_autonumber_matches_corpus() {
+    use crate::catalog::read_catalog;
+    use crate::format::{JetVersion, ObjectType};
+    fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                collect(&p, out);
+            } else if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("mdb" | "accdb")
+            ) {
+                out.push(p);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+    let mut files = Vec::new();
+    if root.is_dir() {
+        collect(&root, &mut files);
+    }
+    let (mut checked, mut equal, mut above) = (0, 0, 0);
+    for path in files {
+        let Ok(mut reader) = PageReader::open(&path) else {
+            continue;
+        };
+        if reader.header().version == JetVersion::Jet3 {
+            continue;
+        }
+        let Ok(catalog) = read_catalog(&mut reader) else {
+            continue;
+        };
+        for e in catalog
+            .iter()
+            .filter(|e| e.object_type == ObjectType::Table)
+        {
+            let Ok(def) = read_table_def(&mut reader, &e.name, e.table_page) else {
+                continue;
+            };
+            let Some(k) = def
+                .columns
+                .iter()
+                .position(|c| c.is_auto_number() && c.col_type == ColumnType::Long)
+            else {
+                continue;
+            };
+            let Ok(res) = read_table_rows(&mut reader, &def) else {
+                continue;
+            };
+            if res.skipped_rows != 0 {
+                continue;
+            }
+            let max = res
+                .rows
+                .iter()
+                .filter_map(|r| match r[k] {
+                    Value::Long(n) => Some(i64::from(n)),
+                    _ => None,
+                })
+                .max();
+            let Some(max) = max else { continue };
+            let page = reader.read_page_copy(e.table_page).unwrap();
+            let counter = i64::from(counter_of(&page));
+            // E8: the counter is the last number assigned. E8c (below the
+            // maximum) is in no corpus file.
+            assert!(
+                counter >= max,
+                "{}: {}: counter {counter} below the maximum {max}",
+                path.display(),
+                e.name
+            );
+            checked += 1;
+            if counter == max {
+                equal += 1;
+            } else {
+                above += 1;
+            }
+        }
+    }
+    if checked == 0 {
+        eprintln!("skipping: no corpus table with rows and a Long AutoNumber");
+        return;
+    }
+    eprintln!("tdef_autonumber_matches_corpus: {checked} tables, {equal} equal, {above} above");
+    assert!(equal > 0, "E8: no table with the counter at the maximum");
 }
