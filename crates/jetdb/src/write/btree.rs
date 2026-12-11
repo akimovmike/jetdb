@@ -183,6 +183,10 @@ pub(super) struct Tree {
     pub defects: Vec<TreeDefect>,
     /// Defects of each kind beyond those listed.
     pub more: BTreeMap<FindingKind, usize>,
+    /// Whether every non-root node level is chained prev/next left to right
+    /// in child order, with 0 at both ends. Informational: no finding is
+    /// raised for it; only the gate scope's `checked` flag consumes it.
+    pub node_chain_ok: bool,
 }
 
 /// The last entry of a subtree.
@@ -208,6 +212,9 @@ struct Walker<'p, 'f> {
     probes: u32,
     /// The walk gave up: it named more pages than the file holds.
     stopped: bool,
+    /// The last node page seen at each depth below the root: `(page, next)`.
+    node_prev: BTreeMap<usize, (u32, u32)>,
+    node_chain_ok: bool,
 }
 
 /// Walk the tree under `root`, a page of type 0x03 or 0x04. `visited` holds
@@ -222,8 +229,14 @@ pub(super) fn walk(pc: &mut Pages, visited: &mut BTreeSet<u32>, root: u32) -> Tr
         tree: Tree::default(),
         probes: 0,
         stopped: false,
+        node_prev: BTreeMap::new(),
+        node_chain_ok: true,
     };
     w.visit(root, None, 0);
+    if w.node_prev.values().any(|&(_, next)| next != 0) {
+        w.node_chain_ok = false;
+    }
+    w.tree.node_chain_ok = w.node_chain_ok && !w.stopped;
     if let Some(p) = &w.prev {
         if p.next != 0 {
             w.defect(
@@ -328,10 +341,27 @@ impl Walker<'_, '_> {
             );
         }
         if ip.node {
+            if depth > 0 {
+                self.chain_node(page_no, &ip, depth);
+            }
             self.node(page_no, &ip, depth)
         } else {
             self.leaf(page_no, &ip)
         }
+    }
+
+    /// Record a non-root node page in the chain of its level: the pages of a
+    /// level are met left to right, so each must name the one before it as
+    /// `prev`, and be named as `next` by it; the ends hold 0.
+    fn chain_node(&mut self, page_no: u32, ip: &IndexPage, depth: usize) {
+        let ok = match self.node_prev.get(&depth) {
+            None => ip.prev == 0,
+            Some(&(p, next)) => next == page_no && ip.prev == p,
+        };
+        if !ok {
+            self.node_chain_ok = false;
+        }
+        self.node_prev.insert(depth, (page_no, ip.next));
     }
 
     fn node(&mut self, page_no: u32, ip: &IndexPage, depth: usize) -> Last {

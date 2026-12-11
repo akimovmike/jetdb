@@ -135,7 +135,7 @@ fn assert_refused_with_inherited(
     touched: &BTreeSet<u32>,
     inherited: &Finding,
 ) {
-    let refused = gate(out, &fx.src, touched).expect_err("the gate must refuse");
+    let refused = gate(out, &fx.src, touched, &BTreeSet::new()).expect_err("the gate must refuse");
     assert!(
         refused.contains(inherited),
         "the refused list lacks the inherited finding {inherited:?}: {refused:#?}"
@@ -163,10 +163,15 @@ fn gate_index_finding_passes_non_key_byte_change() {
     let (out, touched) = fx.patch(page as u32, |b| b[e % PS] ^= 0x01);
     assert_eq!(touched, BTreeSet::from([page as u32]));
     assert_eq!(out.findings, fx.src.findings, "only the data changed");
-    assert_eq!(gate(&out, &fx.src, &touched), Ok(()));
+    assert_eq!(gate(&out, &fx.src, &touched, &BTreeSet::new()), Ok(()));
     // The P1 rule refuses: the touched page belongs to the table.
-    let refused = gate(&without_index(&out), &without_index(&fx.src), &touched)
-        .expect_err("a whole-table rule refuses a write to a data page");
+    let refused = gate(
+        &without_index(&out),
+        &without_index(&fx.src),
+        &touched,
+        &BTreeSet::new(),
+    )
+    .expect_err("a whole-table rule refuses a write to a data page");
     assert!(refused.iter().all(|f| f.object.as_deref() == Some(TABLE)));
 }
 
@@ -255,16 +260,22 @@ fn gate_index_finding_refused_without_digest() {
                 root: 7,
                 pages: BTreeSet::from([3, 7]),
                 digest,
+                checked: true,
             },
         )]),
     };
     let touched = BTreeSet::from([9]);
     // Equal digests pass: the report is only refused for lacking one.
     assert_eq!(
-        gate(&rep(Some([5; 32])), &rep(Some([5; 32])), &touched),
+        gate(
+            &rep(Some([5; 32])),
+            &rep(Some([5; 32])),
+            &touched,
+            &BTreeSet::new()
+        ),
         Ok(())
     );
-    let refused = gate(&rep(None), &rep(None), &touched).expect_err("no digest");
+    let refused = gate(&rep(None), &rep(None), &touched, &BTreeSet::new()).expect_err("no digest");
     assert_eq!(refused, [finding]);
 }
 
@@ -352,4 +363,103 @@ fn index_digest_changes_on_one_pointer_or_key_byte() {
         assert!(c.is_some());
         assert_ne!(c, o);
     }
+}
+
+/// A one-index report for table `T`: `findings` about index 0 and the scope
+/// of that index (`None` leaves it out), equal digest, pages `{3, 7}`.
+fn rebuilt_rep(findings: Vec<Finding>, checked: Option<bool>) -> FsckReport {
+    FsckReport {
+        findings,
+        stats: Default::default(),
+        save_eligible: true,
+        object_pages: BTreeMap::from([("T".to_string(), BTreeSet::from([3, 7, 9]))]),
+        index_scopes: checked
+            .map(|checked| {
+                (
+                    ("T".to_string(), 0),
+                    IndexScope {
+                        root: 7,
+                        pages: BTreeSet::from([3, 7]),
+                        digest: Some([5; 32]),
+                        checked,
+                    },
+                )
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn inherited_warning() -> Finding {
+    Finding {
+        severity: Severity::Warning,
+        kind: FindingKind::IndexPagesMismatch,
+        object: Some("T".into()),
+        page: Some(7),
+        index: Some(0),
+        detail: "index 0: a warning the source already had".into(),
+    }
+}
+
+fn rebuilt_zero() -> BTreeSet<(String, u16)> {
+    BTreeSet::from([("T".to_string(), 0)])
+}
+
+#[test]
+fn gate_refuses_inherited_finding_on_rebuilt_index() {
+    let f = inherited_warning();
+    let out = rebuilt_rep(vec![f.clone()], Some(true));
+    let src = rebuilt_rep(vec![f.clone()], Some(true));
+    let touched = BTreeSet::from([9]);
+    // The same finding, the same scope, no touched page of the index: the
+    // inherited rule lets it through when the index was not rebuilt.
+    assert_eq!(gate(&out, &src, &touched, &BTreeSet::new()), Ok(()));
+    // Rebuilt: it never passes, and the verified scope adds nothing else.
+    assert_eq!(gate(&out, &src, &touched, &rebuilt_zero()), Err(vec![f]));
+    // Another index of the table being rebuilt does not refuse this one.
+    let other = BTreeSet::from([("T".to_string(), 1)]);
+    let refused = gate(&out, &src, &touched, &other).expect_err("scope of index 1 is missing");
+    assert!(refused
+        .iter()
+        .all(|f| f.kind == FindingKind::IndexNotVerified && f.index == Some(1)));
+}
+
+#[test]
+fn gate_refuses_rebuilt_index_not_checked() {
+    let touched = BTreeSet::new();
+    let src = rebuilt_rep(vec![], Some(true));
+    // Verified: passes.
+    assert_eq!(
+        gate(
+            &rebuilt_rep(vec![], Some(true)),
+            &src,
+            &touched,
+            &rebuilt_zero()
+        ),
+        Ok(())
+    );
+    // Not checked, and no scope at all: both are refused with the new kind.
+    for (out, why) in [
+        (rebuilt_rep(vec![], Some(false)), "not checked"),
+        (rebuilt_rep(vec![], None), "no scope"),
+    ] {
+        let refused = gate(&out, &src, &touched, &rebuilt_zero()).expect_err(why);
+        assert_eq!(refused.len(), 1, "{why}: {refused:?}");
+        let f = &refused[0];
+        assert_eq!(f.severity, Severity::Error, "{why}");
+        assert_eq!(f.kind, FindingKind::IndexNotVerified, "{why}");
+        assert_eq!(f.object.as_deref(), Some("T"), "{why}");
+        assert_eq!(f.index, Some(0), "{why}");
+        assert!(f.detail.contains("not verified"), "{why}: {}", f.detail);
+    }
+    // The same reports pass when the index was not rebuilt.
+    assert_eq!(
+        gate(
+            &rebuilt_rep(vec![], Some(false)),
+            &src,
+            &touched,
+            &BTreeSet::new()
+        ),
+        Ok(())
+    );
 }

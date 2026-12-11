@@ -353,7 +353,12 @@ pub(super) fn check(s: &mut WriteSession) -> FsckReport {
 /// `check` and the gate against the source.
 pub(super) fn check_gate(s: &mut WriteSession) {
     let rep = check(s);
-    if let Err(f) = gate(&rep, &s.source_report, &s.reader.dirty_pages()) {
+    if let Err(f) = gate(
+        &rep,
+        &s.source_report,
+        &s.reader.dirty_pages(),
+        &BTreeSet::new(),
+    ) {
         panic!("gate refused: {f:#?}");
     }
 }

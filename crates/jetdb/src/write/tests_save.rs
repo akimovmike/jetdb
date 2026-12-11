@@ -127,7 +127,10 @@ fn save_output_report_matches_reopened_bytes() {
         assert!(out == serialize(&mut s.reader).unwrap(), "{file}");
         let report = super::super::fsck(&mut super::super::tests::reader(out)).unwrap();
         let dirty = s.reader.dirty_pages();
-        assert!(gate(&report, &s.source_report, &dirty).is_ok(), "{file}");
+        assert!(
+            gate(&report, &s.source_report, &dirty, &BTreeSet::new()).is_ok(),
+            "{file}"
+        );
         if append.is_none() {
             assert_eq!(report.findings, s.source_report.findings, "{file}");
         }

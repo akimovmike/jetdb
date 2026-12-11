@@ -674,35 +674,72 @@ fn gate_cases() {
     let touched = |p: u32| BTreeSet::from([p]);
 
     // An inherited Warning on an untouched object passes.
-    assert!(gate(&report(vec![leak.clone()], pages), &source, &none).is_ok());
-    assert!(gate(&report(vec![leak.clone()], pages), &source, &touched(5)).is_ok());
+    assert!(gate(
+        &report(vec![leak.clone()], pages),
+        &source,
+        &none,
+        &BTreeSet::new()
+    )
+    .is_ok());
+    assert!(gate(
+        &report(vec![leak.clone()], pages),
+        &source,
+        &touched(5),
+        &BTreeSet::new()
+    )
+    .is_ok());
     // A clean output passes.
-    assert!(gate(&report(vec![], pages), &source, &touched(3)).is_ok());
+    assert!(gate(
+        &report(vec![], pages),
+        &source,
+        &touched(3),
+        &BTreeSet::new()
+    )
+    .is_ok());
 
     // Inherited, but the object has a touched page.
-    assert!(gate(&report(vec![leak.clone()], pages), &source, &touched(3)).is_err());
+    assert!(gate(
+        &report(vec![leak.clone()], pages),
+        &source,
+        &touched(3),
+        &BTreeSet::new()
+    )
+    .is_err());
     // A new Warning, a new Unchecked, an Error.
     let new_warning = finding(Severity::Warning, FindingKind::PageLeak, Some("T"), 11);
-    assert!(gate(&report(vec![new_warning], pages), &source, &none).is_err());
+    assert!(gate(
+        &report(vec![new_warning], pages),
+        &source,
+        &none,
+        &BTreeSet::new()
+    )
+    .is_err());
     let unchecked = finding(
         Severity::Unchecked,
         FindingKind::TableRowsUnchecked,
         Some("U"),
         5,
     );
-    assert!(gate(&report(vec![unchecked.clone()], pages), &source, &none).is_err());
+    assert!(gate(
+        &report(vec![unchecked.clone()], pages),
+        &source,
+        &none,
+        &BTreeSet::new()
+    )
+    .is_err());
     let error = finding(Severity::Error, FindingKind::RowDecode, Some("T"), 3);
     assert!(gate(
         &report(vec![error.clone()], pages),
         &report(vec![error], pages),
-        &none
+        &none,
+        &BTreeSet::new()
     )
     .is_err());
 
     // An output that is not save-eligible fails even when clean.
     let mut ineligible = report(vec![], pages);
     ineligible.save_eligible = false;
-    let refused = gate(&ineligible, &source, &none).unwrap_err();
+    let refused = gate(&ineligible, &source, &none, &BTreeSet::new()).unwrap_err();
     assert_eq!(refused[0].kind, FindingKind::NotSaveEligible);
 
     // An inherited Unchecked is also refused when the source is not clean in
@@ -716,7 +753,8 @@ fn gate_cases() {
     assert!(gate(
         &report(vec![unchecked], pages),
         &report(vec![other], pages),
-        &none
+        &none,
+        &BTreeSet::new()
     )
     .is_err());
 }
@@ -738,10 +776,10 @@ fn gate_leak_passes_when_page_untouched() {
     let leak = objectless(Severity::Warning, FindingKind::PageLeak, Some(12));
     let rep = report(vec![leak], pages);
     let touched = |p: u32| BTreeSet::from([p]);
-    assert!(gate(&rep, &rep, &BTreeSet::new()).is_ok());
+    assert!(gate(&rep, &rep, &BTreeSet::new(), &BTreeSet::new()).is_ok());
     // Other pages, an object's pages included, may be touched.
-    assert!(gate(&rep, &rep, &touched(3)).is_ok());
-    assert!(gate(&rep, &rep, &touched(13)).is_ok());
+    assert!(gate(&rep, &rep, &touched(3), &BTreeSet::new()).is_ok());
+    assert!(gate(&rep, &rep, &touched(13), &BTreeSet::new()).is_ok());
 }
 
 #[test]
@@ -750,12 +788,12 @@ fn gate_leak_refused_when_page_touched() {
     let leak = objectless(Severity::Warning, FindingKind::PageLeak, Some(12));
     let rep = report(vec![leak.clone()], pages);
     // Even a write of identical bytes counts: the gate sees only the page set.
-    let refused = gate(&rep, &rep, &BTreeSet::from([12])).unwrap_err();
+    let refused = gate(&rep, &rep, &BTreeSet::from([12]), &BTreeSet::new()).unwrap_err();
     assert_eq!(refused, std::slice::from_ref(&leak));
     // A leak the source did not have, on an untouched page.
     let clean = report(vec![], pages);
     assert_eq!(
-        gate(&rep, &clean, &BTreeSet::new()).unwrap_err(),
+        gate(&rep, &clean, &BTreeSet::new(), &BTreeSet::new()).unwrap_err(),
         std::slice::from_ref(&leak)
     );
 }
@@ -775,6 +813,6 @@ fn gate_objectless_non_leak_refused() {
         objectless(Severity::Warning, FindingKind::PageLeak, None),
     ] {
         let rep = report(vec![f.clone()], pages);
-        assert_eq!(gate(&rep, &rep, &none).unwrap_err(), [f]);
+        assert_eq!(gate(&rep, &rep, &none, &BTreeSet::new()).unwrap_err(), [f]);
     }
 }

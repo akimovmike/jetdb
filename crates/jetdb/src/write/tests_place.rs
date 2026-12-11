@@ -603,7 +603,13 @@ fn lval_multi_page_fault_at_every_step_restores_state() {
             serialize(&mut s.reader).unwrap(),
         ))
         .unwrap();
-        assert!(gate(&rep, &s.source_report, &s.reader.dirty_pages()).is_ok());
+        assert!(gate(
+            &rep,
+            &s.source_report,
+            &s.reader.dirty_pages(),
+            &BTreeSet::new()
+        )
+        .is_ok());
         save_passes(&mut s);
     }
 }

@@ -138,7 +138,13 @@ impl WriteSession {
         }
         caps::cohort(header.version)?;
         let source_report = fsck(&mut reader)?;
-        gate(&source_report, &source_report, &BTreeSet::new()).map_err(WriteError::Refused)?;
+        gate(
+            &source_report,
+            &source_report,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .map_err(WriteError::Refused)?;
         Ok(Self {
             reader,
             #[cfg(any(unix, windows))]
@@ -168,8 +174,14 @@ impl WriteSession {
     fn checked_output(&mut self) -> Result<Vec<u8>, WriteError> {
         let bytes = serialize(&mut self.reader)?;
         let report = fsck(&mut PageReader::open_reader(Cursor::new(bytes.clone()))?)?;
-        gate(&report, &self.source_report, &self.reader.dirty_pages())
-            .map_err(WriteError::Refused)?;
+        let rebuilt = BTreeSet::new();
+        gate(
+            &report,
+            &self.source_report,
+            &self.reader.dirty_pages(),
+            &rebuilt,
+        )
+        .map_err(WriteError::Refused)?;
         Ok(bytes)
     }
 

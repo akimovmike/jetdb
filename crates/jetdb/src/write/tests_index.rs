@@ -541,29 +541,20 @@ fn the_same_edit_in_a_non_unique_index_is_not_a_unique_violation() {
 }
 
 #[test]
-fn indexes_that_ignore_nulls_report_their_counts() {
+fn indexes_that_ignore_nulls_have_their_counts_verified() {
     let b = load(IGNORE_NULLS);
     let rep = run_all(&b);
-    let notes: Vec<&str> = rep
-        .findings
-        .iter()
-        .filter(|f| {
-            f.kind == FindingKind::IndexCardinalityUnchecked
-                && f.severity == Severity::Unchecked
-                && f.object
-                    .as_deref()
-                    .is_some_and(|o| o.starts_with("TableIgnoreNulls"))
-        })
-        .map(|f| f.detail.as_str())
-        .collect();
-    // 11 rows of which one has every key column null (and six have one):
-    // only the all-null row is left out of the index.
+    // 11 rows of which one has every key column null (and six have one): the
+    // index holds 10 entries, so only the all-null row is left out. That
+    // rule is checked now, so no note about it is left.
     assert!(
-        notes.iter().any(|d| d.contains(
-            "10 entries, 11 live rows, 1 rows with all key columns null, 6 with any \
-             (rows with all key columns null are skipped)"
-        )),
-        "{notes:#?}"
+        !has(
+            &rep,
+            Severity::Unchecked,
+            FindingKind::IndexCardinalityUnchecked
+        ),
+        "{:#?}",
+        rep.findings
     );
     assert!(
         rep.findings.iter().all(|f| f.severity != E),
@@ -1683,4 +1674,361 @@ fn a_guid_key_that_differs_from_its_row_is_a_mismatch() {
         "{:#?}",
         rep.findings
     );
+}
+
+// ---- B2: IGNORE_NULLS rules and the `checked` flag of the gate scope ----
+
+/// The `IGNORE_NULLS` tables of `testIndexProperties*`, per cohort.
+const IGNORE_NULLS_FILES: [&str; 4] = [
+    "V2000/testIndexPropertiesV2000.mdb",
+    "V2003/testIndexPropertiesV2003.mdb",
+    "V2007/testIndexPropertiesV2007.accdb",
+    "V2010/testIndexPropertiesV2010.accdb",
+];
+
+fn findings_of<'r>(rep: &'r FsckReport, table: &str, i: u16) -> Vec<&'r super::Finding> {
+    rep.findings
+        .iter()
+        .filter(|f| f.object.as_deref() == Some(table) && f.index == Some(i))
+        .collect()
+}
+
+#[test]
+fn ignore_nulls_all_null_rule_is_verified() {
+    for file in IGNORE_NULLS_FILES {
+        let rep = run_all(&load(file));
+        let mut seen = 0;
+        for (table, i) in rep.index_scopes.keys() {
+            if !table.starts_with("TableIgnoreNulls") {
+                continue;
+            }
+            seen += 1;
+            // The count rule holds, so neither a cardinality error nor the
+            // old "unchecked" note is left for these indexes.
+            for f in findings_of(&rep, table, *i) {
+                assert!(
+                    !matches!(
+                        f.kind,
+                        FindingKind::IndexCardinality | FindingKind::IndexCardinalityUnchecked
+                    ),
+                    "{file} {table} {i}: {f:?}"
+                );
+            }
+        }
+        assert!(seen >= 8, "{file}: {seen} scopes");
+        assert!(
+            rep.findings.iter().all(|f| f.severity != E),
+            "{file}: {:#?}",
+            rep.findings
+        );
+        assert!(
+            !has(
+                &rep,
+                Severity::Unchecked,
+                FindingKind::IndexCardinalityUnchecked
+            ),
+            "{file}"
+        );
+        // The keys of these indexes are text, which P3a cannot encode, so
+        // IndexKeyUnchecked stays. The `_temp` tables hold no rows: their
+        // indexes are verified empty and `checked`. The others are not
+        // `checked` (fail-closed until P3b); an IGNORE_NULLS index with
+        // encodable keys is checked in B3, which builds one.
+        for ((table, i), scope) in &rep.index_scopes {
+            if !table.starts_with("TableIgnoreNulls") {
+                continue;
+            }
+            assert!(
+                findings_of(&rep, table, *i)
+                    .iter()
+                    .all(|f| f.kind == FindingKind::IndexKeyUnchecked),
+                "{file} {table} {i}"
+            );
+            assert_eq!(
+                scope.checked,
+                table.ends_with("_temp"),
+                "{file} {table} {i}"
+            );
+        }
+    }
+}
+
+/// The non-empty indexes that ignore nulls and sit on one leaf.
+fn ignoring_indexes(b: &[u8]) -> Vec<Found> {
+    indexes(b)
+        .into_iter()
+        .filter(|f| {
+            f.idx.flags & 2 != 0 && f.leaves.len() == 1 && !fulls(b, f.leaves[0]).is_empty()
+        })
+        .collect()
+}
+
+#[test]
+fn ignore_nulls_wrong_count_is_error() {
+    let b = load(IGNORE_NULLS);
+    let found = ignoring_indexes(&b);
+    assert!(!found.is_empty());
+    for f in found {
+        let mut all = fulls(&b, f.leaves[0]);
+        all.pop();
+        let mut c = b.clone();
+        rewrite(&mut c, f.leaves[0], &all, 0);
+        let rep = run_all(&c);
+        let hits: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|x| {
+                x.severity == E
+                    && x.kind == FindingKind::IndexCardinality
+                    && x.detail.contains("ignores nulls")
+            })
+            .collect();
+        assert_eq!(hits.len(), 1, "{:#?}", rep.findings);
+        assert!(!rep
+            .findings
+            .iter()
+            .any(|x| x.kind == FindingKind::IndexCardinalityUnchecked
+                && x.index == hits[0].index
+                && x.object == hits[0].object));
+    }
+}
+
+#[test]
+fn ignore_nulls_all_null_entry_row_is_error() {
+    // The entry rule on a byte edit: the row of an entry loses every key
+    // column, but the index keeps the entry.
+    let b = load(IGNORE_NULLS);
+    let found = ignoring_indexes(&b);
+    assert!(!found.is_empty());
+    for f in found {
+        let ip = btree::parse_page(&b[f.leaves[0] as usize * PS..(f.leaves[0] as usize + 1) * PS]);
+        let mut c = b.clone();
+        for &(col, _) in &f.idx.cols {
+            null_out(&mut c, ip.entries[0].ptr(), col);
+        }
+        let rep = run_all(&c);
+        assert!(
+            rep.findings.iter().any(|x| x.severity == E
+                && x.kind == FindingKind::IndexCardinality
+                && x.detail.contains("all null")),
+            "{:#?}",
+            rep.findings
+        );
+    }
+}
+
+/// The scope flag of every index, as `(table, index) -> checked`.
+fn checked_of(rep: &FsckReport, table: &str, i: u16) -> bool {
+    rep.index_scopes[&(table.to_string(), i)].checked
+}
+
+/// Table-index pairs of a clean file that are `checked` and hold entries.
+fn checked_with_entries(file: &str) -> Vec<(String, u16)> {
+    let b = load(file);
+    let rep = run_all(&b);
+    let mut r = reader(b.clone());
+    let mut pc = Pages::new(&mut r);
+    let mut out = Vec::new();
+    for ((t, i), s) in &rep.index_scopes {
+        if !s.checked || !findings_of(&rep, t, *i).is_empty() {
+            continue;
+        }
+        let tree = btree::walk(&mut pc, &mut BTreeSet::new(), s.root);
+        let n: usize = tree
+            .leaves
+            .iter()
+            .map(|&l| {
+                btree::parse_page(&b[l as usize * PS..(l as usize + 1) * PS])
+                    .entries
+                    .len()
+            })
+            .sum();
+        if n > 0 {
+            out.push((t.clone(), *i));
+        }
+    }
+    out
+}
+
+#[test]
+fn clean_key_checked_corpus_index_is_checked_in_each_cohort() {
+    // Jet4 (two versions), ACE12 and ACE14.
+    for file in [
+        "V2000/compIndexTestV2000.mdb",
+        "V2003/compIndexTestV2003.mdb",
+        "V2007/compIndexTestV2007.accdb",
+        "V2010/compIndexTestV2010.accdb",
+    ] {
+        let found = checked_with_entries(file);
+        assert!(!found.is_empty(), "{file}");
+        let rep = run_all(&load(file));
+        // Every index whose keys were compared with no finding is checked.
+        assert!(
+            rep.index_scopes.values().filter(|s| s.checked).count()
+                >= rep.stats.indexes_key_checked as usize,
+            "{file}"
+        );
+    }
+}
+
+/// `COMP` with a second node level: the root becomes level 2 over two
+/// appended level-1 pages, each over one leaf. Returns the file and the two
+/// new pages.
+fn deepened(b: &[u8]) -> (Vec<u8>, [u32; 2]) {
+    let f = two_leaf_index(b);
+    let root = f.idx.root;
+    let base = root as usize * PS;
+    let ip = btree::parse_page(&b[base..base + PS]);
+    assert_eq!(ip.entries.len(), 1, "a root of one entry and a tail");
+    assert_eq!(ip.tail, f.leaves[1]);
+    let mut c = b.to_vec();
+    let first = c.len() / PS;
+    let (n1, n2) = (first as u32, first as u32 + 1);
+    for (n, prev, next, child) in [(n1, 0, n2, f.leaves[0]), (n2, n1, 0, f.leaves[1])] {
+        let mut page = b[base..base + PS].to_vec();
+        page[26] = 1;
+        put_u32(&mut page, 12, prev);
+        put_u32(&mut page, 16, next);
+        put_u32(&mut page, 20, child);
+        c.extend_from_slice(&page);
+        rewrite(&mut c, n, &[], 0);
+    }
+    let mut entry = full_bytes(&ip.entries[0], true);
+    let len = entry.len();
+    entry[len - 4..].copy_from_slice(&n1.to_be_bytes());
+    rewrite(&mut c, root, &[entry], 0);
+    c[base + 26] = 2;
+    put_u32(&mut c, base + 20, n2);
+    (c, [n1, n2])
+}
+
+fn new_findings(base: &FsckReport, rep: &FsckReport) -> Vec<super::Finding> {
+    rep.findings
+        .iter()
+        .filter(|f| !base.findings.contains(f))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn checked_false_on_broken_node_chain() {
+    let b = load(COMP);
+    let f = two_leaf_index(&b);
+    let table = {
+        let rep = run(&b);
+        rep.object_pages
+            .keys()
+            .find(|t| {
+                rep.index_scopes.keys().any(|(n, _)| n == *t) && tdef_page(&b, &rep, t) == f.tdef
+            })
+            .cloned()
+            .expect("table")
+    };
+    let rep0 = run_all(&b);
+    let i = rep0
+        .index_scopes
+        .iter()
+        .find(|((t, _), s)| *t == table && s.root == f.idx.root)
+        .map(|((_, i), _)| *i)
+        .expect("index");
+    assert!(checked_of(&rep0, &table, i));
+
+    let (chained, [n1, n2]) = deepened(&b);
+    let tree = |bytes: &[u8]| {
+        let mut r = reader(bytes.to_vec());
+        let mut pc = Pages::new(&mut r);
+        btree::walk(&mut pc, &mut BTreeSet::new(), f.idx.root)
+    };
+    let t = tree(&chained);
+    assert!(t.defects.is_empty(), "the deepened tree is sound");
+    assert!(t.node_chain_ok);
+    let rep1 = run_all(&chained);
+    assert!(
+        checked_of(&rep1, &table, i),
+        "{:#?}",
+        new_findings(&rep0, &rep1)
+    );
+
+    // Each break of the chain: the walk says so, `checked` goes false, and
+    // no finding is added to the report (the record is informational).
+    let breaks = [
+        ("first prev", n1, 12, 7),
+        ("next", n1, 16, 0),
+        ("prev", n2, 12, 0),
+        ("last next", n2, 16, 7),
+    ];
+    for (what, page, field, value) in breaks {
+        let mut c = chained.clone();
+        put_u32(&mut c, page as usize * PS + field, value);
+        let t = tree(&c);
+        assert!(t.defects.is_empty(), "{what}");
+        assert!(!t.node_chain_ok, "{what}");
+        let rep = run_all(&c);
+        assert!(!checked_of(&rep, &table, i), "{what}");
+        assert_eq!(new_findings(&rep1, &rep), vec![], "{what}");
+    }
+}
+
+#[test]
+fn checked_false_on_tree_defect() {
+    let b = load(COMP);
+    let rep0 = run_all(&b);
+    let f = two_leaf_index(&b);
+    let i = rep0
+        .index_scopes
+        .iter()
+        .find(|(_, s)| s.root == f.idx.root)
+        .map(|((t, i), _)| (t.clone(), *i))
+        .expect("index");
+    assert!(checked_of(&rep0, &i.0, i.1));
+    // A wrong free-space count on a leaf: a tree defect that leaves every
+    // key, row pointer and the count as they were.
+    let mut c = b.clone();
+    let at = f.leaves[0] as usize * PS + 2;
+    let free = u16_at(&c, at);
+    put_u16(&mut c, at, free ^ 1);
+    let rep = run_all(&c);
+    assert!(
+        has(&rep, E, FindingKind::IndexFreeSpace),
+        "{:#?}",
+        rep.findings
+    );
+    assert!(!checked_of(&rep, &i.0, i.1));
+}
+
+#[test]
+fn checked_false_on_key_mismatch_and_on_wrong_count() {
+    let b = load(COMP);
+    let rep0 = run_all(&b);
+    let f = two_leaf_index(&b);
+    let (t, i) = rep0
+        .index_scopes
+        .iter()
+        .find(|(_, s)| s.root == f.idx.root)
+        .map(|((t, i), _)| (t.clone(), *i))
+        .expect("index");
+    assert!(checked_of(&rep0, &t, i));
+    // The last key of the tree gains a byte: it differs from its row, and
+    // the order and the node entries still hold.
+    let mut c = b.clone();
+    let mut all = fulls(&c, f.leaves[1]);
+    let last = all.last_mut().expect("entries");
+    let at = last.len() - 4;
+    last.insert(at, 0x00);
+    let prefix = common_prefix(&all).min(8);
+    rewrite(&mut c, f.leaves[1], &all, prefix);
+    let rep = run(&c);
+    assert!(has(&rep, E, FindingKind::IndexKeyMismatch));
+    assert_all_errors_in(&rep, &[FindingKind::IndexKeyMismatch]);
+    assert!(!checked_of(&rep, &t, i));
+    // A middle entry of the second leaf is gone: the count is not exact.
+    let mut c = b.clone();
+    let mut all = fulls(&c, f.leaves[1]);
+    all.remove(1);
+    let prefix = common_prefix(&all).min(8);
+    rewrite(&mut c, f.leaves[1], &all, prefix);
+    let rep = run(&c);
+    assert_all_errors_in(&rep, &[FindingKind::IndexCardinality]);
+    assert!(has(&rep, E, FindingKind::IndexCardinality));
+    assert!(!checked_of(&rep, &t, i));
 }

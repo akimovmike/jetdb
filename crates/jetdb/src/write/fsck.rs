@@ -94,6 +94,8 @@ pub enum FindingKind {
     IndexUniqueUnchecked,
     IndexKeyMismatch,
     IndexKeyUnchecked,
+    /// A rebuilt index whose scope is missing or not `checked`.
+    IndexNotVerified,
     // The report itself.
     TooManyFindings,
     NotSaveEligible,
@@ -117,6 +119,7 @@ pub struct Finding {
 /// What the save gate compares to let an index finding through: where the
 /// index lives, and a digest of what its entries must point at.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexScope {
     /// The root page of the index.
     pub root: u32,
@@ -129,6 +132,12 @@ pub struct IndexScope {
     /// this index, in `(page, slot)` order of the header slots; `None` when a row could
     /// not be resolved or keyed.
     pub digest: Option<[u8; 32]>,
+    /// The index is fully verified: its tree walked with no defect and
+    /// chained at every non-root node level, every entry compared with its
+    /// row's key with no mismatch, and the entry count exactly what the live
+    /// rows require (or the index is verified empty). The gate demands it of
+    /// every rebuilt index.
+    pub checked: bool,
 }
 
 /// Counts of what the checker walked.
@@ -1222,10 +1231,16 @@ impl Checker<'_> {
 ///
 /// Any other finding without an object (a future kind, an `Error`, an
 /// `Unchecked`, a leak with no page) never passes.
+///
+/// `rebuilt` holds the `(table, index)` of every index the save rebuilt. No
+/// finding about one passes, inherited or not, and each needs an
+/// `index_scopes` entry that is `checked`; otherwise the gate adds an
+/// `IndexNotVerified` error naming it.
 pub(crate) fn gate(
     output: &FsckReport,
     source: &FsckReport,
     touched: &BTreeSet<u32>,
+    rebuilt: &BTreeSet<(String, u16)>,
 ) -> Result<(), Vec<Finding>> {
     let inherited: BTreeSet<&Finding> = source.findings.iter().collect();
     let object_touched = |object: &str| {
@@ -1261,7 +1276,11 @@ pub(crate) fn gate(
     for f in &output.findings {
         let passes = inherited.contains(f)
             && match (f.object.as_deref(), f.index) {
-                (Some(o), Some(i)) => f.severity != Severity::Error && index_unchanged(o, i),
+                (Some(o), Some(i)) => {
+                    f.severity != Severity::Error
+                        && !rebuilt.contains(&(o.to_string(), i))
+                        && index_unchanged(o, i)
+                }
                 (Some(o), None) => f.severity != Severity::Error && !object_touched(o),
                 (None, _) => {
                     f.severity == Severity::Warning
@@ -1272,6 +1291,23 @@ pub(crate) fn gate(
         if !passes {
             refused.push(f.clone());
         }
+    }
+    for k in rebuilt {
+        let why = match output.index_scopes.get(k) {
+            None => "the output has no scope for it",
+            Some(scope) if !scope.checked => {
+                "its tree was not fully verified against the rows (walk, chain, keys or count)"
+            }
+            Some(_) => continue,
+        };
+        refused.push(Finding {
+            severity: Severity::Error,
+            kind: FindingKind::IndexNotVerified,
+            object: Some(k.0.clone()),
+            page: None,
+            index: Some(k.1),
+            detail: format!("index {} was rebuilt but is not verified: {why}", k.1),
+        });
     }
     if refused.is_empty() {
         Ok(())

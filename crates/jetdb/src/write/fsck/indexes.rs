@@ -194,6 +194,23 @@ fn hash_row(hash: &mut Sha256, ptr: u32, row: &[u8], has_var: bool, cols: &[&Col
     true
 }
 
+/// The columns of `idx` that can be null (a boolean never is), and whether
+/// that is every column, so that a row can have all key columns null.
+fn null_columns_of(def: &TableDef, idx: &RawRealIdx) -> (Vec<u16>, bool) {
+    let nums: Vec<u16> = idx
+        .cols
+        .iter()
+        .map(|&(n, _)| n)
+        .filter(|n| {
+            def.columns
+                .iter()
+                .any(|c| c.col_num == *n && c.col_type != crate::format::ColumnType::Boolean)
+        })
+        .collect();
+    let all = nums.len() == idx.cols.len();
+    (nums, all)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().fold(String::new(), |mut s, x| {
         let _ = write!(s, "{x:02x}");
@@ -250,6 +267,7 @@ impl Checker<'_> {
                     root: idx.root,
                     pages,
                     digest,
+                    checked: false,
                 },
             );
         }
@@ -328,6 +346,14 @@ impl Checker<'_> {
         let mut unkeyed = (0usize, String::new());
         let mut keyed = 0u64;
         let mut entries = 0u64;
+        let mut cap_nulls = Cap::default();
+        // For an index that ignores nulls: the columns whose null decides
+        // whether a row is skipped, and whether a row can be all-null at all.
+        let ignore_nulls = idx.flags & FLAG_IGNORE_NULLS != 0;
+        let null_plan = t.def.as_ref().filter(|_| ignore_nulls).map(|def| {
+            let (nums, all_possible) = null_columns_of(def, idx);
+            (def.columns.iter().any(|c| !c.is_fixed), nums, all_possible)
+        });
         let mut seen: BTreeMap<u32, [u64; 4]> = BTreeMap::new();
         let mut prev: Option<(Vec<u8>, u32)> = None;
         let unique = idx.flags & FLAG_UNIQUE != 0;
@@ -369,6 +395,23 @@ impl Checker<'_> {
                         }
                     }
                     Target::Row(row) => {
+                        if let Some((has_var, nums, true)) = &null_plan {
+                            let nulls = rows::null_columns(row, *has_var, nums);
+                            if nulls.is_ok_and(|n| n.iter().all(|&x| x)) && cap_nulls.hit() {
+                                self.index_finding(
+                                    t,
+                                    i,
+                                    Severity::Error,
+                                    FindingKind::IndexCardinality,
+                                    leaf,
+                                    format!(
+                                        "index {i}: an index that ignores nulls holds an entry \
+                                         for row {} of page {}, whose key columns are all null",
+                                        e.row, e.data_page
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(plan) = &plan {
                             match self.row_key(t, plan, row) {
                                 Ok(want) if want != e.key => {
@@ -435,6 +478,7 @@ impl Checker<'_> {
             (&cap_rows, FindingKind::IndexRowPointer, "row pointer"),
             (&cap_keys, FindingKind::IndexKeyMismatch, "key"),
             (&cap_unique, FindingKind::IndexUnique, "duplicate key"),
+            (&cap_nulls, FindingKind::IndexCardinality, "all-null entry"),
         ] {
             if let Some(n) = cap.more() {
                 self.index_finding(
@@ -493,7 +537,21 @@ impl Checker<'_> {
                 ),
             );
         }
-        self.check_cardinality(t, i, idx, entries, live);
+        let exact = self.check_cardinality(t, i, idx, entries, live);
+        let clean = tree.defects.is_empty() && tree.more.is_empty() && tree.node_chain_ok;
+        let compared = plan.is_some()
+            && unkeyed.0 == 0
+            && keyed == entries
+            && cap_keys.total == 0
+            && cap_rows.total == 0
+            && cap_nulls.total == 0
+            && exact;
+        let empty = root_type == Some(TYPE_LEAF) && entries == 0 && live == Some(0);
+        if clean && (compared || empty) {
+            if let Some(scope) = self.index_scopes.get_mut(&(t.name.clone(), i as u16)) {
+                scope.checked = true;
+            }
+        }
     }
 
     /// The pages the walk reached against the usage map of the index.
@@ -665,8 +723,10 @@ impl Checker<'_> {
                 && self.null_rows(t, idx).is_some_and(|(all, _)| all == live))
     }
 
-    /// Entries against live rows. An index that skips null keys is not
-    /// checked, but the counts that decide the rule are reported.
+    /// Entries against live rows; `true` when the count is proven exact.
+    /// An index that ignores nulls skips the rows whose key columns are all
+    /// null, so there `entries + all-null rows` must equal the live rows (the
+    /// all-null entries themselves are reported in the entry loop).
     fn check_cardinality(
         &mut self,
         t: &TableInfo,
@@ -674,30 +734,38 @@ impl Checker<'_> {
         idx: &RawRealIdx,
         entries: u64,
         live: Option<u64>,
-    ) {
-        let Some(live) = live else { return };
+    ) -> bool {
+        let Some(live) = live else { return false };
         if idx.flags & FLAG_IGNORE_NULLS != 0 {
-            let (all, any) = self.null_rows(t, idx).unwrap_or((0, 0));
-            let fits = if entries == live {
-                "every row is indexed"
-            } else if entries + all == live {
-                "rows with all key columns null are skipped"
-            } else if entries + any == live {
-                "rows with any key column null are skipped"
-            } else {
-                "neither rule fits"
+            let Some((all, any)) = self.null_rows(t, idx) else {
+                self.index_finding(
+                    t,
+                    i,
+                    Severity::Unchecked,
+                    FindingKind::IndexCardinalityUnchecked,
+                    idx.root,
+                    format!(
+                        "index {i}: the index ignores nulls; {entries} entries, {live} live \
+                         rows, the null rows could not be counted"
+                    ),
+                );
+                return false;
             };
+            if entries + all == live {
+                return true;
+            }
             self.index_finding(
                 t,
                 i,
-                Severity::Unchecked,
-                FindingKind::IndexCardinalityUnchecked,
+                Severity::Error,
+                FindingKind::IndexCardinality,
                 idx.root,
                 format!(
-                    "index {i}: the index ignores nulls; {entries} entries, {live} live rows, \
-                     {all} rows with all key columns null, {any} with any ({fits})"
+                    "index {i}: the index ignores nulls; {entries} entries and {all} rows with \
+                     all key columns null for {live} live rows ({any} rows with any key column null)"
                 ),
             );
+            false
         } else if entries != live {
             self.index_finding(
                 t,
@@ -707,6 +775,9 @@ impl Checker<'_> {
                 idx.root,
                 format!("index {i}: {entries} entries for {live} live rows"),
             );
+            false
+        } else {
+            true
         }
     }
 
@@ -715,17 +786,7 @@ impl Checker<'_> {
     fn null_rows(&mut self, t: &TableInfo, idx: &RawRealIdx) -> Option<(u64, u64)> {
         let (def, owned) = (t.def.as_ref()?, t.owned.as_ref()?);
         let has_var = def.columns.iter().any(|c| !c.is_fixed);
-        let nums: Vec<u16> = idx
-            .cols
-            .iter()
-            .map(|&(n, _)| n)
-            .filter(|n| {
-                def.columns
-                    .iter()
-                    .any(|c| c.col_num == *n && c.col_type != crate::format::ColumnType::Boolean)
-            })
-            .collect();
-        let all_cols = nums.len() == idx.cols.len();
+        let (nums, all_cols) = null_columns_of(def, idx);
         let (mut all, mut any) = (0u64, 0u64);
         for &p in &owned.pages {
             let Ok(page) = self.pc.get(p) else { continue };
