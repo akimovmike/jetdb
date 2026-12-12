@@ -197,19 +197,13 @@ fn p3_fixtures_open_and_select() {
 
 /// What `Collation::of(sort)` must give for every Text column of a p3b file.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
 enum WantColl {
-    /// Not known until the probe has run: the test prints what it finds.
-    Todo,
     Is(Collation),
 }
 
 /// The sweep tables (`t_sweep`, `t_sweep2`) of a p3b file.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
 enum WantSweep {
-    /// Not known until the VM run: present or not, the test prints the counts.
-    Todo,
     /// The file has no sweep tables.
     Absent,
     /// Rows Access accepted: the rows file's lines minus the `REFUSED` lines.
@@ -218,20 +212,11 @@ enum WantSweep {
 
 /// What a unique Text index did with the second value of a probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
+#[allow(dead_code)] // `Accepted` is read by the text-key write tests (P3b T6)
 enum Probe {
-    Todo,
     Accepted,
     Refused,
 }
-
-/// The probes `make-p3b-fixtures.ps1` runs, in the order of `P3bFixture::probes`.
-const P3B_PROBE_CASES: [&str; 4] = [
-    "case_twin",           // "abc" then "ABC"
-    "trailing_space",      // "abc" then "abc  "
-    "case_pair_0186_0254", // U+0186 then U+0254 (upper/lower with different codes, F5)
-    "empty_vs_space",      // "" then " "
-];
 
 /// One p3b fixture, built by `scripts/vm/make-p3b-fixtures.ps1`.
 struct P3bFixture {
@@ -245,54 +230,47 @@ struct P3bFixture {
 /// Rows of `t_text`: the script's `-TextRows` default (3000) plus the empty string.
 const P3B_TEXT_ROWS: usize = 3001;
 
-const TODO_PROBES: [Probe; 4] = [Probe::Todo; 4];
+/// What Access did with the probes (make-p3b-fixtures.ps1 `PROBE` lines, 2026-12-12):
+/// the same in every format. A case twin, a trailing-space twin and "" vs " " are
+/// duplicates of a unique index (their keys are equal); U+0186 and U+0254 are not.
+const PROBES: [Probe; 4] = [
+    Probe::Refused,  // case_twin: "abc" then "ABC"
+    Probe::Refused,  // trailing_space: "abc" then "abc  "
+    Probe::Accepted, // case_pair_0186_0254: U+0186 then U+0254 (F5)
+    Probe::Refused,  // empty_vs_space: "" then " "
+];
 
-// FILLED AFTER VM RUN: the orchestrator replaces every `Todo` with what the probe
-// run printed (`SORT`/`PROBE`/`COUNT` lines of make-p3b-fixtures.ps1 and the
-// `RawColumn.sort` this test prints), and removes files the run did not build.
-// The `-gen` files exist only when one cohort needed a separate General database.
-const P3B_FIXTURES: [P3bFixture; 6] = [
+/// The VM run of 2026-12-12 (docs/write-plan-p3b.md, Execution log): Jet4 from
+/// DAO 4.0 (General legacy, sweeps the legacy tables), ACE12 a copy of
+/// testV2007 (General legacy), ACE14 a copy of testV2010 (General, sweeps the
+/// General tables). Access refused none of the sweep rows.
+const P3B_FIXTURES: [P3bFixture; 3] = [
     P3bFixture {
         name: "p3b-jet4.mdb",
         version: JetVersion::Jet4,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
+        coll: WantColl::Is(Collation::GenLegacy),
+        sweep: WantSweep::Rows {
+            t_sweep: 72_706,
+            t_sweep2: 70,
+        },
+        probes: PROBES,
     },
     P3bFixture {
         name: "p3b-ace12.accdb",
         version: JetVersion::Ace12,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
+        coll: WantColl::Is(Collation::GenLegacy),
+        sweep: WantSweep::Absent,
+        probes: PROBES,
     },
     P3bFixture {
         name: "p3b-ace14.accdb",
         version: JetVersion::Ace14,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
-    },
-    P3bFixture {
-        name: "p3b-jet4-gen.mdb",
-        version: JetVersion::Jet4,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
-    },
-    P3bFixture {
-        name: "p3b-ace12-gen.accdb",
-        version: JetVersion::Ace12,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
-    },
-    P3bFixture {
-        name: "p3b-ace14-gen.accdb",
-        version: JetVersion::Ace14,
-        coll: WantColl::Todo,
-        sweep: WantSweep::Todo,
-        probes: TODO_PROBES,
+        coll: WantColl::Is(Collation::General),
+        sweep: WantSweep::Rows {
+            t_sweep: 73_498,
+            t_sweep2: 70,
+        },
+        probes: PROBES,
     },
 ];
 
@@ -360,11 +338,6 @@ fn p3b_fixtures_open_and_select() {
             let present = find_table(&catalog, t).is_ok();
             match fx.sweep {
                 WantSweep::Absent => assert!(!present, "{name}: has {t}"),
-                WantSweep::Todo => {
-                    if present {
-                        tables.push((t, None));
-                    }
-                }
                 WantSweep::Rows { t_sweep, t_sweep2 } => {
                     assert!(present, "{name}: no {t}");
                     tables.push((t, Some(if t == "t_sweep" { t_sweep } else { t_sweep2 })));
@@ -414,11 +387,6 @@ fn p3b_fixtures_open_and_select() {
                     .unwrap()
                     .sort;
                 match fx.coll {
-                    WantColl::Todo => eprintln!(
-                        "{name} {table}.{}: sort {sort:02x?} = {:?}",
-                        col.name,
-                        Collation::of(sort)
-                    ),
                     WantColl::Is(want) => assert_eq!(
                         Collation::of(sort),
                         Some(want),
@@ -469,12 +437,6 @@ fn p3b_fixtures_open_and_select() {
                 folded_twins, 0,
                 "{name}: PK values Access should have refused"
             );
-        }
-
-        for (case, got) in P3B_PROBE_CASES.iter().zip(fx.probes) {
-            if got == Probe::Todo {
-                eprintln!("{name}: probe {case} not recorded yet");
-            }
         }
     }
 }

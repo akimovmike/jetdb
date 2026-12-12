@@ -436,7 +436,10 @@ impl Checker<'_> {
                                 Ok(_) => keyed += 1,
                                 Err(why) => {
                                     unkeyed.0 += 1;
-                                    if unkeyed.1.is_empty() {
+                                    // The smallest reason, so the detail depends on the
+                                    // set of rows, not on where they are stored (the
+                                    // gate matches inherited findings by equality).
+                                    if unkeyed.1.is_empty() || why < unkeyed.1 {
                                         unkeyed.1 = why;
                                     }
                                 }
