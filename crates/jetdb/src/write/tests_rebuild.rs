@@ -662,17 +662,20 @@ fn index_finding(table: &str, i: u16) -> Finding {
 
 #[test]
 fn rebuild_refuses_key_dirty_index_with_source_finding() {
-    // Every column of k_auto has a key encoding, but the source holds a
-    // finding about one of its indexes: the checker does not understand it,
-    // so it is not rebuilt ("healed") either.
-    for (name, mut s) in p3() {
-        s.source_report.findings.push(index_finding("k_auto", 2));
-        raw_add(&mut s, "k_auto", [1000]);
-        let before = state(&mut s);
-        let m = text_of(save_bytes(&mut s).unwrap_err());
-        assert!(m.contains("k_auto") && m.contains("index"), "{name}: {m}");
-        assert!(state(&mut s) == before, "{name}");
-    }
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        // Every column of k_auto has a key encoding, but the source holds a
+        // finding about one of its indexes: the checker does not understand it,
+        // so it is not rebuilt ("healed") either.
+        for (name, mut s) in p3() {
+            s.source_report.findings.push(index_finding("k_auto", 2));
+            raw_add(&mut s, "k_auto", [1000]);
+            let before = state(&mut s);
+            let m = text_of(save_bytes(&mut s).unwrap_err());
+            assert!(m.contains("k_auto") && m.contains("index"), "{name}: {m}");
+            assert!(state(&mut s) == before, "{name}");
+        }
+    });
 }
 
 #[test]

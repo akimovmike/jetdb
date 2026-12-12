@@ -1,10 +1,11 @@
-//! Text keys against every Access-written text index of the corpus (P3b T3):
-//! the oracle for the ported encoder. The tests run inside
-//! `proven::all_proven`, which admits every parameter except an entry over
-//! 510 bytes; the production table (empty until T4) is the default everywhere
-//! else.
+//! Text keys against every Access-written text index of the corpus
+//! and of the P3b sweep fixtures: the oracle for the ported encoder. The
+//! scans run inside `proven::all_proven`, which admits every parameter except
+//! an entry over 510 bytes, and record what each key that equals Access's
+//! entry reported (`Evidence`); the generated table (`collate/proven.rs`) is
+//! the default everywhere else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -41,7 +42,7 @@ fn other(c: Collation) -> Collation {
 
 /// What one index of the corpus gave.
 #[derive(Default)]
-struct IdxScan {
+pub(super) struct IdxScan {
     path: PathBuf,
     file: String,
     table: String,
@@ -65,6 +66,74 @@ struct IdxScan {
     fsck_unkeyed: bool,
     /// Whether the production table's fsck reports the index unkeyed.
     prod_unkeyed: bool,
+    /// Direction of each Text column of the index: `asc`, `desc`, `asc+desc`.
+    dir: String,
+    /// The same mismatches, structured.
+    mismatch_recs: Vec<MismatchRec>,
+    /// Entries over 510 bytes by our untruncated key, against Access's entry.
+    pub trunc: Vec<TruncRec>,
+    /// Production table (`Opts::prod_keys`): entries keyed, and the entries
+    /// that matched Access's under `all_proven` and are refused.
+    prod_keyed: u64,
+    prod_refused: Vec<Refusal>,
+    /// Entries whose key reports `PCase` 3 (F6), with where Access put them.
+    pcase3: Vec<Pcase3Rec>,
+}
+
+/// A key that differs from Access's entry.
+#[allow(dead_code)]
+pub(super) struct MismatchRec {
+    pub file: String,
+    pub table: String,
+    pub index: usize,
+    pub ptr: u32,
+    pub dir: String,
+    pub coll: Collation,
+    pub units: Vec<Vec<u16>>,
+    pub ours: Vec<u8>,
+    pub access: Vec<u8>,
+    pub at: usize,
+}
+
+/// An entry whose untruncated key is over 510 bytes.
+pub(super) struct TruncRec {
+    pub file: String,
+    pub table: String,
+    pub index: usize,
+    pub dir: String,
+    pub cohort: String,
+    pub coll: Collation,
+    pub units: Vec<Vec<u16>>,
+    pub full_len: usize,
+    pub access_len: usize,
+    pub eq_full: bool,
+    pub eq_trunc: bool,
+    pub common: usize,
+}
+
+/// An entry the production table refuses although it equals Access's.
+#[allow(dead_code)]
+pub(super) struct Refusal {
+    pub ptr: u32,
+    pub units: Vec<Vec<u16>>,
+    pub matched: bool,
+    pub param: Option<(Collation, Param, u32)>,
+    pub why: String,
+}
+
+/// F6 evidence: a key that reports `PCase` 3.
+#[allow(dead_code)]
+pub(super) struct Pcase3Rec {
+    pub ptr: u32,
+    pub units: Vec<Vec<u16>>,
+    pub ours: Vec<u8>,
+    pub access: Vec<u8>,
+    pub equal: bool,
+    /// Position in tree order, and the positions of entries whose key is a
+    /// proper prefix of Access's key of this one.
+    pub pos: usize,
+    pub prefix_of: Vec<usize>,
+    pub order: Vec<(Vec<u8>, u32)>,
 }
 
 impl IdxScan {
@@ -89,10 +158,150 @@ struct Census {
 }
 
 #[derive(Default)]
-struct Scan {
-    idxs: Vec<IdxScan>,
+pub(super) struct Scan {
+    pub idxs: Vec<IdxScan>,
     census: BTreeMap<String, Census>,
     not_walkable: u64,
+    pub ev: Evidence,
+}
+
+/// The census-A parameters, in the order of the generated table.
+pub(super) const ALL_PARAMS: [Param; 10] = [
+    Param::Unit,
+    Param::IOffset,
+    Param::ExtraLen,
+    Param::PCase,
+    Param::UPos,
+    Param::UCount,
+    Param::ZRun,
+    Param::Sections,
+    Param::EntryLen,
+    Param::Composite,
+];
+
+/// Index of `p` in [`ALL_PARAMS`]; exhaustive, so a new variant fails to build.
+pub(super) fn pidx(p: Param) -> usize {
+    match p {
+        Param::Unit => 0,
+        Param::IOffset => 1,
+        Param::ExtraLen => 2,
+        Param::PCase => 3,
+        Param::UPos => 4,
+        Param::UCount => 5,
+        Param::ZRun => 6,
+        Param::Sections => 7,
+        Param::EntryLen => 8,
+        Param::Composite => 9,
+    }
+}
+
+pub(super) fn coll_name(c: Collation) -> &'static str {
+    match c {
+        Collation::GenLegacy => "GenLegacy",
+        Collation::General => "General",
+    }
+}
+
+/// The values of each parameter that keys equal to Access's entries reported.
+#[derive(Default)]
+pub(super) struct Obs {
+    seen: [Vec<bool>; 10],
+    /// Matching keys (encoded text values).
+    pub keys: u64,
+    /// Units seen in a matching key with an offset-dependent item (an extra
+    /// code or an unprintable code) after them: their effect on `charOffset`
+    /// was compared. Only for keys with one Text column.
+    pub unit_ex: Vec<bool>,
+    /// Units seen in a matching key with no such item after them.
+    pub unit_tail: Vec<bool>,
+}
+
+impl Obs {
+    fn mark(&mut self, p: Param, v: u32) {
+        let s = &mut self.seen[pidx(p)];
+        let v = v as usize;
+        if v >= s.len() {
+            s.resize(v + 1, false);
+        }
+        s[v] = true;
+    }
+
+    #[allow(dead_code)]
+    pub fn has(&self, p: Param, v: u32) -> bool {
+        self.seen[pidx(p)].get(v as usize).copied().unwrap_or(false)
+    }
+
+    /// The observed values of `p`, ascending.
+    pub fn values(&self, p: Param) -> Vec<u32> {
+        self.seen[pidx(p)]
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b)
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+}
+
+/// What the scans learned about the encoder, per collation name.
+#[derive(Default)]
+pub(super) struct Evidence {
+    /// Parameters reported by keys that equal Access's entry.
+    pub matched: BTreeMap<&'static str, Obs>,
+    /// Units of the one-unit keys that differ from Access's entry: removed
+    /// from the proven set without exoneration.
+    pub mismatch_units: BTreeMap<&'static str, BTreeSet<u32>>,
+    /// Units of the longer keys that differ from Access's entry (listed; the
+    /// ex/tail classes decide).
+    pub mismatch_units_multi: BTreeMap<&'static str, BTreeSet<u32>>,
+    /// Matching entries per (cohort, collation).
+    pub files: BTreeSet<String>,
+}
+
+impl Evidence {
+    pub fn merge(&mut self, o: &Evidence) {
+        for (c, obs) in &o.matched {
+            let mine = self.matched.entry(c).or_default();
+            mine.keys += obs.keys;
+            for (dst, src) in [
+                (&mut mine.unit_ex, &obs.unit_ex),
+                (&mut mine.unit_tail, &obs.unit_tail),
+            ] {
+                if dst.len() < src.len() {
+                    dst.resize(src.len(), false);
+                }
+                for (i, b) in src.iter().enumerate() {
+                    dst[i] |= *b;
+                }
+            }
+            for p in ALL_PARAMS {
+                for v in obs.values(p) {
+                    mine.mark(p, v);
+                }
+            }
+        }
+        for (c, u) in &o.mismatch_units {
+            self.mismatch_units.entry(c).or_default().extend(u);
+        }
+        for (c, u) in &o.mismatch_units_multi {
+            self.mismatch_units_multi.entry(c).or_default().extend(u);
+        }
+        self.files.extend(o.files.iter().cloned());
+    }
+}
+
+/// What a scan does besides the key compare under `all_proven`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Opts {
+    /// Every Jet4/ACE file of the corpus, not only the save-eligible ones.
+    pub all_files: bool,
+    /// Key every column as the other collation (the discrimination check).
+    pub flip: bool,
+    /// Run the checker under `all_proven`.
+    pub with_fsck: bool,
+    /// Run the checker under the table in force outside the scan.
+    pub with_prod: bool,
+    /// Also encode every entry with the table in force outside the scan.
+    pub prod_keys: bool,
 }
 
 fn class_of(coll: Collation, unit: u16) -> &'static str {
@@ -209,15 +418,78 @@ fn units_text(raw: &[Raw], kcols: &[KeyColumn]) -> String {
     format!("[{}]", parts.join(" | "))
 }
 
+/// The table the production checks of a scan use: the one in force outside
+/// it, and the generated one when the scan itself runs inside `all_proven`.
+fn prod_mode_for(outer: proven::Mode) -> proven::Mode {
+    if outer == proven::Mode::AllProven {
+        proven::Mode::Production
+    } else {
+        outer
+    }
+}
+
+fn dir_text(kcols: &[KeyColumn]) -> String {
+    let mut d: Vec<&str> = Vec::new();
+    for k in kcols
+        .iter()
+        .filter(|k| matches!(k.ty, KeyType::Text { .. }))
+    {
+        let t = if k.ascending { "asc" } else { "desc" };
+        if !d.contains(&t) {
+            d.push(t);
+        }
+    }
+    d.join("+")
+}
+
+/// The UTF-16 units of each Text column of a row, for the reports.
+fn text_units(raw: &[Raw], kcols: &[KeyColumn]) -> Vec<Vec<u16>> {
+    let mut out = Vec::new();
+    for (r, k) in raw.iter().zip(kcols) {
+        if let (Raw::Bytes(b), KeyType::Text { enc, .. }) = (r, k.ty) {
+            out.push(collate::units_from_raw(b, enc).unwrap_or_default());
+        }
+    }
+    out
+}
+
+/// The units of a key in order, each with whether an offset-dependent item
+/// (an `IOffset` or `UPos` report) of a later unit follows it. `exercise` is
+/// false for keys with several Text columns, where it is not told apart.
+fn unit_occurrences(
+    params: &[(Collation, Param, u32)],
+    exercise: bool,
+) -> Vec<(Collation, u32, bool)> {
+    let mut occ: Vec<(Collation, u32, bool)> = Vec::new();
+    for &(c, p, v) in params {
+        match p {
+            Param::Unit => occ.push((c, v, false)),
+            Param::IOffset | Param::UPos if exercise && occ.len() > 1 => {
+                let n = occ.len() - 1;
+                for o in &mut occ[..n] {
+                    o.2 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    occ
+}
+
+type Walk<'a> = dyn Fn(&mut dyn FnMut(JetVersion, &Tbl)) + 'a;
+
+#[allow(clippy::too_many_arguments)]
 fn scan_table(
     version: JetVersion,
     t: &Tbl,
     pc: &mut Pages,
     report: Option<&FsckReport>,
     prod: Option<&FsckReport>,
-    flip: bool,
+    opts: Opts,
+    prod_mode: proven::Mode,
     scan: &mut Scan,
 ) {
+    let flip = opts.flip;
     let has_var = t.def.columns.iter().any(|c| !c.is_fixed);
     for (i, idx) in t.raw.real_idxs.iter().enumerate() {
         let Ok((cols, mut kcols)) = index_key_columns(t, idx) else {
@@ -252,6 +524,7 @@ fn scan_table(
             cohort: format!("{version:?}"),
             coll: Some(first),
             mixed: colls.iter().any(|c| *c != first),
+            dir: dir_text(&kcols),
             ..IdxScan::default()
         };
         if !matches!(pc.page_type(idx.root), Ok(3 | 4)) {
@@ -264,6 +537,9 @@ fn scan_table(
             continue;
         }
         s.walkable = true;
+        // Access's entries in tree order, and the entries with a PCase 3 key.
+        let mut order: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut pcase3: Vec<Pcase3Rec> = Vec::new();
         for &leaf in &tree.leaves {
             let Ok(page) = pc.get(leaf) else {
                 s.unresolved += 1;
@@ -272,6 +548,7 @@ fn scan_table(
             let ip = btree::parse_page(&page.bytes);
             for e in &ip.entries {
                 s.entries += 1;
+                order.push((e.key.clone(), e.ptr()));
                 let Some(row) = resolve(pc, e.ptr()) else {
                     s.unresolved += 1;
                     continue;
@@ -294,10 +571,67 @@ fn scan_table(
                         }
                     }
                 }
-                match encode(&kcols, &raw) {
+                let (res, rec) = proven::record(|| encode(&kcols, &raw));
+                match res {
                     Ok(want) => {
                         s.compared += 1;
-                        if want != e.key {
+                        let matched = want == e.key;
+                        if !flip {
+                            let has_text = rec.params.iter().any(|(_, p, _)| *p == Param::Unit);
+                            let one_text_col = kcols
+                                .iter()
+                                .filter(|k| matches!(k.ty, KeyType::Text { .. }))
+                                .count()
+                                == 1;
+                            let occ = unit_occurrences(&rec.params, one_text_col);
+                            if matched && has_text {
+                                let mut seen_colls: Vec<&'static str> = Vec::new();
+                                for &(c, p, v) in &rec.params {
+                                    let name = coll_name(c);
+                                    let o = scan.ev.matched.entry(name).or_default();
+                                    if !seen_colls.contains(&name) {
+                                        seen_colls.push(name);
+                                        o.keys += 1;
+                                    }
+                                    o.mark(p, v);
+                                }
+                                for &(c, u, ex) in &occ {
+                                    let o = scan.ev.matched.entry(coll_name(c)).or_default();
+                                    let v = if ex { &mut o.unit_ex } else { &mut o.unit_tail };
+                                    if v.len() <= u as usize {
+                                        v.resize(0x1_0000, false);
+                                    }
+                                    v[u as usize] = true;
+                                }
+                            } else if has_text {
+                                let alone = occ.len() == 1;
+                                for &(c, u, _) in &occ {
+                                    let m = if alone {
+                                        &mut scan.ev.mismatch_units
+                                    } else {
+                                        &mut scan.ev.mismatch_units_multi
+                                    };
+                                    m.entry(coll_name(c)).or_default().insert(u);
+                                }
+                            }
+                            if rec
+                                .params
+                                .iter()
+                                .any(|&(_, p, v)| p == Param::PCase && v == 3)
+                            {
+                                pcase3.push(Pcase3Rec {
+                                    ptr: e.ptr(),
+                                    units: text_units(&raw, &kcols),
+                                    ours: want.clone(),
+                                    access: e.key.clone(),
+                                    equal: matched,
+                                    pos: order.len() - 1,
+                                    prefix_of: Vec::new(),
+                                    order: Vec::new(),
+                                });
+                            }
+                        }
+                        if !matched {
                             let at = want
                                 .iter()
                                 .zip(&e.key)
@@ -314,10 +648,40 @@ fn scan_table(
                                 hex(&want),
                                 hex(&e.key),
                             ));
+                            s.mismatch_recs.push(MismatchRec {
+                                file: t.file.clone(),
+                                table: t.def.name.clone(),
+                                index: i,
+                                ptr: e.ptr(),
+                                dir: s.dir.clone(),
+                                coll: first,
+                                units: text_units(&raw, &kcols),
+                                ours: want.clone(),
+                                access: e.key.clone(),
+                                at,
+                            });
                         }
                         if !flip {
                             let c = scan.census.entry(format!("{first:?}")).or_default();
                             c.max_entry = c.max_entry.max(want.len());
+                        }
+                        if opts.prod_keys {
+                            let (pres, prec) = proven::with_mode(prod_mode, || {
+                                proven::record(|| encode(&kcols, &raw))
+                            });
+                            match pres {
+                                Ok(k) => {
+                                    s.prod_keyed += 1;
+                                    assert_eq!(k, want, "{} {} index {i}", t.file, t.def.name);
+                                }
+                                Err(why) => s.prod_refused.push(Refusal {
+                                    ptr: e.ptr(),
+                                    units: text_units(&raw, &kcols),
+                                    matched,
+                                    param: prec.refused,
+                                    why,
+                                }),
+                            }
                         }
                     }
                     Err(why) => {
@@ -357,12 +721,67 @@ fn scan_table(
                                 _ => String::new(),
                             };
                             s.over510.push(line + &note);
+                            // X8/F21: the whole entry untruncated, against
+                            // Access's entry, whole or cut as the Java cuts it.
+                            let mut full = Vec::new();
+                            let built = kcols
+                                .iter()
+                                .zip(&raw)
+                                .try_for_each(|(k, r)| encode_column(&mut full, *k, *r));
+                            if built.is_ok() {
+                                let cut = truncate_entry(&full);
+                                s.trunc.push(TruncRec {
+                                    file: t.file.clone(),
+                                    table: t.def.name.clone(),
+                                    index: i,
+                                    dir: s.dir.clone(),
+                                    cohort: s.cohort.clone(),
+                                    coll: first,
+                                    units: text_units(&raw, &kcols),
+                                    full_len: full.len(),
+                                    access_len: e.key.len(),
+                                    eq_full: full == e.key,
+                                    eq_trunc: cut == e.key,
+                                    common: full
+                                        .iter()
+                                        .zip(&e.key)
+                                        .take_while(|(a, b)| a == b)
+                                        .count(),
+                                });
+                            }
                         } else {
                             s.unkeyed.push(line);
+                        }
+                        if opts.prod_keys {
+                            s.prod_refused.push(Refusal {
+                                ptr: e.ptr(),
+                                units: text_units(&raw, &kcols),
+                                matched: false,
+                                param: None,
+                                why,
+                            });
                         }
                     }
                 }
             }
+        }
+        // F6: where Access put each PCase 3 key relative to the entries whose
+        // key is a proper prefix of it.
+        if !pcase3.is_empty() {
+            let mut by_key: HashMap<&[u8], Vec<usize>> = HashMap::new();
+            for (n, (k, _)) in order.iter().enumerate() {
+                by_key.entry(k.as_slice()).or_default().push(n);
+            }
+            for r in &mut pcase3 {
+                for len in 1..r.access.len() {
+                    if let Some(v) = by_key.get(&r.access[..len]) {
+                        r.prefix_of.extend(v);
+                    }
+                }
+                let lo = r.pos.saturating_sub(2);
+                r.order = order[lo..(r.pos + 3).min(order.len())].to_vec();
+            }
+            s.pcase3 = pcase3;
         }
         if let Some(rep) = report {
             let here = |f: &&super::super::Finding| {
@@ -406,6 +825,32 @@ fn scan_files(
     with_fsck: bool,
     with_prod: bool,
 ) -> Scan {
+    scan_with(
+        Opts {
+            all_files,
+            flip,
+            with_fsck,
+            with_prod,
+            prod_keys: false,
+        },
+        filter,
+    )
+}
+
+pub(super) fn scan_with(opts: Opts, filter: &dyn Fn(&Tbl) -> bool) -> Scan {
+    scan_walk(opts, filter, &|each| {
+        if opts.all_files {
+            for_each_table_all(each);
+        } else {
+            for_each_table(|v, t| each(v, t));
+        }
+    })
+}
+
+/// Scan the tables `walk` yields, inside `all_proven`.
+fn scan_walk(opts: Opts, filter: &dyn Fn(&Tbl) -> bool, walk: &Walk) -> Scan {
+    let outer = proven::mode();
+    let prod_mode = prod_mode_for(outer);
     proven::all_proven(|| {
         let mut out = Scan::default();
         let mut cur: Option<(PathBuf, PageReader, Option<FsckReport>, Option<FsckReport>)> = None;
@@ -417,8 +862,10 @@ fn scan_files(
                 let Ok(bytes) = std::fs::read(&t.path) else {
                     return;
                 };
-                let report = with_fsck.then(|| run_all(&bytes));
-                let prod = with_prod.then(|| proven::production(|| run_all(&bytes)));
+                let report = opts.with_fsck.then(|| run_all(&bytes));
+                let prod = opts
+                    .with_prod
+                    .then(|| proven::with_mode(prod_mode, || run_all(&bytes)));
                 let Ok(r) = PageReader::open_reader(Cursor::new(bytes)) else {
                     return;
                 };
@@ -432,17 +879,41 @@ fn scan_files(
                 &mut pc,
                 rep.as_ref(),
                 prod.as_ref(),
-                flip,
+                opts,
+                prod_mode,
                 &mut out,
             );
         };
-        if all_files {
-            for_each_table_all(&mut each);
-        } else {
-            for_each_table(&mut each);
-        }
+        walk(&mut each);
         out
     })
+}
+
+/// The P3b sweep fixtures that exist, with their names.
+pub(super) fn p3b_fixture_paths() -> Vec<PathBuf> {
+    ["p3b-jet4.mdb", "p3b-ace12.accdb", "p3b-ace14.accdb"]
+        .iter()
+        .map(|n| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/write-fixtures")
+                .join(n)
+        })
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// Scan the P3b fixtures.
+pub(super) fn scan_fixtures(opts: Opts) -> Scan {
+    let files = p3b_fixture_paths();
+    scan_walk(opts, &|_| true, &|each| for_each_table_of(&files, each))
+}
+
+/// Every `.mdb` / `.accdb` file of `testdata/`.
+pub(super) fn collect_corpus_files(out: &mut Vec<PathBuf>) {
+    collect_files(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata"),
+        out,
+    );
 }
 
 fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
@@ -463,17 +934,23 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `for_each_table` over every Jet4/ACE file that opens, eligible or not.
+/// `for_each_table` over every Jet4/ACE file of the corpus that opens,
+/// eligible or not.
 fn for_each_table_all(f: &mut dyn FnMut(JetVersion, &Tbl)) {
-    use crate::format::ObjectType;
-    use crate::table::read_table_def;
     let mut files = Vec::new();
     collect_files(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata"),
         &mut files,
     );
+    for_each_table_of(&files, f);
+}
+
+/// The tables of each of `files` that opens (rows are not loaded).
+pub(super) fn for_each_table_of(files: &[PathBuf], f: &mut dyn FnMut(JetVersion, &Tbl)) {
+    use crate::format::ObjectType;
+    use crate::table::read_table_def;
     for path in files {
-        let Ok(mut reader) = PageReader::open(&path) else {
+        let Ok(mut reader) = PageReader::open(path) else {
             continue;
         };
         let version = reader.header().version;
@@ -512,9 +989,122 @@ fn for_each_table_all(f: &mut dyn FnMut(JetVersion, &Tbl)) {
     }
 }
 
-fn main_scan() -> &'static Scan {
+pub(super) fn main_scan() -> &'static Scan {
     static S: OnceLock<Scan> = OnceLock::new();
     S.get_or_init(|| scan(&|_| true, false, true, false))
+}
+
+/// The save-eligible corpus without the checker (evidence only).
+pub(super) fn corpus_scan() -> &'static Scan {
+    static S: OnceLock<Scan> = OnceLock::new();
+    S.get_or_init(|| scan_with(Opts::default(), &|_| true))
+}
+
+/// Every Jet4/ACE file of the corpus, eligible or not (truncation evidence).
+pub(super) fn all_files_scan() -> &'static Scan {
+    static S: OnceLock<Scan> = OnceLock::new();
+    S.get_or_init(|| {
+        scan_with(
+            Opts {
+                all_files: true,
+                ..Opts::default()
+            },
+            &|_| true,
+        )
+    })
+}
+
+/// The P3b fixtures, key-compared under `all_proven`.
+pub(super) fn fixture_scan() -> &'static Scan {
+    static S: OnceLock<Scan> = OnceLock::new();
+    S.get_or_init(|| scan_fixtures(Opts::default()))
+}
+
+/// The P3b fixtures, or skip the test.
+macro_rules! skip_if_missing {
+    () => {{
+        let files = p3b_fixture_paths();
+        if files.len() < 3 {
+            eprintln!(
+                "SKIP: P3b fixtures not found ({} of 3 in crates/jetdb/tests/write-fixtures)",
+                files.len()
+            );
+            return;
+        }
+        files
+    }};
+}
+pub(super) use skip_if_missing;
+
+// ---- Access's truncation of long keys (IndexData.java:1441-1472) ----
+
+/// `MAX_KEY_LENGTH`, `KEY_DIGEST_LENGTH`, `KEPT_KEY_LENGTH`.
+const MAX_KEY_LENGTH: usize = 510;
+const KEPT_KEY_LENGTH: usize = MAX_KEY_LENGTH - 2;
+const KEY_DIGEST_POLY: u32 = 0x8005;
+
+/// `createKeyDigestTable` (:1476-1488): the MSB-first CRC-16 step for
+/// `KEY_DIGEST_POLY`, with the register kept byte-swapped.
+fn key_digest_table() -> &'static [u16; 256] {
+    static T: OnceLock<[u16; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut table = [0u16; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut reg = (i as u32) << 8;
+            for _ in 0..8 {
+                reg = ((reg << 1) & 0xFFFF)
+                    ^ if reg & 0x8000 != 0 {
+                        KEY_DIGEST_POLY
+                    } else {
+                        0
+                    };
+            }
+            *slot = (((reg & 0xFF) << 8) | (reg >> 8)) as u16;
+        }
+        table
+    })
+}
+
+/// `truncateEntryBytes` (:1450-1468): an entry over 510 bytes keeps its first
+/// 508, and bytes 508-509 become the digest of bytes 508..len-1 (the very
+/// last byte does not feed it), high byte first.
+pub(super) fn truncate_entry(entry: &[u8]) -> Vec<u8> {
+    if entry.len() <= MAX_KEY_LENGTH {
+        return entry.to_vec();
+    }
+    let table = key_digest_table();
+    let mut digest: u32 = 0;
+    for &b in &entry[KEPT_KEY_LENGTH..entry.len() - 1] {
+        digest =
+            ((digest >> 8) ^ u32::from(table[(digest & 0xFF) as usize]) ^ u32::from(b)) & 0xFFFF;
+    }
+    let mut out = entry[..MAX_KEY_LENGTH].to_vec();
+    out[KEPT_KEY_LENGTH] = (digest >> 8) as u8;
+    out[KEPT_KEY_LENGTH + 1] = digest as u8;
+    out
+}
+
+#[test]
+fn key_digest_port_follows_the_java_recurrence() {
+    // Known answers from a transliteration of `createKeyDigestTable` and the
+    // loop of `truncateEntryBytes` written independently of this port (the
+    // Java comment's "byte-swapped CRC-16" is not what the recurrence
+    // computes, so the port is pinned to the recurrence itself).
+    let t = key_digest_table();
+    assert_eq!(t[0], 0);
+    assert_eq!(t[1], 0x0580);
+    let mut entry = vec![0xAA; KEPT_KEY_LENGTH];
+    entry.extend([7u8, 38, 0x55]);
+    let cut = truncate_entry(&entry);
+    assert_eq!(cut.len(), MAX_KEY_LENGTH);
+    assert_eq!(cut[..KEPT_KEY_LENGTH], entry[..KEPT_KEY_LENGTH]);
+    assert_eq!(u16::from_be_bytes([cut[508], cut[509]]), 0x11A6);
+    // 510 bytes or fewer are not cut; the last byte does not feed the digest.
+    let short = vec![1u8; 510];
+    assert_eq!(truncate_entry(&short), short);
+    let mut other = entry.clone();
+    *other.last_mut().unwrap() = 0x99;
+    assert_eq!(truncate_entry(&other)[508..], cut[508..]);
 }
 
 #[derive(Default)]
@@ -829,31 +1419,34 @@ fn long_keys_unkeyable_until_proven() {
 
 #[test]
 fn production_table_refuses_every_text_key() {
-    for coll in [Collation::GenLegacy, Collation::General] {
-        for asc in [true, false] {
-            let col = text_col(coll, asc);
-            for v in [
-                &b"A\0"[..],
-                &b"a\0b\0"[..],
-                &b""[..],
-                &[0xFF, 0xFE, b'a'][..],
-            ] {
-                let e =
-                    encode(&[col], &[Raw::Bytes(v)]).expect_err(&format!("{coll:?} {asc} {v:?}"));
-                assert!(e.contains("not proven yet"), "{e}");
+    // The test is about the empty proven set.
+    proven::nothing_proven(|| {
+        for coll in [Collation::GenLegacy, Collation::General] {
+            for asc in [true, false] {
+                let col = text_col(coll, asc);
+                for v in [
+                    &b"A\0"[..],
+                    &b"a\0b\0"[..],
+                    &b""[..],
+                    &[0xFF, 0xFE, b'a'][..],
+                ] {
+                    let e = encode(&[col], &[Raw::Bytes(v)])
+                        .expect_err(&format!("{coll:?} {asc} {v:?}"));
+                    assert!(e.contains("not proven yet"), "{e}");
+                }
+                let null = encode(&[col], &[Raw::Null]).expect("null");
+                assert_eq!(null, [if asc { 0x00 } else { 0xFF }]);
             }
-            let null = encode(&[col], &[Raw::Null]).expect("null");
-            assert_eq!(null, [if asc { 0x00 } else { 0xFF }]);
         }
-    }
-    // The switch is what changes it.
-    let ok = proven::all_proven(|| {
-        encode(
-            &[text_col(Collation::GenLegacy, true)],
-            &[Raw::Bytes(b"A\0")],
-        )
+        // The switch is what changes it.
+        let ok = proven::all_proven(|| {
+            encode(
+                &[text_col(Collation::GenLegacy, true)],
+                &[Raw::Bytes(b"A\0")],
+            )
+        });
+        assert!(ok.is_ok());
     });
-    assert!(ok.is_ok());
 }
 
 #[test]
@@ -1158,33 +1751,519 @@ fn unkeyable_value_is_unchecked_not_error() {
 /// an index with only null (or no) entries loses it.
 #[test]
 fn production_keeps_unchecked_exactly_for_text_indexes_with_values() {
-    let s = scan_files(true, &|_| true, false, false, true);
-    let (mut kept, mut lost) = (0, 0);
-    for x in &s.idxs {
-        if x.nonnull > 0 {
-            kept += 1;
-            assert!(
-                x.prod_unkeyed,
-                "{} {} index {} (root {}): {} non-null values but no Unchecked line",
-                x.file, x.table, x.index, x.root, x.nonnull
-            );
-        } else {
-            lost += 1;
-            assert!(
-                !x.prod_unkeyed,
-                "{} {} index {}: only null entries but still unchecked",
-                x.file, x.table, x.index
-            );
+    // The test is about the empty proven set.
+    proven::nothing_proven(|| {
+        let s = scan_files(true, &|_| true, false, false, true);
+        let (mut kept, mut lost) = (0, 0);
+        for x in &s.idxs {
+            if x.nonnull > 0 {
+                kept += 1;
+                assert!(
+                    x.prod_unkeyed,
+                    "{} {} index {} (root {}): {} non-null values but no Unchecked line",
+                    x.file, x.table, x.index, x.root, x.nonnull
+                );
+            } else {
+                lost += 1;
+                assert!(
+                    !x.prod_unkeyed,
+                    "{} {} index {}: only null entries but still unchecked",
+                    x.file, x.table, x.index
+                );
+            }
         }
-    }
-    let empty = s
-        .idxs
-        .iter()
-        .filter(|x| x.nonnull == 0 && x.entries == 0)
-        .count();
-    println!(
+        let empty = s
+            .idxs
+            .iter()
+            .filter(|x| x.nonnull == 0 && x.entries == 0)
+            .count();
+        println!(
         "text indexes keeping the line: {kept}, losing it: {lost} ({empty} hold no entry, {} hold \
          only null keys)",
         lost - empty
     );
+    });
+}
+
+// ---- the sweep fixtures ----
+
+/// `seq` and family of every row of a rows file `sweep-rows.py` wrote, by the
+/// UTF-16 units of the value (the first row with those units wins). Empty
+/// when `target/p3b-rows/` is absent.
+fn rows_file(coll: Collation) -> &'static HashMap<Vec<u16>, (u32, String)> {
+    static GENLEG: OnceLock<HashMap<Vec<u16>, (u32, String)>> = OnceLock::new();
+    static GEN: OnceLock<HashMap<Vec<u16>, (u32, String)>> = OnceLock::new();
+    let (cell, name) = match coll {
+        Collation::GenLegacy => (&GENLEG, "genleg.rows"),
+        Collation::General => (&GEN, "gen.rows"),
+    };
+    cell.get_or_init(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/p3b-rows")
+            .join(name);
+        let mut map = HashMap::new();
+        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+            let mut f = line.split('\t');
+            let (Some(seq), Some(fam), Some(hex)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            let units: Vec<u16> = (0..hex.len() / 4)
+                .filter_map(|i| u16::from_str_radix(&hex[i * 4..i * 4 + 4], 16).ok())
+                .collect();
+            if let Ok(seq) = seq.parse() {
+                map.entry(units).or_insert((seq, fam.to_string()));
+            }
+        }
+        map
+    })
+}
+
+/// `seq N family F` of the sweep row with these units, or `?`.
+fn row_name(coll: Collation, units: &[Vec<u16>]) -> String {
+    // The sweep value is the last Text column of the index.
+    match units.last().and_then(|u| rows_file(coll).get(u)) {
+        Some((seq, fam)) => format!("seq {seq} family {fam}"),
+        None => "seq ? family ? (rows file absent or not a sweep row)".to_string(),
+    }
+}
+
+fn units_hex(units: &[Vec<u16>]) -> String {
+    units
+        .iter()
+        .map(|u| {
+            u.iter()
+                .take(24)
+                .map(|x| format!("{x:04X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                + if u.len() > 24 { " …" } else { "" }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Which part of the key differs: the census-A row it belongs to.
+fn region(m: &MismatchRec) -> &'static str {
+    let end = if m.dir.starts_with("desc") {
+        0xFE
+    } else {
+        0x01
+    };
+    let first_end = m
+        .ours
+        .iter()
+        .position(|&b| b == end)
+        .unwrap_or(m.ours.len());
+    let (short, long) = (
+        m.ours.len().min(m.access.len()),
+        m.ours.len().max(m.access.len()),
+    );
+    if m.at == 0 {
+        "flag byte (null / direction)"
+    } else if m.at < first_end {
+        "inline codes (A1, A2, A10)"
+    } else if m.at >= short && short < long {
+        "length (one key ends inside the other: A6/A8/A9)"
+    } else {
+        "after the first END: extra / crazy / unprintable sections (A3-A6)"
+    }
+}
+
+/// Mismatches grouped by (collation, direction, family, region), one example
+/// per group.
+fn group_mismatches(recs: &[&MismatchRec]) -> String {
+    let mut groups: BTreeMap<(String, String, String, &'static str), (u64, &MismatchRec)> =
+        BTreeMap::new();
+    for m in recs {
+        let name = row_name(m.coll, &m.units);
+        let fam = name
+            .split("family ")
+            .nth(1)
+            .unwrap_or("?")
+            .split(' ')
+            .next()
+            .unwrap_or("?");
+        let fam = fam
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .trim_end_matches(':');
+        let e = groups
+            .entry((
+                coll_name(m.coll).to_string(),
+                m.dir.clone(),
+                fam.to_string(),
+                region(m),
+            ))
+            .or_insert((0, m));
+        e.0 += 1;
+    }
+    let mut out = String::new();
+    for ((coll, dir, fam, region), (n, m)) in &groups {
+        out += &format!(
+            "  {n} x [{coll} {dir} family {fam}, {region}]: e.g. {} {} index {}, {}, units {}, \
+             ours {}, Access {}, first differing byte {}\n",
+            m.file,
+            m.table,
+            m.index,
+            row_name(m.coll, &m.units),
+            units_hex(&m.units),
+            hex(&m.ours),
+            hex(&m.access),
+            m.at
+        );
+    }
+    out
+}
+
+fn scan_summary(label: &str, s: &Scan) {
+    println!(
+        "{label}: per (file, collation, index): entries compared, mismatches, over-510 entries"
+    );
+    for x in &s.idxs {
+        println!(
+            "  {} {} index {} [{} {}]: entries {}, compared {}, mismatches {}, over-510 {}, \
+             unkeyed {}, unresolved {}",
+            x.file,
+            x.table,
+            x.index,
+            coll_name(x.coll.expect("text")),
+            x.dir,
+            x.entries,
+            x.compared,
+            x.mismatches.len(),
+            x.trunc.len(),
+            x.unkeyed.len(),
+            x.unresolved
+        );
+    }
+}
+
+#[test]
+fn text_keys_match_sweep() {
+    skip_if_missing!();
+    let s = fixture_scan();
+    scan_summary("text_keys_match_sweep", s);
+    let mut tables: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut recs: Vec<&MismatchRec> = Vec::new();
+    for x in &s.idxs {
+        tables.insert((x.file.clone(), x.table.clone()));
+        recs.extend(&x.mismatch_recs);
+    }
+    println!("mismatches: {}", recs.len());
+    if !recs.is_empty() {
+        let report = group_mismatches(&recs);
+        println!("{report}");
+        // Every mismatch, for the triage (scratch, not committed).
+        let mut tsv = String::new();
+        for m in &recs {
+            tsv += &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                m.file,
+                m.table,
+                m.index,
+                m.dir,
+                row_name(m.coll, &m.units),
+                m.units
+                    .iter()
+                    .map(|u| u.iter().map(|x| format!("{x:04X}")).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                hex(&m.ours),
+                hex(&m.access),
+                m.at
+            );
+        }
+        let _ = std::fs::write(scratch_dir().join("sweep-mismatches.tsv"), tsv);
+    }
+    // T4 finding, not an expectation: the sweep holds rows whose Java key
+    // differs from Access's (repeat marks, units that advance Access's char
+    // offset by more than one). The guard is X1: none of those keys can be
+    // produced by the production table.
+    let mut keyable = Vec::new();
+    for m in &recs {
+        let one = m.units.len() == 1 && m.dir != "asc+desc";
+        assert!(one, "a composite mismatch: {} {}", m.file, m.table);
+        let bytes = utf16(&m.units[0]);
+        let col = text_col(m.coll, m.dir == "asc");
+        if proven::production(|| encode(&[col], &[Raw::Bytes(&bytes)])).is_ok() {
+            keyable.push(format!(
+                "{} {} {}: {}",
+                m.file,
+                m.table,
+                row_name(m.coll, &m.units),
+                units_hex(&m.units)
+            ));
+        }
+    }
+    println!(
+        "text_keys_match_sweep: {} differing keys, {} of them keyable with the production table",
+        recs.len(),
+        keyable.len()
+    );
+    assert!(
+        keyable.is_empty(),
+        "{} differing keys are keyed by the production table: {:#?}",
+        keyable.len(),
+        &keyable[..keyable.len().min(5)]
+    );
+    let mut failures = Vec::new();
+    for x in &s.idxs {
+        if !x.walkable || x.unresolved > 0 || !x.unkeyed.is_empty() {
+            failures.push(format!(
+                "{} {} index {}: walkable {}, unresolved {}, unkeyed {:?}",
+                x.file,
+                x.table,
+                x.index,
+                x.walkable,
+                x.unresolved,
+                x.unkeyed.iter().take(2).collect::<Vec<_>>()
+            ));
+        }
+        // Every entry is compared or over 510 bytes.
+        if x.entries != x.compared + x.trunc.len() as u64 {
+            failures.push(format!(
+                "{} {} index {}: {} entries, {} compared, {} over 510",
+                x.file,
+                x.table,
+                x.index,
+                x.entries,
+                x.compared,
+                x.trunc.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    // The shape T5 built: t_text everywhere, both sweeps in jet4 and ace14.
+    for (file, sweep) in [
+        ("p3b-jet4.mdb", true),
+        ("p3b-ace12.accdb", false),
+        ("p3b-ace14.accdb", true),
+    ] {
+        assert!(
+            tables.contains(&(file.to_string(), "t_text".to_string())),
+            "{file}"
+        );
+        for t in ["t_sweep", "t_sweep2"] {
+            assert_eq!(
+                tables.contains(&(file.to_string(), t.to_string())),
+                sweep,
+                "{file} {t}"
+            );
+        }
+    }
+    for x in s.idxs.iter().filter(|x| x.table == "t_sweep") {
+        assert!(
+            x.compared > 70_000,
+            "{} index {}: {}",
+            x.file,
+            x.index,
+            x.compared
+        );
+    }
+    let dirs: BTreeSet<(&str, &str)> = s
+        .idxs
+        .iter()
+        .filter(|x| x.table == "t_sweep")
+        .map(|x| (x.file.as_str(), x.dir.as_str()))
+        .collect();
+    for f in ["p3b-jet4.mdb", "p3b-ace14.accdb"] {
+        assert!(
+            dirs.contains(&(f, "asc")) && dirs.contains(&(f, "desc")),
+            "{f}: {dirs:?}"
+        );
+    }
+}
+
+/// The grouping of mismatches, on keys that must differ: the fixtures read as
+/// the other collation. Skipped without fixtures.
+#[test]
+fn sweep_mismatches_are_grouped_by_census_row() {
+    skip_if_missing!();
+    let s = scan_fixtures_where(
+        Opts {
+            flip: true,
+            ..Opts::default()
+        },
+        &|t| t.def.name == "t_sweep2" || t.def.name == "t_text",
+    );
+    let recs: Vec<&MismatchRec> = s.idxs.iter().flat_map(|x| &x.mismatch_recs).collect();
+    assert!(!recs.is_empty());
+    let report = group_mismatches(&recs);
+    println!("sweep_mismatches_are_grouped_by_census_row:\n{report}");
+    assert!(report.contains("first differing byte"));
+    // Families are named only when `sweep-rows.py`'s output is in target/.
+    if !rows_file(Collation::General).is_empty() {
+        assert!(report.contains("family long:"), "{report}");
+    }
+    assert!(report.contains(" x ["), "{report}");
+}
+
+fn scan_fixtures_where(opts: Opts, filter: &dyn Fn(&Tbl) -> bool) -> Scan {
+    let files = p3b_fixture_paths();
+    scan_walk(opts, filter, &|each| for_each_table_of(&files, each))
+}
+
+// ---- F6 evidence ----
+
+#[test]
+fn pcase3_rows_against_access() {
+    let mut all: Vec<&IdxScan> = main_scan().idxs.iter().collect();
+    if p3b_fixture_paths().len() == 3 {
+        all.extend(&fixture_scan().idxs);
+    }
+    let (mut n, mut equal, mut with_prefix, mut before, mut after) = (0, 0, 0, 0, 0);
+    let mut listed = 0;
+    for x in all.iter().filter(|x| !x.pcase3.is_empty()) {
+        for r in &x.pcase3 {
+            n += 1;
+            equal += usize::from(r.equal);
+            with_prefix += usize::from(!r.prefix_of.is_empty());
+            before += r.prefix_of.iter().filter(|&&p| p < r.pos).count();
+            after += r.prefix_of.iter().filter(|&&p| p > r.pos).count();
+            if listed < LISTED {
+                listed += 1;
+                println!(
+                    "pcase3_rows_against_access: {} {} index {} [{} {}] {}: units {}, ours {}, \
+                     Access {}, equal {}, tree position {}, proper-prefix entries at {:?}",
+                    x.file,
+                    x.table,
+                    x.index,
+                    coll_name(x.coll.expect("text")),
+                    x.dir,
+                    row_name(x.coll.expect("text"), &r.units),
+                    units_hex(&r.units),
+                    hex(&r.ours),
+                    hex(&r.access),
+                    r.equal,
+                    r.pos,
+                    r.prefix_of
+                );
+                for (k, p) in &r.order {
+                    println!("    neighbour {}: {}", p, hex(k));
+                }
+            }
+        }
+    }
+    println!(
+        "pcase3_rows_against_access: {n} entries report PCase 3; Access's key equals ours for \
+         {equal}; {with_prefix} have an entry whose key is a proper prefix of theirs \
+         ({before} such entries sort before, {after} after)"
+    );
+}
+
+// ---- the production table ----
+
+#[derive(Default)]
+struct ProdBucket {
+    indexes: u64,
+    keyed: u64,
+    refused: BTreeMap<String, u64>,
+}
+
+fn prod_report(label: &str, s: &Scan, log: &mut String) -> BTreeMap<(String, String), ProdBucket> {
+    let mut buckets: BTreeMap<(String, String), ProdBucket> = BTreeMap::new();
+    let mut lost = Vec::new();
+    let mut inconsistent = Vec::new();
+    for x in &s.idxs {
+        let b = buckets
+            .entry((x.cohort.clone(), format!("{:?}", x.coll.expect("text"))))
+            .or_default();
+        b.keyed += x.prod_keyed;
+        for r in &x.prod_refused {
+            let why = match r.param {
+                Some((_, p, v)) => format!("{p:?} {v}"),
+                None => "not keyable at all (over 510 bytes, undecodable)".to_string(),
+            };
+            *b.refused.entry(why.clone()).or_default() += 1;
+            if r.matched {
+                lost.push(format!(
+                    "{} {} index {} [{}]: {}, units {}: refused, {why}",
+                    x.file,
+                    x.table,
+                    x.index,
+                    x.dir,
+                    row_name(x.coll.expect("text"), &r.units),
+                    units_hex(&r.units)
+                ));
+            }
+        }
+        if x.walkable
+            && x.mismatches.is_empty()
+            && x.unkeyed.is_empty()
+            && x.prod_refused.is_empty()
+        {
+            b.indexes += 1;
+        }
+        if x.walkable && x.prod_unkeyed != !x.prod_refused.is_empty() {
+            inconsistent.push(format!(
+                "{} {} index {}: fsck unkeyed {}, direct refusals {}",
+                x.file,
+                x.table,
+                x.index,
+                x.prod_unkeyed,
+                x.prod_refused.len()
+            ));
+        }
+    }
+    println!("{label} per (cohort, collation), production table:");
+    for ((c, k), b) in &buckets {
+        println!(
+            "  {c} {k}: indexes checked {}, entries keyed {}, entries refused {:?}",
+            b.indexes, b.keyed, b.refused
+        );
+    }
+    println!(
+        "{label}: keys that matched Access under all_proven but are refused in production: {}",
+        lost.len()
+    );
+    for l in lost.iter().take(LISTED) {
+        println!("  {l}");
+    }
+    for l in &lost {
+        log.push_str(&format!("{label}: {l}\n"));
+    }
+    assert!(
+        inconsistent.is_empty(),
+        "fsck and the direct production keying disagree: {inconsistent:#?}"
+    );
+    buckets
+}
+
+/// Where scratch logs of this bead go (`target/p3b-t4/`, not committed).
+pub(super) fn scratch_dir() -> PathBuf {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/p3b-t4");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+#[test]
+fn text_keys_checked_in_production() {
+    assert_eq!(proven::mode(), proven::Mode::Production);
+    let opts = Opts {
+        with_prod: true,
+        prod_keys: true,
+        ..Opts::default()
+    };
+    let mut log = String::new();
+    let corpus = scan_with(opts, &|_| true);
+    let buckets = prod_report("corpus", &corpus, &mut log);
+    let floors = [
+        ("Jet4", "GenLegacy", 300),
+        ("Ace12", "GenLegacy", 200),
+        ("Ace14", "GenLegacy", 40),
+        ("Ace14", "General", 170),
+    ];
+    for (c, k, f) in floors {
+        let n = buckets
+            .get(&(c.to_string(), k.to_string()))
+            .map_or(0, |b| b.indexes);
+        assert!(
+            n >= f,
+            "{c} {k}: {n} indexes checked in production, floor {f}"
+        );
+    }
+    if p3b_fixture_paths().len() == 3 {
+        let fx = scan_fixtures(opts);
+        prod_report("fixtures", &fx, &mut log);
+    }
+    let _ = std::fs::write(scratch_dir().join("production-refused.log"), log);
 }

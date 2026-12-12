@@ -1402,70 +1402,74 @@ fn update_growth_on_cohosted_indexed_table_passes_gate() {
 /// in a table with indexes whose keys the checker does not check.
 #[test]
 fn update_msys_access_storage_lv_passes_gate() {
-    let Some(mut s) = corpus_session("V2010/testV2010.accdb") else {
-        return;
-    };
-    let t = Table::load(&mut s, "MSysAccessStorage").unwrap();
-    // The selection: three real indexes, one with an inherited finding, a
-    // column Lv that is OLE with a long-value map and in no index.
-    assert_eq!(t.raw.real_idxs.len(), 3);
-    assert!(t.inherited.is_empty());
-    assert!(s
-        .source_report
-        .findings
-        .iter()
-        .any(|f| f.object.as_deref() == Some("MSysAccessStorage") && f.index.is_some()));
-    let def = s.table_def("MSysAccessStorage").unwrap();
-    let lv = def.columns.iter().find(|c| c.name == "Lv").unwrap();
-    assert_eq!(lv.col_type, ColumnType::Ole);
-    assert!(t
-        .raw
-        .real_idxs
-        .iter()
-        .all(|i| i.cols.iter().all(|&(n, _)| n != lv.col_num)));
-    assert!(t
-        .raw
-        .lval
-        .iter()
-        .any(|l| l.col_num == lv.col_num && l.owned != 0));
-    let at = def.columns.iter().position(|c| c.name == "Lv").unwrap();
-    let rows = s.rows("MSysAccessStorage").unwrap();
-    let is_set = |r: &(RowId, Vec<Value>)| matches!(&r.1[at], Value::Binary(b) if !b.is_empty());
-    let with_lv: Vec<RowId> = rows.iter().filter(|r| is_set(r)).map(|r| r.0).collect();
-    let without: Vec<RowId> = rows.iter().filter(|r| !is_set(r)).map(|r| r.0).collect();
-    assert!(
-        !with_lv.is_empty() && !without.is_empty(),
-        "both kinds of row"
-    );
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let Some(mut s) = corpus_session("V2010/testV2010.accdb") else {
+            return;
+        };
+        let t = Table::load(&mut s, "MSysAccessStorage").unwrap();
+        // The selection: three real indexes, one with an inherited finding, a
+        // column Lv that is OLE with a long-value map and in no index.
+        assert_eq!(t.raw.real_idxs.len(), 3);
+        assert!(t.inherited.is_empty());
+        assert!(s
+            .source_report
+            .findings
+            .iter()
+            .any(|f| f.object.as_deref() == Some("MSysAccessStorage") && f.index.is_some()));
+        let def = s.table_def("MSysAccessStorage").unwrap();
+        let lv = def.columns.iter().find(|c| c.name == "Lv").unwrap();
+        assert_eq!(lv.col_type, ColumnType::Ole);
+        assert!(t
+            .raw
+            .real_idxs
+            .iter()
+            .all(|i| i.cols.iter().all(|&(n, _)| n != lv.col_num)));
+        assert!(t
+            .raw
+            .lval
+            .iter()
+            .any(|l| l.col_num == lv.col_num && l.owned != 0));
+        let at = def.columns.iter().position(|c| c.name == "Lv").unwrap();
+        let rows = s.rows("MSysAccessStorage").unwrap();
+        let is_set =
+            |r: &(RowId, Vec<Value>)| matches!(&r.1[at], Value::Binary(b) if !b.is_empty());
+        let with_lv: Vec<RowId> = rows.iter().filter(|r| is_set(r)).map(|r| r.0).collect();
+        let without: Vec<RowId> = rows.iter().filter(|r| !is_set(r)).map(|r| r.0).collect();
+        assert!(
+            !with_lv.is_empty() && !without.is_empty(),
+            "both kinds of row"
+        );
 
-    let count = s.reader.page_count();
-    // 9000 bytes: a chain of long-value rows. A row that holds a value
-    // already has the 12 bytes of its descriptor, so it stays where it is.
-    let big = Value::Binary((0..9000).map(|i| (i % 251) as u8).collect());
-    update_one(
-        &mut s,
-        "MSysAccessStorage",
-        &[with_lv[0]],
-        "Lv",
-        big.clone(),
-    );
-    assert!(s.reader.page_count() > count);
-    assert!(entry(&mut s, "MSysAccessStorage", with_lv[0])
-        .target
-        .is_none());
-    // One without a value takes the descriptor and moves behind a stub.
-    update_one(&mut s, "MSysAccessStorage", &[without[0]], "Lv", big);
-    assert!(entry(&mut s, "MSysAccessStorage", without[0])
-        .target
-        .is_some());
-    assert_eq!(assert_digest_kept(&mut s, "MSysAccessStorage"), 3);
-    check_gate(&mut s);
-    let out = save(&mut s);
-    let mut again = WriteSession::from_bytes(out).unwrap();
-    assert_eq!(
-        again.rows("MSysAccessStorage").unwrap(),
-        s.rows("MSysAccessStorage").unwrap()
-    );
+        let count = s.reader.page_count();
+        // 9000 bytes: a chain of long-value rows. A row that holds a value
+        // already has the 12 bytes of its descriptor, so it stays where it is.
+        let big = Value::Binary((0..9000).map(|i| (i % 251) as u8).collect());
+        update_one(
+            &mut s,
+            "MSysAccessStorage",
+            &[with_lv[0]],
+            "Lv",
+            big.clone(),
+        );
+        assert!(s.reader.page_count() > count);
+        assert!(entry(&mut s, "MSysAccessStorage", with_lv[0])
+            .target
+            .is_none());
+        // One without a value takes the descriptor and moves behind a stub.
+        update_one(&mut s, "MSysAccessStorage", &[without[0]], "Lv", big);
+        assert!(entry(&mut s, "MSysAccessStorage", without[0])
+            .target
+            .is_some());
+        assert_eq!(assert_digest_kept(&mut s, "MSysAccessStorage"), 3);
+        check_gate(&mut s);
+        let out = save(&mut s);
+        let mut again = WriteSession::from_bytes(out).unwrap();
+        assert_eq!(
+            again.rows("MSysAccessStorage").unwrap(),
+            s.rows("MSysAccessStorage").unwrap()
+        );
+    });
 }
 
 // -- faults ------------------------------------------------------------------

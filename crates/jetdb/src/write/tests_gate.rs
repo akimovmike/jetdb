@@ -156,84 +156,96 @@ fn assert_refused_with_inherited(
 
 #[test]
 fn table1_source_findings_are_only_index_findings() {
-    let fx = fx();
-    let findings = fx.table_findings();
-    assert!(!findings.is_empty());
-    for f in &findings {
-        assert_eq!(f.kind, FindingKind::IndexKeyUnchecked, "{f:?}");
-        assert!(f.index.is_some(), "{f:?}");
-    }
-    assert!(fx.src.save_eligible);
-    assert_eq!(fx.data.len(), 1, "one data page: {:?}", fx.data);
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let fx = fx();
+        let findings = fx.table_findings();
+        assert!(!findings.is_empty());
+        for f in &findings {
+            assert_eq!(f.kind, FindingKind::IndexKeyUnchecked, "{f:?}");
+            assert!(f.index.is_some(), "{f:?}");
+        }
+        assert!(fx.src.save_eligible);
+        assert_eq!(fx.data.len(), 1, "one data page: {:?}", fx.data);
+    });
 }
 
 #[test]
 fn gate_index_finding_passes_non_key_byte_change() {
-    let fx = fx();
-    let e = fx.column_offset("E");
-    let page = e / PS;
-    let (out, touched) = fx.patch(page as u32, |b| b[e % PS] ^= 0x01);
-    assert_eq!(touched, BTreeSet::from([page as u32]));
-    assert_eq!(out.findings, fx.src.findings, "only the data changed");
-    assert_eq!(gate(&out, &fx.src, &touched, &BTreeSet::new()), Ok(()));
-    // The P1 rule refuses: the touched page belongs to the table.
-    let refused = gate(
-        &without_index(&out),
-        &without_index(&fx.src),
-        &touched,
-        &BTreeSet::new(),
-    )
-    .expect_err("a whole-table rule refuses a write to a data page");
-    assert!(refused.iter().all(|f| f.object.as_deref() == Some(TABLE)));
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let fx = fx();
+        let e = fx.column_offset("E");
+        let page = e / PS;
+        let (out, touched) = fx.patch(page as u32, |b| b[e % PS] ^= 0x01);
+        assert_eq!(touched, BTreeSet::from([page as u32]));
+        assert_eq!(out.findings, fx.src.findings, "only the data changed");
+        assert_eq!(gate(&out, &fx.src, &touched, &BTreeSet::new()), Ok(()));
+        // The P1 rule refuses: the touched page belongs to the table.
+        let refused = gate(
+            &without_index(&out),
+            &without_index(&fx.src),
+            &touched,
+            &BTreeSet::new(),
+        )
+        .expect_err("a whole-table rule refuses a write to a data page");
+        assert!(refused.iter().all(|f| f.object.as_deref() == Some(TABLE)));
+    });
 }
 
 #[test]
 fn gate_index_finding_refused_on_key_byte_change() {
-    let fx = fx();
-    let b = fx.column_offset("B");
-    let page = b / PS;
-    let (out, touched) = fx.patch(page as u32, |p| p[b % PS] ^= 0x01);
-    let inherited = fx.index_findings();
-    assert!(out.findings.iter().any(|f| inherited.contains(f)));
-    // Only the index on B has a different digest, so only its findings are
-    // refused for it.
-    let (raw, def) = fx.model();
-    let b_num = def.columns.iter().find(|c| c.name == "B").unwrap().col_num;
-    let b_idx = raw
-        .real_idxs
-        .iter()
-        .position(|i| i.cols.iter().any(|&(n, _)| n == b_num))
-        .expect("an index on B") as u16;
-    let on_b: Vec<&Finding> = inherited
-        .iter()
-        .filter(|f| f.index == Some(b_idx))
-        .collect();
-    assert!(!on_b.is_empty());
-    for f in on_b {
-        assert_refused_with_inherited(&fx, &out, &touched, f);
-    }
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let fx = fx();
+        let b = fx.column_offset("B");
+        let page = b / PS;
+        let (out, touched) = fx.patch(page as u32, |p| p[b % PS] ^= 0x01);
+        let inherited = fx.index_findings();
+        assert!(out.findings.iter().any(|f| inherited.contains(f)));
+        // Only the index on B has a different digest, so only its findings are
+        // refused for it.
+        let (raw, def) = fx.model();
+        let b_num = def.columns.iter().find(|c| c.name == "B").unwrap().col_num;
+        let b_idx = raw
+            .real_idxs
+            .iter()
+            .position(|i| i.cols.iter().any(|&(n, _)| n == b_num))
+            .expect("an index on B") as u16;
+        let on_b: Vec<&Finding> = inherited
+            .iter()
+            .filter(|f| f.index == Some(b_idx))
+            .collect();
+        assert!(!on_b.is_empty());
+        for f in on_b {
+            assert_refused_with_inherited(&fx, &out, &touched, f);
+        }
+    });
 }
 
 #[test]
 fn gate_index_finding_refused_when_index_page_touched() {
-    let fx = fx();
-    let (raw, _) = fx.model();
-    let mut r = reader(fx.bytes.clone());
-    let mut pc = Pages::new(&mut r);
-    let (i, idx) = raw.real_idxs.iter().enumerate().next().expect("an index");
-    let m = umap::decode(&mut pc, idx.usage_map).expect("usage map");
-    let page = idx.root;
-    assert!(m.pages.contains(&page));
-    // A byte-identical rewrite.
-    let (out, touched) = fx.patch(page, |_| {});
-    assert_eq!(touched, BTreeSet::from([page]));
-    assert_eq!(out.findings, fx.src.findings);
-    let inherited = fx
-        .index_findings()
-        .into_iter()
-        .find(|f| f.index == Some(i as u16))
-        .expect("a finding of the index");
-    assert_refused_with_inherited(&fx, &out, &touched, &inherited);
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let fx = fx();
+        let (raw, _) = fx.model();
+        let mut r = reader(fx.bytes.clone());
+        let mut pc = Pages::new(&mut r);
+        let (i, idx) = raw.real_idxs.iter().enumerate().next().expect("an index");
+        let m = umap::decode(&mut pc, idx.usage_map).expect("usage map");
+        let page = idx.root;
+        assert!(m.pages.contains(&page));
+        // A byte-identical rewrite.
+        let (out, touched) = fx.patch(page, |_| {});
+        assert_eq!(touched, BTreeSet::from([page]));
+        assert_eq!(out.findings, fx.src.findings);
+        let inherited = fx
+            .index_findings()
+            .into_iter()
+            .find(|f| f.index == Some(i as u16))
+            .expect("a finding of the index");
+        assert_refused_with_inherited(&fx, &out, &touched, &inherited);
+    });
 }
 
 #[test]

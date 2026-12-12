@@ -314,6 +314,9 @@ pub(super) fn encode(cols: &[KeyColumn], values: &[Raw]) -> Result<Vec<u8>, Stri
 }
 
 #[cfg(test)]
+#[path = "tests_proven.rs"]
+mod tests_proven;
+#[cfg(test)]
 #[path = "tests_text_keys.rs"]
 mod tests_text_keys;
 

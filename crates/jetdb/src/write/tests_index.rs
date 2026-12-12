@@ -695,14 +695,17 @@ fn indexes_that_ignore_nulls_have_their_counts_verified() {
 
 #[test]
 fn text_keys_are_unchecked_per_index() {
-    let b = load(IGNORE_NULLS);
-    let rep = run_all(&b);
-    assert!(rep
-        .findings
-        .iter()
-        .any(|f| f.kind == FindingKind::IndexKeyUnchecked
-            && f.severity == Severity::Unchecked
-            && f.detail.contains("Text column")));
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        let b = load(IGNORE_NULLS);
+        let rep = run_all(&b);
+        assert!(rep
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::IndexKeyUnchecked
+                && f.severity == Severity::Unchecked
+                && f.detail.contains("Text column")));
+    });
 }
 
 #[test]
@@ -1831,62 +1834,65 @@ fn findings_of<'r>(rep: &'r FsckReport, table: &str, i: u16) -> Vec<&'r super::F
 
 #[test]
 fn ignore_nulls_all_null_rule_is_verified() {
-    for file in IGNORE_NULLS_FILES {
-        let rep = run_all(&load(file));
-        let mut seen = 0;
-        for (table, i) in rep.index_scopes.keys() {
-            if !table.starts_with("TableIgnoreNulls") {
-                continue;
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        for file in IGNORE_NULLS_FILES {
+            let rep = run_all(&load(file));
+            let mut seen = 0;
+            for (table, i) in rep.index_scopes.keys() {
+                if !table.starts_with("TableIgnoreNulls") {
+                    continue;
+                }
+                seen += 1;
+                // The count rule holds, so neither a cardinality error nor the
+                // old "unchecked" note is left for these indexes.
+                for f in findings_of(&rep, table, *i) {
+                    assert!(
+                        !matches!(
+                            f.kind,
+                            FindingKind::IndexCardinality | FindingKind::IndexCardinalityUnchecked
+                        ),
+                        "{file} {table} {i}: {f:?}"
+                    );
+                }
             }
-            seen += 1;
-            // The count rule holds, so neither a cardinality error nor the
-            // old "unchecked" note is left for these indexes.
-            for f in findings_of(&rep, table, *i) {
+            assert!(seen >= 8, "{file}: {seen} scopes");
+            assert!(
+                rep.findings.iter().all(|f| f.severity != E),
+                "{file}: {:#?}",
+                rep.findings
+            );
+            assert!(
+                !has(
+                    &rep,
+                    Severity::Unchecked,
+                    FindingKind::IndexCardinalityUnchecked
+                ),
+                "{file}"
+            );
+            // The keys of these indexes are text, which P3a cannot encode, so
+            // IndexKeyUnchecked stays. The `_temp` tables hold no rows: their
+            // indexes are verified empty and `checked`. The others are not
+            // `checked` (fail-closed until P3b); an IGNORE_NULLS index with
+            // encodable keys is checked in B3, which builds one.
+            for ((table, i), scope) in &rep.index_scopes {
+                if !table.starts_with("TableIgnoreNulls") {
+                    continue;
+                }
                 assert!(
-                    !matches!(
-                        f.kind,
-                        FindingKind::IndexCardinality | FindingKind::IndexCardinalityUnchecked
-                    ),
-                    "{file} {table} {i}: {f:?}"
+                    findings_of(&rep, table, *i)
+                        .iter()
+                        .all(|f| f.kind == FindingKind::IndexKeyUnchecked),
+                    "{file} {table} {i}"
+                );
+                assert_eq!(
+                    scope.checked,
+                    table.ends_with("_temp"),
+                    "{file} {table} {i}"
                 );
             }
         }
-        assert!(seen >= 8, "{file}: {seen} scopes");
-        assert!(
-            rep.findings.iter().all(|f| f.severity != E),
-            "{file}: {:#?}",
-            rep.findings
-        );
-        assert!(
-            !has(
-                &rep,
-                Severity::Unchecked,
-                FindingKind::IndexCardinalityUnchecked
-            ),
-            "{file}"
-        );
-        // The keys of these indexes are text, which P3a cannot encode, so
-        // IndexKeyUnchecked stays. The `_temp` tables hold no rows: their
-        // indexes are verified empty and `checked`. The others are not
-        // `checked` (fail-closed until P3b); an IGNORE_NULLS index with
-        // encodable keys is checked in B3, which builds one.
-        for ((table, i), scope) in &rep.index_scopes {
-            if !table.starts_with("TableIgnoreNulls") {
-                continue;
-            }
-            assert!(
-                findings_of(&rep, table, *i)
-                    .iter()
-                    .all(|f| f.kind == FindingKind::IndexKeyUnchecked),
-                "{file} {table} {i}"
-            );
-            assert_eq!(
-                scope.checked,
-                table.ends_with("_temp"),
-                "{file} {table} {i}"
-            );
-        }
-    }
+    });
 }
 
 /// The non-empty indexes that ignore nulls and sit on one leaf.

@@ -44,60 +44,63 @@ fn raw(s: &mut WriteSession, table: &str) -> (u32, tdef_raw::RawTdef) {
 
 #[test]
 fn p2_fixtures_open_and_select() {
-    for (name, version) in FIXTURES {
-        let Some(bytes) = fixture(name) else { continue };
-        let mut s = WriteSession::from_bytes(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(s.reader.header().version, version, "{name}");
+    // Needs a Text index that cannot be keyed: nothing is proven.
+    crate::write::collate::proven::nothing_proven(|| {
+        for (name, version) in FIXTURES {
+            let Some(bytes) = fixture(name) else { continue };
+            let mut s = WriteSession::from_bytes(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(s.reader.header().version, version, "{name}");
 
-        for table in ["p2_types", "p2_empty"] {
-            let (_, r) = raw(&mut s, table);
-            assert!(
-                r.real_idxs.is_empty() && r.logical.is_empty(),
-                "{name} {table}: has an index"
-            );
-        }
-        let (_, empty) = raw(&mut s, "p2_empty");
-        assert_eq!(empty.num_rows, 0, "{name} p2_empty");
-        let (_, types) = raw(&mut s, "p2_types");
-        assert_eq!(types.num_rows, 3, "{name} p2_types");
-        let (_, keyed) = raw(&mut s, "p2_keyed");
-        assert_eq!((keyed.num_rows, keyed.real_idxs.len()), (60, 1), "{name}");
+            for table in ["p2_types", "p2_empty"] {
+                let (_, r) = raw(&mut s, table);
+                assert!(
+                    r.real_idxs.is_empty() && r.logical.is_empty(),
+                    "{name} {table}: has an index"
+                );
+            }
+            let (_, empty) = raw(&mut s, "p2_empty");
+            assert_eq!(empty.num_rows, 0, "{name} p2_empty");
+            let (_, types) = raw(&mut s, "p2_types");
+            assert_eq!(types.num_rows, 3, "{name} p2_types");
+            let (_, keyed) = raw(&mut s, "p2_keyed");
+            assert_eq!((keyed.num_rows, keyed.real_idxs.len()), (60, 1), "{name}");
 
-        // p2_textkey carries findings, all of them about its (text) index.
-        let textkey: Vec<_> = s
-            .source_report
-            .findings
-            .iter()
-            .filter(|f| f.object.as_deref() == Some("p2_textkey"))
-            .collect();
-        assert!(!textkey.is_empty(), "{name}: p2_textkey has no finding");
-        for f in &textkey {
-            assert_eq!(f.kind, FindingKind::IndexKeyUnchecked, "{name}: {f:?}");
-        }
-        for table in ["p2_types", "p2_keyed", "p2_empty"] {
-            let found: Vec<_> = s
+            // p2_textkey carries findings, all of them about its (text) index.
+            let textkey: Vec<_> = s
                 .source_report
                 .findings
                 .iter()
-                .filter(|f| f.object.as_deref() == Some(table))
+                .filter(|f| f.object.as_deref() == Some("p2_textkey"))
                 .collect();
-            assert!(found.is_empty(), "{name} {table}: {found:?}");
-        }
-
-        // p2_keyed has a nearly full data page, so a row that grows must move.
-        let (tdef, _) = raw(&mut s, "p2_keyed");
-        let mut min_free = usize::MAX;
-        for n in 0..s.reader.page_count() {
-            let page = s.reader.read_page_copy(n).unwrap();
-            if page[0] == 0x01 && u32::from_le_bytes(page[4..8].try_into().unwrap()) == tdef {
-                min_free = min_free.min(parse_data_page(&page).free as usize);
+            assert!(!textkey.is_empty(), "{name}: p2_textkey has no finding");
+            for f in &textkey {
+                assert_eq!(f.kind, FindingKind::IndexKeyUnchecked, "{name}: {f:?}");
             }
+            for table in ["p2_types", "p2_keyed", "p2_empty"] {
+                let found: Vec<_> = s
+                    .source_report
+                    .findings
+                    .iter()
+                    .filter(|f| f.object.as_deref() == Some(table))
+                    .collect();
+                assert!(found.is_empty(), "{name} {table}: {found:?}");
+            }
+
+            // p2_keyed has a nearly full data page, so a row that grows must move.
+            let (tdef, _) = raw(&mut s, "p2_keyed");
+            let mut min_free = usize::MAX;
+            for n in 0..s.reader.page_count() {
+                let page = s.reader.read_page_copy(n).unwrap();
+                if page[0] == 0x01 && u32::from_le_bytes(page[4..8].try_into().unwrap()) == tdef {
+                    min_free = min_free.min(parse_data_page(&page).free as usize);
+                }
+            }
+            assert!(
+                min_free < 200,
+                "{name}: fullest p2_keyed page has {min_free} free"
+            );
         }
-        assert!(
-            min_free < 200,
-            "{name}: fullest p2_keyed page has {min_free} free"
-        );
-    }
+    });
 }
 
 /// `(file, version)` of each P3 fixture, built by Access through
