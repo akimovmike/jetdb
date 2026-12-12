@@ -233,7 +233,10 @@ fn node_entry_not_below_the_first_entry_after_its_child() {
     let f = two_leaf_index(&b);
     let next = fulls(&b, f.leaves[1])[0].clone();
     set_node_entry(&mut b, &f, next);
-    assert_kinds(&run(&b), &[(E, FindingKind::IndexNodeEntry)]);
+    let rep = run(&b);
+    assert_kinds(&rep, &[(E, FindingKind::IndexNodeEntry)]);
+    // The finding names the node page that holds the entry, not the leaf.
+    assert_eq!(rep.findings[0].page, Some(f.idx.root));
 }
 
 /// Access leaves a node entry above the last entry of its child when it
@@ -278,6 +281,7 @@ fn stale_node_entry_over_an_empty_tail() {
     let f = two_leaf_index(&b);
     let mut last = fulls(&b, f.leaves[0]).pop().expect("entries");
     let row = last.len() - 1;
+    assert!(last[row] < u8::MAX);
     last[row] += 1;
     set_node_entry(&mut b, &f, last);
     rewrite(&mut b, f.leaves[1], &[], 0);
@@ -286,6 +290,64 @@ fn stale_node_entry_over_an_empty_tail() {
     let tree = btree::walk(&mut pc, &mut BTreeSet::new(), f.idx.root);
     assert!(tree.defects.is_empty(), "{:?}", tree.defects.len());
     assert_eq!(tree.stale_separators, 1);
+}
+
+/// Under a level-2 root, a level-1 node whose tail leaf is empty and whose
+/// own last entry is stale ends at the last leaf entry met, so the root's
+/// entry for it, equal to that leaf entry, is right. Built from the two-leaf
+/// index plus three appended pages:
+/// root2 [entry for old root, tail m] → old root [stale entry for A, tail B
+/// (empty)] and m [no entries, tail C]; C holds B's former entries.
+#[test]
+fn stale_node_entry_over_an_empty_tail_under_a_level_2_root() {
+    let mut b = load(COMP);
+    let f = two_leaf_index(&b);
+    let (a, bl, n) = (f.leaves[0], f.leaves[1], f.idx.root);
+    let first = b.len() / PS;
+    let (c, m, root2) = (first as u32, first as u32 + 1, first as u32 + 2);
+    b.resize(b.len() + 3 * PS, 0);
+    let copy = |b: &mut Vec<u8>, from: u32, to: u32| {
+        let page = b[from as usize * PS..][..PS].to_vec();
+        b[to as usize * PS..][..PS].copy_from_slice(&page);
+    };
+    // Leaf C takes B's entries; B is emptied and chained A → B → C.
+    copy(&mut b, bl, c);
+    rewrite(&mut b, bl, &[], 0);
+    put_u32(&mut b, bl as usize * PS + 16, c);
+    put_u32(&mut b, c as usize * PS + 12, bl);
+    put_u32(&mut b, c as usize * PS + 16, 0);
+    // The old root becomes a level-1 node with a stale entry for A.
+    let true_last = fulls(&b, a).pop().expect("entries");
+    let mut stale = true_last.clone();
+    let row = stale.len() - 1;
+    assert!(stale[row] < u8::MAX);
+    stale[row] += 1;
+    assert!(stale < fulls(&b, c)[0], "still below the next leaf");
+    set_node_entry(&mut b, &f, stale);
+    // m: a level-1 node with no entries and C as its tail.
+    copy(&mut b, n, m);
+    rewrite(&mut b, m, &[], 0);
+    put_u32(&mut b, m as usize * PS + 20, c);
+    // The level-1 chain n → m; root2 over both.
+    put_u32(&mut b, n as usize * PS + 12, 0);
+    put_u32(&mut b, n as usize * PS + 16, m);
+    put_u32(&mut b, m as usize * PS + 12, n);
+    put_u32(&mut b, m as usize * PS + 16, 0);
+    copy(&mut b, n, root2);
+    let mut entry = true_last;
+    entry.extend_from_slice(&n.to_be_bytes());
+    rewrite(&mut b, root2, &[entry], 0);
+    put_u32(&mut b, root2 as usize * PS + 12, 0);
+    put_u32(&mut b, root2 as usize * PS + 16, 0);
+    put_u32(&mut b, root2 as usize * PS + 20, m);
+    b[root2 as usize * PS + 26] = 2;
+    let mut r = reader(b);
+    let mut pc = Pages::new(&mut r);
+    let tree = btree::walk(&mut pc, &mut BTreeSet::new(), root2);
+    let defects: Vec<_> = tree.defects.iter().map(|d| (d.page, &d.detail)).collect();
+    assert!(defects.is_empty(), "{defects:#?}");
+    assert_eq!(tree.stale_separators, 1);
+    assert!(tree.node_chain_ok);
 }
 
 #[test]
