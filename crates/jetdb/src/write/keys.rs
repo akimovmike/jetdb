@@ -52,6 +52,32 @@ impl KeyType {
     }
 }
 
+/// The collation a Text column's own sort order names (X2): LCID 1033, variant
+/// byte 0, version 0 or 1. Nothing else has a collation here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) enum Collation {
+    /// 1033, variant 0, version 0.
+    GenLegacy,
+    /// 1033, variant 0, version 1.
+    General,
+}
+
+impl Collation {
+    /// From `RawColumn::sort` (LCID u16 LE, variant, version). A positive
+    /// match only: a stored value of 0 (which Jackcess replaces by the
+    /// format default), another LCID, a variant other than 0 or another
+    /// version is `None`, with no fallback.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn of(sort: [u8; 4]) -> Option<Self> {
+        match sort {
+            [0x09, 0x04, 0, 0] => Some(Self::GenLegacy),
+            [0x09, 0x04, 0, 1] => Some(Self::General),
+            _ => None,
+        }
+    }
+}
+
 /// One column of an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeyColumn {
@@ -324,5 +350,25 @@ mod tests {
         assert!(encode(&[col(KeyType::Long, true)], &[Raw::Boolean(true)]).is_err());
         assert!(encode(&[col(KeyType::Boolean, true)], &[Raw::Bytes(&[0])]).is_err());
         assert!(encode(&[col(KeyType::Long, true)], &[]).is_err());
+    }
+
+    #[test]
+    fn collation_requires_variant_zero() {
+        assert_eq!(Collation::of([0x09, 0x04, 0x01, 0x01]), None);
+        assert_eq!(
+            Collation::of([0x09, 0x04, 0, 0]),
+            Some(Collation::GenLegacy)
+        );
+        assert_eq!(Collation::of([0x09, 0x04, 0, 1]), Some(Collation::General));
+        assert_eq!(Collation::of([0x11, 0x04, 0, 0]), None);
+        assert_eq!(Collation::of([0x09, 0x04, 0, 2]), None);
+    }
+
+    /// A stored value of 0 is the format default for Jackcess; here it is no
+    /// collation at all (X2, census A11).
+    #[test]
+    fn collation_requires_explicit_1033() {
+        assert_eq!(Collation::of([0, 0, 0, 0]), None);
+        assert_eq!(Collation::of([0, 0, 0, 1]), None);
     }
 }

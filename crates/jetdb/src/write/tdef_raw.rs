@@ -20,6 +20,9 @@ const FREE_MAP: usize = 59;
 const COUNT_BLOCKS: usize = 63;
 const COUNT_BLOCK_LEN: usize = 12;
 const COLUMN_LEN: usize = 25;
+/// Bytes of a column entry that hold the sort order: 11-12 LCID (u16 LE),
+/// 13 collation variant, 14 version (`ColumnImpl.readSortOrder`).
+const SORT: std::ops::Range<usize> = 11..15;
 const REAL_IDX_LEN: usize = 52;
 const LOGICAL_IDX_LEN: usize = 28;
 /// Slots for the columns of an index.
@@ -28,6 +31,12 @@ const IDX_SLOTS: usize = 10;
 #[derive(Debug, Clone)]
 pub(super) struct RawColumn {
     pub col_num: u16,
+    /// Column-entry bytes 11..15: LCID (u16 LE, bytes 0-1), collation
+    /// variant (byte 2), version (byte 3). Meaningful only for Text and Memo
+    /// columns; for other types these bytes mean something else (precision,
+    /// scale, flags) and must not be read as a sort order.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub sort: [u8; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +151,12 @@ pub(super) fn parse(pc: &mut Pages, tdef_page: u32) -> Result<RawTdef, String> {
         let entry = cur.take(COLUMN_LEN)?;
         columns.push(RawColumn {
             col_num: u16_at(entry, 5),
+            sort: [
+                entry[SORT.start],
+                entry[SORT.start + 1],
+                entry[SORT.start + 2],
+                entry[SORT.start + 3],
+            ],
         });
     }
     skip_names(&mut cur, usize::from(num_cols))?;
@@ -272,5 +287,128 @@ impl RawTdef {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use super::super::pages::Pages;
+    use super::super::rows::tests_rows::for_each_table;
+    use super::parse;
+    use crate::catalog::{find_table, read_catalog};
+    use crate::file::PageReader;
+    use crate::format::ColumnType;
+    use crate::table::read_table_def;
+
+    /// The `sort` bytes of one column, read through `tdef_raw::parse`, or
+    /// `None` when the corpus file is absent.
+    fn sort_of(file: &str, table: &str, column: &str) -> Option<[u8; 4]> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata")
+            .join(file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("SKIP: test data not found: {file}");
+            return None;
+        };
+        let mut reader = PageReader::open_reader(Cursor::new(bytes)).unwrap();
+        let catalog = read_catalog(&mut reader).unwrap();
+        let page = find_table(&catalog, table).unwrap().table_page;
+        let def = read_table_def(&mut reader, table, page).unwrap();
+        let col = def
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .unwrap_or_else(|| panic!("{file}: {table} has no column {column}"));
+        assert!(
+            matches!(col.col_type, ColumnType::Text | ColumnType::Memo),
+            "{file}: {table}.{column} is not a Text column"
+        );
+        let raw = parse(&mut Pages::new(&mut reader), page).unwrap();
+        let raw_col = raw.columns.iter().find(|c| c.col_num == col.col_num);
+        Some(raw_col.unwrap().sort)
+    }
+
+    #[test]
+    fn tdef_raw_reads_sort_order() {
+        // (file, table, column, LCID 1033/1041 as bytes, variant, version)
+        let cases = [
+            // ACE14, 1033 / 0 / 1
+            (
+                "V2010/bigIndexTestV2010.accdb",
+                "MSysObjects",
+                "Name",
+                [0x09, 0x04, 0, 1],
+            ),
+            // ACE14, 1033 / 0 / 0 (a legacy-collation column in an ACE14 file)
+            (
+                "V2010/calcFieldTestV2010.accdb",
+                "MSysObjects",
+                "Name",
+                [0x09, 0x04, 0, 0],
+            ),
+            // Jet4, 1041 / 0 / 0
+            (
+                "vbaJapaneseV2000.mdb",
+                "MSysObjects",
+                "Name",
+                [0x11, 0x04, 0, 0],
+            ),
+        ];
+        for (file, table, column, want) in cases {
+            if let Some(got) = sort_of(file, table, column) {
+                assert_eq!(got, want, "{file}: {table}.{column}");
+            }
+        }
+    }
+
+    /// X2's premise (F9): every Text and Memo column of every save-eligible
+    /// corpus file carries one of three sort orders. A value outside the set
+    /// fails the test; the set is not widened to make it pass.
+    #[test]
+    fn text_sort_order_census() {
+        let mut per_sort: BTreeMap<String, usize> = BTreeMap::new();
+        let mut per_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for_each_table(|version, t| {
+            for c in &t.def.columns {
+                let kind = match c.col_type {
+                    ColumnType::Text => "Text",
+                    ColumnType::Memo => "Memo",
+                    _ => continue,
+                };
+                let r = t
+                    .raw
+                    .columns
+                    .iter()
+                    .find(|r| r.col_num == c.col_num)
+                    .unwrap_or_else(|| {
+                        panic!("{}: {}.{}: no raw column", t.file, t.def.name, c.name)
+                    });
+                let lcid = u16::from_le_bytes([r.sort[0], r.sort[1]]);
+                let sort = (lcid, r.sort[2], r.sort[3]);
+                assert!(
+                    matches!(sort, (1033, 0, 0) | (1033, 0, 1) | (1041, 0, 0)),
+                    "{}: table {}: column {}: sort order {sort:?} is outside the census set",
+                    t.file,
+                    t.def.name,
+                    c.name
+                );
+                *per_sort.entry(format!("{version:?} {sort:?}")).or_default() += 1;
+                *per_kind
+                    .entry(format!("{version:?} {sort:?} {kind}"))
+                    .or_default() += 1;
+            }
+        });
+        println!("text_sort_order_census per (cohort, sort):");
+        for (k, n) in &per_sort {
+            println!("  {k}: {n}");
+        }
+        println!("text_sort_order_census per (cohort, sort, kind):");
+        for (k, n) in &per_kind {
+            println!("  {k}: {n}");
+        }
     }
 }
