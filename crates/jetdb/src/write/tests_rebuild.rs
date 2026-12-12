@@ -7,7 +7,6 @@
 //! of the tdef directly, the way the P2 tests do.
 
 use std::collections::BTreeMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use super::super::encode::encode;
 use super::super::pages::{add_row, empty_data_page, set_flags, FLAG_DELETED};
@@ -357,8 +356,12 @@ fn serialize_still_refuses_foreign_scope() {
     assert!(save_bytes(&mut s).is_ok());
 }
 
+// A target that aborts on panic (wasm32-wasip1) cannot catch one, and has no
+// session left to inspect afterwards.
+#[cfg(panic = "unwind")]
 #[test]
 fn save_rolls_back_on_rebuild_panic() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     let Some(mut s) = open("p3-jet4.mdb") else {
         return;
     };
