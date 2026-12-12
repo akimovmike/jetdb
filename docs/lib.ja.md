@@ -395,7 +395,7 @@ fn main() -> Result<(), jetdb::FileError> {
 - 入力ファイルの時点で、一つのインデックスに関するもの以外のチェッカーの指摘（行数が実際の行と合わない、どこからも使われない所有ページがある）を持つテーブルは、すべての操作で拒否します。そのような指摘を持つ別のテーブルと共有する使用マップのページを編集が書き換える場合は、保存時に `WriteError::Refused` で拒否されることもあります。`save_to(&mut std::io::sink())` は何も書き出さずにすべてのチェックを実行します。`open` は暗号化されたファイルと Jet3（Access 97）のファイルを拒否します。
 
 ```rust,no_run
-# #[cfg(feature = "write")]
+# #[cfg(all(feature = "write", any(unix, windows)))]
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 use jetdb::write::WriteSession;
 use jetdb::Value;
@@ -412,7 +412,7 @@ session.update("Customers", &ids, &[("note", Value::Text("called".into()))])?;
 session.save("output.accdb", false)?;
 # Ok(())
 # }
-# #[cfg(not(feature = "write"))]
+# #[cfg(not(all(feature = "write", any(unix, windows))))]
 # fn main() {}
 ```
 

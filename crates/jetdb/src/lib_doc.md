@@ -395,7 +395,7 @@ With the `write` feature (`jetdb = { version = "...", features = ["write"] }`), 
 - A table on which the input already has a checker finding that is not about one index (a row count that does not match its rows, a page it owns that nothing uses) is refused for every operation. An edit can also be refused at save time, with `WriteError::Refused`, when it rewrites a usage-map page shared with another table that has such a finding; `save_to(&mut std::io::sink())` runs every check without writing. `open` refuses encrypted and Jet3 (Access 97) files.
 
 ```rust,no_run
-# #[cfg(feature = "write")]
+# #[cfg(all(feature = "write", any(unix, windows)))]
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 use jetdb::write::WriteSession;
 use jetdb::Value;
@@ -412,7 +412,7 @@ session.update("Customers", &ids, &[("note", Value::Text("called".into()))])?;
 session.save("output.accdb", false)?;
 # Ok(())
 # }
-# #[cfg(not(feature = "write"))]
+# #[cfg(not(all(feature = "write", any(unix, windows))))]
 # fn main() {}
 ```
 
