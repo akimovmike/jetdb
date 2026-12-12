@@ -58,6 +58,8 @@ pub(super) struct IdxScan {
     /// Rows whose entry is over 510 bytes (X8), and other unkeyable rows.
     over510: Vec<String>,
     unkeyed: Vec<String>,
+    /// Unkeyable rows whose Text value is `FF FE` + even bytes (`ambiguous_bom`).
+    bom: Vec<String>,
     mismatches: Vec<String>,
     root: u32,
     /// Entries with a non-null Text value.
@@ -136,9 +138,23 @@ pub(super) struct Pcase3Rec {
     pub order: Vec<(Vec<u8>, u32)>,
 }
 
+/// Whether a Text key column holds `FF FE` followed by an even number of bytes.
+/// Access stores a value that starts with U+FEFF uncompressed, so its first two
+/// bytes are the compressed-text marker and the value reads as compressed text:
+/// its units cannot be known, and the row stays unkeyable.
+fn ambiguous_bom(raw: &[Raw], kcols: &[KeyColumn]) -> bool {
+    raw.iter().zip(kcols).any(|(r, k)| {
+        matches!((r, k.ty), (Raw::Bytes(b), KeyType::Text { .. })
+            if b.starts_with(&[0xFF, 0xFE]) && b.len() % 2 == 0)
+    })
+}
+
 impl IdxScan {
     fn checked(&self) -> bool {
-        self.walkable && self.mismatches.is_empty() && self.unkeyed.is_empty()
+        self.walkable
+            && self.mismatches.is_empty()
+            && self.unkeyed.is_empty()
+            && self.bom.is_empty()
     }
 }
 
@@ -476,6 +492,24 @@ fn unit_occurrences(
     occ
 }
 
+/// The fixed followers of a `t_pair` row (`sweep-rows.py --pairs`): an
+/// international unit, then an unprintable one, after the unit under test, so
+/// the unit's effect on the extra-code and unprintable offsets is compared.
+pub(super) const PAIR_REF: [u32; 2] = [0x00E9, 0x0001];
+
+/// The number of leading units of a pair row (1, or 2 for a surrogate pair),
+/// or 0 when `occ` is not a pair row.
+fn pair_lead(occ: &[(Collation, u32, bool)]) -> usize {
+    let n = occ.len();
+    if !(3..=4).contains(&n) || occ[n - 2].1 != PAIR_REF[0] || occ[n - 1].1 != PAIR_REF[1] {
+        return 0;
+    }
+    if n == 4 && !(0xD800..=0xDBFF).contains(&occ[0].1) {
+        return 0;
+    }
+    n - 2
+}
+
 type Walk<'a> = dyn Fn(&mut dyn FnMut(JetVersion, &Tbl)) + 'a;
 
 #[allow(clippy::too_many_arguments)]
@@ -604,8 +638,17 @@ fn scan_table(
                                     v[u as usize] = true;
                                 }
                             } else if has_text {
-                                let alone = occ.len() == 1;
-                                for &(c, u, _) in &occ {
+                                // A pair row (`t_pair`) differs because of its
+                                // first unit (or surrogate pair): the followers
+                                // are fixed, proven units.
+                                let lead = if t.def.name == "t_pair" {
+                                    pair_lead(&occ)
+                                } else {
+                                    0
+                                };
+                                let alone = occ.len() == 1 || lead > 0;
+                                let occ = if lead > 0 { &occ[..lead] } else { &occ[..] };
+                                for &(c, u, _) in occ {
                                     let m = if alone {
                                         &mut scan.ev.mismatch_units
                                     } else {
@@ -749,6 +792,8 @@ fn scan_table(
                                         .count(),
                                 });
                             }
+                        } else if ambiguous_bom(&raw, &kcols) {
+                            s.bom.push(line);
                         } else {
                             s.unkeyed.push(line);
                         }
@@ -1746,7 +1791,7 @@ fn unkeyable_value_is_unchecked_not_error() {
     }
 }
 
-/// The baseline rule of T3: with the production table, a Text index keeps its
+/// The baseline rule: with the production table, a Text index keeps its
 /// `IndexKeyUnchecked` line exactly when some entry has a non-null Text value;
 /// an index with only null (or no) entries loses it.
 #[test]
@@ -1793,16 +1838,19 @@ fn production_keeps_unchecked_exactly_for_text_indexes_with_values() {
 fn rows_file(coll: Collation) -> &'static HashMap<Vec<u16>, (u32, String)> {
     static GENLEG: OnceLock<HashMap<Vec<u16>, (u32, String)>> = OnceLock::new();
     static GEN: OnceLock<HashMap<Vec<u16>, (u32, String)>> = OnceLock::new();
-    let (cell, name) = match coll {
-        Collation::GenLegacy => (&GENLEG, "genleg.rows"),
-        Collation::General => (&GEN, "gen.rows"),
+    let (cell, stem) = match coll {
+        Collation::GenLegacy => (&GENLEG, "genleg"),
+        Collation::General => (&GEN, "gen"),
     };
     cell.get_or_init(|| {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/p3b-rows")
-            .join(name);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/p3b-rows");
+        let text = ["rows", "pairs"]
+            .map(|ext| {
+                std::fs::read_to_string(dir.join(format!("{stem}.{ext}"))).unwrap_or_default()
+            })
+            .concat();
         let mut map = HashMap::new();
-        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        for line in text.lines() {
             let mut f = line.split('\t');
             let (Some(seq), Some(fam), Some(hex)) = (f.next(), f.next(), f.next()) else {
                 continue;
@@ -1974,7 +2022,7 @@ fn text_keys_match_sweep() {
         }
         let _ = std::fs::write(scratch_dir().join("sweep-mismatches.tsv"), tsv);
     }
-    // T4 finding, not an expectation: the sweep holds rows whose Java key
+    // A finding, not an expectation: the sweep holds rows whose Java key
     // differs from Access's (repeat marks, units that advance Access's char
     // offset by more than one). The guard is X1: none of those keys can be
     // produced by the production table.
@@ -2018,8 +2066,8 @@ fn text_keys_match_sweep() {
                 x.unkeyed.iter().take(2).collect::<Vec<_>>()
             ));
         }
-        // Every entry is compared or over 510 bytes.
-        if x.entries != x.compared + x.trunc.len() as u64 {
+        // Every entry is compared, over 510 bytes, or an ambiguous U+FEFF value.
+        if x.entries != x.compared + x.trunc.len() as u64 + x.bom.len() as u64 {
             failures.push(format!(
                 "{} {} index {}: {} entries, {} compared, {} over 510",
                 x.file,
@@ -2032,7 +2080,15 @@ fn text_keys_match_sweep() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-    // The shape T5 built: t_text everywhere, both sweeps in jet4 and ace14.
+    // Only t_pair's U+FEFF row (`FEFF 00E9 0001`) is ambiguous, once per index.
+    for x in s.idxs.iter().filter(|x| !x.bom.is_empty()) {
+        println!(
+            "text_keys_match_sweep: ambiguous U+FEFF value: {}",
+            x.bom[0]
+        );
+        assert!(x.table == "t_pair" && x.bom.len() == 1, "{:#?}", x.bom);
+    }
+    // The fixture shape: t_text everywhere, both sweeps in jet4 and ace14.
     for (file, sweep) in [
         ("p3b-jet4.mdb", true),
         ("p3b-ace12.accdb", false),

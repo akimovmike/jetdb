@@ -125,7 +125,7 @@ fn render(limits: &[(&str, Vec<(Param, Derived)>)], keys: &BTreeMap<&str, u64>) 
     s += "// and p3b-ace14.accdb (crates/jetdb/tests/write-fixtures/), ascending and descending.\n";
     s +=
         "// Unit: seen in a matching key before an offset-dependent item and in one without, and\n";
-    s += "// never alone in a differing key. Matching keys per collation: ";
+    s += "// never alone (or leading a t_pair row) in a differing key. Matching keys per collation: ";
     s += &keys
         .iter()
         .map(|(k, v)| format!("{k} {v}"))

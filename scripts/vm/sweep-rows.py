@@ -2,6 +2,7 @@
 """Rows of the P3b sweep tables (docs/write-plan-p3b.md, bead T5, census A).
 
     python3 -I scripts/vm/sweep-rows.py <collate-dir> --coll genleg|gen --out <file> [--self-check]
+    python3 -I scripts/vm/sweep-rows.py <collate-dir> --coll genleg|gen --pairs --out <file>
 
 Writes one line per row: `seq<TAB>family<TAB>hex`, hex = the UTF-16 code units of
 the value, 4 hex digits each (the empty string is an empty field), so no text
@@ -9,6 +10,11 @@ encoding crosses the VM boundary. Reads the committed `index_codes_*.txt` tables
 (line i of a first-256 table is char i; line j of an ext table is char 0x100+j
 with U+D800..U+DFFF skipped). Deterministic: no randomness but a fixed LCG.
 Rows whose family starts with `long:` go to t_sweep2, the rest to t_sweep.
+With --pairs, the rows of t_pair instead: every classified unit (and every
+surrogate pair) followed by U+00E9 and U+0001, an international and an
+unprintable unit proven in both collations, so a unit's effect on the
+extra-code and unprintable offsets is compared row by row
+(`tests_text_keys.rs` `PAIR_REF`).
 No third-party modules.
 """
 import argparse
@@ -355,6 +361,19 @@ def build(chars, coll):
     return r, len(long_rows)
 
 
+PAIR_REF = [0x00E9, 0x0001]
+
+
+def build_pairs(chars):
+    rows = []
+    for ch in chars:
+        if ch.c != 0:
+            rows.append(("pair:" + ch.cls, [ch.c] + PAIR_REF))
+    for h, l in pairs(1024):
+        rows.append(("pair:surrogate", [h, l] + PAIR_REF))
+    return rows
+
+
 def hexu(units):
     return "".join("%04X" % u for u in units)
 
@@ -421,8 +440,14 @@ def main():
     ap.add_argument("--coll", required=True, choices=("genleg", "gen"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--pairs", action="store_true")
     args = ap.parse_args()
     chars = load(args.collate_dir, args.coll)
+    if args.pairs:
+        with open(args.out, "w", newline="\n") as f:
+            for seq, (fam, units) in enumerate(build_pairs(chars), 1):
+                f.write("%d\t%s\t%s\n" % (seq, fam, hexu(units)))
+        return
     rows, n_long = build(chars, args.coll)
     # t_sweep rows first, then the long: rows (t_sweep2).
     ordered = [x for x in rows.rows if not x[0].startswith("long:")] + [x for x in rows.rows if x[0].startswith("long:")]

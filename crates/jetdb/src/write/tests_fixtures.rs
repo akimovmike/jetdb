@@ -210,12 +210,16 @@ enum WantSweep {
     /// The file has no sweep tables.
     Absent,
     /// Rows Access accepted: the rows file's lines minus the `REFUSED` lines.
-    Rows { t_sweep: usize, t_sweep2: usize },
+    Rows {
+        t_sweep: usize,
+        t_sweep2: usize,
+        t_pair: usize,
+    },
 }
 
 /// What a unique Text index did with the second value of a probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // `Accepted` is read by the text-key write tests (P3b T6)
+#[allow(dead_code)] // `Accepted` is read by the text-key write tests (text-key writes)
 enum Probe {
     Accepted,
     Refused,
@@ -255,6 +259,7 @@ const P3B_FIXTURES: [P3bFixture; 3] = [
         sweep: WantSweep::Rows {
             t_sweep: 72_706,
             t_sweep2: 70,
+            t_pair: 64_511,
         },
         probes: PROBES,
     },
@@ -272,6 +277,7 @@ const P3B_FIXTURES: [P3bFixture; 3] = [
         sweep: WantSweep::Rows {
             t_sweep: 73_498,
             t_sweep2: 70,
+            t_pair: 64_511,
         },
         probes: PROBES,
     },
@@ -337,13 +343,22 @@ fn p3b_fixtures_open_and_select() {
 
         // Which tables the file must have, and their row counts when known.
         let mut tables: Vec<(&str, Option<usize>)> = vec![("t_text", Some(P3B_TEXT_ROWS))];
-        for t in ["t_sweep", "t_sweep2"] {
+        for t in ["t_sweep", "t_sweep2", "t_pair"] {
             let present = find_table(&catalog, t).is_ok();
             match fx.sweep {
                 WantSweep::Absent => assert!(!present, "{name}: has {t}"),
-                WantSweep::Rows { t_sweep, t_sweep2 } => {
+                WantSweep::Rows {
+                    t_sweep,
+                    t_sweep2,
+                    t_pair,
+                } => {
                     assert!(present, "{name}: no {t}");
-                    tables.push((t, Some(if t == "t_sweep" { t_sweep } else { t_sweep2 })));
+                    let n = match t {
+                        "t_sweep" => t_sweep,
+                        "t_sweep2" => t_sweep2,
+                        _ => t_pair,
+                    };
+                    tables.push((t, Some(n)));
                 }
             }
         }
@@ -352,7 +367,7 @@ fn p3b_fixtures_open_and_select() {
             let table = *table;
             let entry =
                 find_table(&catalog, table).unwrap_or_else(|e| panic!("{name} {table}: {e}"));
-            // Text keys are not checked yet (T3/T4): that is the only finding.
+            // Text keys outside the proven set are the only finding.
             let found: Vec<_> = s
                 .source_report
                 .findings
