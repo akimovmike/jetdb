@@ -1,0 +1,2 @@
+# Vendored Jackcess tables: embedded byte-for-byte and SHA-checked, never EOL-converted.
+crates/jetdb/src/write/collate/index_codes_*.txt -text

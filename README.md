@@ -180,3 +180,5 @@ npx skills add dominion525/agent-skills --skill jetdb-cli -a claude-code
 ## License
 
 MIT OR Apache-2.0
+
+`crates/jetdb/src/write/collate` contains index-code tables and code ported from [Jackcess](https://github.com/jahlborn/jackcess), Apache-2.0; see its [NOTICE](crates/jetdb/src/write/collate/NOTICE).

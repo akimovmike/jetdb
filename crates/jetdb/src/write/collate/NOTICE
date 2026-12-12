@@ -1,0 +1,35 @@
+Jackcess index-code tables and ported code
+==========================================
+
+The four index-code tables in this directory, and the code in mod.rs (and in
+the encoder ported into it later), are taken from Jackcess:
+
+  https://github.com/jahlborn/jackcess
+  Upstream commit: be0a2139b087a227d14cafd4ea231306a5a3a862 (2026-09-13)
+
+Jackcess is licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0; the text is in LICENSE-APACHE at
+the repository root).
+
+Copyright notices of the Jackcess sources this directory derives from:
+
+  Copyright (c) 2005 Health Market Science, Inc.  (IndexData.java, ColumnImpl.java)
+  Copyright (c) 2008 Health Market Science, Inc.  (GeneralLegacyIndexCodes.java)
+  Copyright (c) 2011 James Ahlborn                (GeneralIndexCodes.java)
+
+Tables, vendored unmodified (byte-for-byte; git blob SHA-1 equal to the blob in
+the upstream tree at the commit above; checked by the test
+`collate_tables_match_upstream_sha`):
+
+  index_codes_genleg.txt      485e1cb4f638d9ec9d4f415817bd3e9ffb77662f
+  index_codes_gen.txt         76117e1a1c5aa4fafee2e15e7c8b6683281c9e0a
+  index_codes_ext_genleg.txt  6ba29d86439c3b71f2f49ec720d50ba7cbcd1c18
+  index_codes_ext_gen.txt     3bb99c0039214968e16e86f49c588e7491174c81
+
+Code provenance: the Jackcess sources GeneralLegacyIndexCodes.java,
+GeneralIndexCodes.java, IndexData.java and ColumnImpl.java that the port was
+read from are byte-identical to upstream at the commit above, so there are no
+code divergences to record. ByteUtil.java was fetched from the same commit.
+
+mod.rs is a Rust port of the table parsing of GeneralLegacyIndexCodes.java.
+It is a derivative work, changed from the original (Java to Rust).
