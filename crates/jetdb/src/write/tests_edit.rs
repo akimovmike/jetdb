@@ -1702,11 +1702,21 @@ fn refuses_enforced_relationship_table_in_corpus() {
                 let t = Table::load(&mut s, table).unwrap();
                 // Insert, delete and a key update all go through `keyable`.
                 let m = refusal(t.require_keyable(&mut s));
-                assert!(
-                    m.contains("index") || m.contains("relationship"),
-                    "{}: {table}: {m}",
-                    path.display()
-                );
+                // A system table in a relationship (MSysNavPaneGroups) is
+                // refused first, by the X6 guard.
+                if t.is_system {
+                    assert!(
+                        m.contains("system table"),
+                        "{}: {table}: {m}",
+                        path.display()
+                    );
+                } else {
+                    assert!(
+                        m.contains("index") || m.contains("relationship"),
+                        "{}: {table}: {m}",
+                        path.display()
+                    );
+                }
                 checked += 1;
             }
         }
@@ -3060,4 +3070,197 @@ fn tdef_autonumber_matches_corpus() {
     }
     eprintln!("tdef_autonumber_matches_corpus: {checked} tables, {equal} equal, {above} above");
     assert!(equal > 0, "E8: no table with the counter at the maximum");
+}
+
+// -- system tables (X6, E5) --------------------------------------------------
+
+/// Every corpus file that opens as a session.
+fn corpus_sessions() -> Vec<(String, WriteSession)> {
+    let mut files = Vec::new();
+    corpus(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata"),
+        &mut files,
+    );
+    if files.is_empty() {
+        eprintln!("skipping: no corpus files");
+    }
+    files
+        .into_iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(&p).ok()?;
+            let s = WriteSession::from_bytes(bytes).ok()?;
+            Some((p.display().to_string(), s))
+        })
+        .collect()
+}
+
+/// The marker of E5 stands on its own: every catalog table with the SYSTEM
+/// flag or an `MSys` name is marked, and no other is.
+#[test]
+fn system_table_marker_census() {
+    let (mut flag_only, mut name_only, mut both, mut user, mut unloadable) = (0, 0, 0, 0, 0);
+    for (path, mut s) in corpus_sessions() {
+        let catalog = read_catalog(&mut s.reader).unwrap();
+        for e in catalog
+            .iter()
+            .filter(|e| e.object_type == crate::format::ObjectType::Table)
+        {
+            let by_flag = e.is_system();
+            let by_name = e.name.to_ascii_lowercase().starts_with("msys");
+            let Ok(t) = Table::load(&mut s, &e.name) else {
+                unloadable += 1;
+                continue;
+            };
+            assert_eq!(t.is_system, by_flag || by_name, "{path}: {}", e.name);
+            match (by_flag, by_name) {
+                (true, true) => both += 1,
+                (true, false) => flag_only += 1,
+                (false, true) => name_only += 1,
+                (false, false) => user += 1,
+            }
+        }
+    }
+    println!(
+        "system_table_marker_census: flag-only {flag_only}, name-only {name_only}, \
+         both {both}, user (not marked) {user}, unloadable {unloadable}"
+    );
+    if flag_only + name_only + both + user > 0 {
+        assert!(user > 0, "no user table in the corpus to test the negative");
+        assert!(name_only > 0, "F13: no MSys table without the flag");
+    }
+}
+
+/// The system tables X6 names, by case-insensitive name; the first of
+/// `PER_NAME` corpus files that hold each one is used.
+const SYSTEM_TABLES: [&str; 8] = [
+    "MSysACEs",
+    "MSysComplexColumns",
+    "MSysNavPaneGroups",
+    "MSysNavPaneGroupCategories",
+    "MSysNameMap",
+    "MSysObjects",
+    "MSysAccessStorage",
+    "MSysRelationships",
+];
+const PER_NAME: usize = 3;
+
+#[test]
+fn refuses_system_table_insert_delete_key_update() {
+    let mut used = vec![0usize; SYSTEM_TABLES.len()];
+    let mut hits = vec![0usize; SYSTEM_TABLES.len()];
+    let mut key_updates = 0;
+    for (path, mut s) in corpus_sessions() {
+        let catalog = read_catalog(&mut s.reader).unwrap();
+        for (i, want) in SYSTEM_TABLES.iter().enumerate() {
+            let Some(e) = catalog.iter().find(|e| {
+                e.name.eq_ignore_ascii_case(want)
+                    && e.object_type == crate::format::ObjectType::Table
+            }) else {
+                continue;
+            };
+            if used[i] >= PER_NAME {
+                continue;
+            }
+            let name = e.name.clone();
+            let Ok(t) = Table::load(&mut s, &name) else {
+                continue;
+            };
+            assert!(t.is_system, "{path}: {name}");
+            // The table must be open to the other refusals, or the call
+            // would never reach the guard (and prove nothing about it).
+            if t.refuse_table(Op::Insert).is_err() || t.refuse_table(Op::Delete).is_err() {
+                eprintln!("{path}: {name}: refused before the guard, not used");
+                continue;
+            }
+            used[i] += 1;
+            let words = ["system table", "DDL"];
+            refused_with(&mut s, &words, |s| s.insert(&name, &[]));
+            let id = s
+                .rows(&name)
+                .unwrap()
+                .first()
+                .map_or(RowId { page: 0, row: 0 }, |r| r.0);
+            refused_with(&mut s, &words, |s| s.delete(&name, &[id]));
+            // A key update: some indexed column the update planning accepts.
+            let rows = s.rows(&name).unwrap();
+            let mut hit = false;
+            for idx in &t.raw.real_idxs {
+                for &(n, _) in &idx.cols {
+                    let Some(at) = t.def.columns.iter().position(|c| c.col_num == n) else {
+                        continue;
+                    };
+                    let v = rows.first().map_or(Value::Null, |r| r.1[at].clone());
+                    let col = t.def.columns[at].name.clone();
+                    let before = state(&mut s);
+                    let r = s.update(&name, &[id], &[(col.as_str(), v)]);
+                    assert!(state(&mut s) == before, "{path}: {name}.{col} changed");
+                    let m = refusal(r);
+                    hit |= m.contains("system table");
+                    // A refusal by an earlier rule is a refusal too, but it
+                    // proves nothing about the guard: only AutoNumber is one.
+                    assert!(
+                        m.contains("system table") || m.contains("AutoNumber"),
+                        "{path}: {name}.{col}: {m}"
+                    );
+                }
+            }
+            if t.raw.real_idxs.is_empty() {
+                eprintln!("{path}: {name}: no index, no key update");
+            } else {
+                if hit {
+                    key_updates += 1;
+                    hits[i] += 1;
+                } else {
+                    eprintln!("{path}: {name}: every index column is an AutoNumber");
+                }
+            }
+        }
+    }
+    println!(
+        "system tables used per name: {:?}",
+        SYSTEM_TABLES.iter().zip(&used).collect::<Vec<_>>()
+    );
+    println!("{key_updates} tables with a key update refused");
+    println!("key updates that reached the guard, per name: {hits:?}");
+    if used.iter().sum::<usize>() > 0 {
+        for name in ["MSysObjects", "MSysACEs", "MSysRelationships"] {
+            let i = SYSTEM_TABLES.iter().position(|n| *n == name).unwrap();
+            assert!(
+                used[i] > 0 && hits[i] > 0,
+                "{name}: {} used, {} hits",
+                used[i],
+                hits[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn system_table_non_key_update_still_allowed() {
+    let Some(mut s) = corpus_session("V2010/testV2010.accdb") else {
+        return;
+    };
+    let t = Table::load(&mut s, "MSysAccessStorage").unwrap();
+    assert!(t.is_system);
+    let lv = t.def.columns.iter().find(|c| c.name == "Lv").unwrap();
+    assert!(t
+        .raw
+        .real_idxs
+        .iter()
+        .all(|i| i.cols.iter().all(|&(n, _)| n != lv.col_num)));
+    let id = s.rows("MSysAccessStorage").unwrap()[0].0;
+    update_one(
+        &mut s,
+        "MSysAccessStorage",
+        &[id],
+        "Lv",
+        Value::Binary(vec![7; 8]),
+    );
+    check_gate(&mut s);
+    let out = save(&mut s);
+    let mut again = WriteSession::from_bytes(out).unwrap();
+    assert_eq!(
+        again.rows("MSysAccessStorage").unwrap(),
+        s.rows("MSysAccessStorage").unwrap()
+    );
 }

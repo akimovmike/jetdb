@@ -84,6 +84,9 @@ pub(super) struct Table {
     pub name: String,
     /// The first page of the table definition, which owns its data pages.
     pub page: u32,
+    /// A system table: the SYSTEM catalog flag or a name starting with `MSys`
+    /// (ASCII case-insensitive; the flag alone misses many MSys tables).
+    pub is_system: bool,
     /// The catalog entry holds data macros (`LvExtra`).
     pub has_data_macros: bool,
     pub def: TableDef,
@@ -134,6 +137,7 @@ impl Table {
         Ok(Self {
             name: name.to_string(),
             page: entry.table_page,
+            is_system: entry.is_system() || name.to_ascii_lowercase().starts_with("msys"),
             has_data_macros: has_data_macros(entry),
             def,
             raw,
@@ -623,7 +627,16 @@ struct CheckedIndex<'a> {
 
 impl Table {
     /// Refuse unless the indexes of the table can be maintained.
+    ///
+    /// A system table is refused first: insert, delete and a key update all
+    /// pass here, and none of them is allowed on one until DDL support.
     pub(super) fn require_keyable(&self, s: &mut WriteSession) -> Result<(), WriteError> {
+        if self.is_system {
+            return refuse(
+                &self.name,
+                "it is a system table, which is not written until DDL support",
+            );
+        }
         s.keyable(&self.name, &self.def, &self.raw)
             .or_else(|why| refuse(&self.name, why))
     }
