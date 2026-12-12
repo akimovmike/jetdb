@@ -1,5 +1,6 @@
-// Port of the index-code table parsing of Jackcess's
-// `GeneralLegacyIndexCodes.java` and the table files it reads.
+// Port of the index-code table parsing and the text-key encoder of Jackcess's
+// `GeneralLegacyIndexCodes.java` (and `GeneralIndexCodes.java`) and the table
+// files they read; the encoder is in `encode.rs`.
 //
 // Copyright (c) 2008 Health Market Science, Inc. (GeneralLegacyIndexCodes.java)
 // Copyright (c) 2011 James Ahlborn (GeneralIndexCodes.java)
@@ -23,11 +24,14 @@
 //!
 //! Four tables are embedded unmodified: the first 256 chars and the rest of the
 //! BMP ("ext") for the legacy collation (General Legacy) and for the General
-//! collation. This module only parses them; the encoder comes later.
+//! collation. This module parses them; `encode` holds the text-key encoder built
+//! on them.
 
 #![cfg_attr(not(test), expect(dead_code))]
 
 use std::sync::OnceLock;
+
+mod encode;
 
 const GENLEG: &str = include_str!("index_codes_genleg.txt");
 const GEN: &str = include_str!("index_codes_gen.txt");
