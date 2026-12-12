@@ -1,7 +1,7 @@
 # Phase P3b: text index keys (General legacy + General sort orders)
 
 ---
-contract-version: 6.1
+contract-version: 6.2
 parent: docs/write-plan.md (phase P3b); previous phase: docs/write-plan-p3a.md (program DAG at its end)
 ---
 
@@ -229,6 +229,7 @@ P3a's glossary carries over (real/logical index, keyable, key-dirty, rebuild, sa
 
 **T1 (M): port the encoder.** Depends on T0.
 - File: `write/collate/mod.rs`, with an Apache-2.0 header. Port the upstream behavior where T0 found a divergence, unless the copy's version is the one the sweep later proves; keep the other variant behind a test-only switch so T4 can compare both against the sweep.
+- **Owns `Param` reporting (X9):** `encode_text` reports every census A parameter it uses through a `&mut dyn FnMut(Param, u32) -> Result<(), KeyError>` callback; T1 tests it with an accept-all callback. Mapping census row → `Param`: A1, A10, A12 → `Unit`; A2, A3 offset → `IOffset`; A3 length → `ExtraLen`; A3 P cases → `PCase`; A4 → `UPos`, `UCount`; A5 → `ZRun`; A6 → `Sections`; A9 → `EntryLen`, `Composite`; A7, A8, A11, A13 have no free parameter (fixed rules, covered by unit tests + sweep asc/desc).
 - Tests. Vectors are hand-derived from the Java; the oracle is T3/T4.
   - `collate_ext_table_skips_surrogate_block`: U+E000 maps to the right line, and U+D7FF to the line before it;
   - `collate_empty_and_trailing_spaces`;
@@ -255,7 +256,8 @@ P3a's glossary carries over (real/logical index, keyable, key-dirty, rebuild, sa
 - Done-check: `cargo test -p jetdb --features write -- tdef_raw_reads_sort collation_requires text_sort_order`.
 
 **T3 (M): text keys in fsck — the oracle.** Depends on T1 and T2.
-- Files: `keys.rs` (Text arm, `key_column`), `fsck/indexes.rs` (`key_plan`), the call-site swaps in `ibuild.rs`, `edit.rs` and `session.rs`, and `fsck_baseline.txt`. `keyable` **still refuses Text** through an explicit arm until T6.
+- Files: `keys.rs` (Text arm, `key_column`), `fsck/indexes.rs` (`key_plan`), the call-site swaps in `ibuild.rs`, `edit.rs` and `session.rs`, and `fsck_baseline.txt` (null/empty delta only, below). `keyable` **still refuses Text** through an explicit arm until T6.
+- **Owns the X9 limit check:** `keys::encode` passes `encode_text` a callback that checks each `Param` against the collation's limits; T3 ships the production **empty** limit set (every Text key `Err`) and the `#[cfg(test)]` everything-proven set. T4 only fills `proven.rs`.
 - Tests:
   - `text_keys_match_corpus`:
     - every index whose Text columns have a collation is key-compared, with 0 `IndexKeyMismatch` and 0 unkeyed rows (100% per (cohort, collation));
@@ -268,7 +270,7 @@ P3a's glossary carries over (real/logical index, keyable, key-dirty, rebuild, sa
   - `pk_real_index_unique_flag_census`: over the corpus, prints whether each primary-key real index carries flag 0x01 (census B8);
   - `long_keys_unkeyable_until_proven`: a synthetic 255-char General value (> 510 bytes) is `Err`, and every corpus entry over 510 bytes is reported unkeyable (Unchecked), never a mismatch; their count is printed (corpus rows over 510 bytes do not count against "0 unkeyed" — they are listed separately);
   - `text_key_coverage_census`: per collation, the distinct units per class (S/I/U/P/Z/X/surrogate) the corpus exercises, the max Z run, and the longest key. This output feeds T4.
-- `fsck_baseline` delta, listed per file in the report: 1033 Text Unchecked lines vanish, nothing else changes, 0 new Errors (X4). The reason text of every remaining and removed Unchecked line goes to a side log keyed by the baseline tuple (F18), attached to the report.
+- `fsck_baseline` at T3: with the empty production set, a Text index with ≥1 unkeyed row keeps its one `IndexKeyUnchecked` line at the index root (same tuple, `fsck/indexes.rs:509-539`). **Only** Text indexes whose every entry is null-keyed, or that hold nothing, become checked and lose their line. The builder lists each removed line with that reason; any other change stops the bead.
 - Until T4 commits `proven.rs`, production builds use an empty proven set (every Text key unkeyable), and only in-crate `#[cfg(test)]` code sees a test-only "everything proven" set. So T3's oracle tests above are **in-crate unit tests** (`write/fsck/tests_*.rs`), not `tests/` integration tests, which link the lib without `cfg(test)` (R4-1). The `fsck_baseline` delta and X4 check move to T4, after `proven.rs` lands; at T3 the baseline must stay byte-identical.
 - Done-check: `cargo test -p jetdb --features write -- text_keys text_key_coverage unkeyable fixed_length long_keys fsck`.
 
@@ -292,10 +294,12 @@ P3a's glossary carries over (real/logical index, keyable, key-dirty, rebuild, sa
 - `text_keys_match_sweep`: the corpus oracle over the p3b fixtures.
 - Classify every mismatch by failure surface and fix the port; decide each T0 hypothesis (F8) by its sweep rows.
 - **Admission (X9):** the `Param` check in `keys::encode` + `proven.rs` limits per census A row, regenerated from the matching corpus + sweep rows. Tests: `proven_set_regenerates_from_fixtures`; `every_encoder_parameter_has_a_limit`; `encoder_params_are_reported` (the source scan); `value_outside_limits_is_unkeyable` (one case per `Param`, e.g. a U past the max proven position → `Err("UPos 300, more than proven")`); `rebuild_refuses_value_outside_limits` (B4 path: refused at the call, never keyed).
-- **Proven set (always on):** generate `collate/proven.rs` (unit ranges per collation + max proven Z run) from the units and shapes that matched with 0 mismatches on the corpus plus the sweep. Units sampled out, refused by DAO, or mismatching, and Z runs longer than proven, → `Err("U+XXXX is not in the proven key set")` / `Err("N crazy characters, more than proven")`. Test `proven_set_regenerates_from_fixtures` (the committed file equals one regenerated from the fixtures), `unproven_unit_is_unchecked_not_error`.
+- **Proven set:** generate `collate/proven.rs` with one limit per `Param` (T1 mapping) per collation, from the corpus + sweep rows that matched with 0 mismatches. Units sampled out, refused by DAO, or mismatching are outside `Unit`. Tests `proven_set_regenerates_from_fixtures` (committed file equals one regenerated from the fixtures), `unproven_unit_is_unchecked_not_error`.
+- **Prefix detector (F6, R4-2):** test `no_key_is_a_proper_prefix_of_its_successor` over the sorted corpus + sweep keys per index. A hit stops T4 (VM fixture decides Access's order). The tuple order rests on Jackcess's order, not on observed Access behavior.
+- **Baseline + X4 (moved from T3, R4-1):** with `proven.rs` in place, the `fsck_baseline` delta: 1033 Text Unchecked lines vanish, nothing else changes, 0 new Errors. The reason text of every remaining and removed Unchecked line goes to a side log keyed by the baseline tuple (F18), attached to the report.
 - **Kill gate:** if T1 + T3 + T4 run past about 1 fleet-week (clock starts at T1) without 100% on the units the sweep covers: stop fixing, commit the proven set as it stands (mismatching units out), and record the rest as a follow-up.
 - **Truncation (X8, F21):** port `truncate_entry` + `KEY_DIGEST_TABLE`, test-only until proven. Compare it against every over-510 entry of the corpus and the sweep's 255-character rows (asc + desc). All match → `proven.rs` marks truncation proven for that collation and test `long_key_truncation_matches_access` holds; any mismatch → truncation stays unproven and over-long keys stay unkeyable.
-- Done-check: `cargo test -p jetdb --features write -- text_keys sweep unproven proven_set`.
+- Done-check: `cargo test -p jetdb --features write -- text_keys sweep unproven proven_set no_key_is_a_proper fsck`.
 
 **T6 (L): open writes on text-keyed tables.** Depends on T-0, T3, T4 and T5.
 - Files: `session.rs` (`keyable`), `edit.rs` (Semantics 6 and 8), tests.
@@ -359,12 +363,12 @@ T-1 ─┬─ T-0 (system guard) ───────────────�
      └─ T2 ─────────────┴─ T3 ───────────┴─ T4 ─────┴─ T6 ─ T7 ─ T8 (VM) ─ T9 (qa-gate)
 ```
 (T5 depends on T0 and T2.)
-- Serial executor, plus the VM lane. Order: T-1, T0, T2; start T5 on the VM; then T-0, T1, T3. T4 runs once T5 lands; then T6, T7, T8, T9. If T5 is late, the executor waits after T3; no bead invents a substitute fixture.
+- Serial executor, plus the VM lane. Order: T-1, **T-0** (closes the shipped gap first), T0, T2; start T5 on the VM; then T1, T3. T4 runs once T5 lands; then T6, T7, T8, T9. If T5 is late, the executor waits after T3; no bead invents a substitute fixture.
 - File ownership:
   - T-0 owns the system guard in `edit.rs` (load + refuse paths only);
   - T1 owns `collate/` (T4 adds `proven.rs`);
   - T2 owns `tdef_raw.rs`;
-  - T3 owns `keys.rs`, `fsck/indexes.rs` and the baseline, and makes only the call-site swaps elsewhere;
+  - T3 owns `keys.rs` (incl. the X9 limit check), `fsck/indexes.rs` and the T3 baseline delta, and makes only the call-site swaps elsewhere; T4 owns `proven.rs` and the full baseline delta;
   - T6 owns `session.rs` and `edit.rs` (`check_keys`, call-time encode).
 
 ## Obligation + failure matrix
@@ -513,7 +517,7 @@ T-1 ─┬─ T-0 (system guard) ───────────────�
 - verdict: NO-BLOCKERS (with disclosure)
 - gated-by: R5 fresh-eyes `claude-run --role review` Sonnet (no history), on contract-version 6. It found 1 P1, a dependency edge (R5-1), which was folded into v6.1 and not re-gated. Its other checks of the Java and repo claims passed.
 - path: R1 (Opus + 3 Sonnet lenses + probe) → R2 → R3 (cap) → user chose root-cause census → census fresh-eyes (blind Sonnet, independent root cause agrees) → R4 → R5
-- contract-version: 6.1
+- contract-version: 6.1 (approved by the user 2026-12-12); 6.2 = post-approval consistency fixes from an advisor pass (bead ownership of X9, the T3 baseline delta verified at `fsck/indexes.rs:509-539`, T4 prefix detector, T-0 first), not re-gated
 - date: 2026-12-12
 - comprehension-probe: R1, 4 gaps fixed (glossary)
 - open P2 backlog: none recorded beyond R1 P2s folded
