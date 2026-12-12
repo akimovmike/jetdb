@@ -4,11 +4,15 @@
 
 use std::path::Path;
 
+use super::super::keys::{Collation, Raw};
 use super::super::pages::{parse_data_page, Pages};
+use super::super::rows::key_columns;
 use super::super::{tdef_raw, FindingKind};
 use super::WriteSession;
 use crate::catalog::{find_table, read_catalog};
-use crate::format::JetVersion;
+use crate::data::{read_table_rows, Value};
+use crate::format::{ColumnType, JetVersion};
+use crate::table::read_table_def;
 
 /// `(file, version)` of each fixture.
 pub(super) const FIXTURES: [(&str, JetVersion); 2] = [
@@ -188,5 +192,289 @@ fn p3_fixtures_open_and_select() {
                 .unwrap(),
         );
         assert_eq!((random.num_rows, counter), (5, 5), "{name} k_random");
+    }
+}
+
+/// What `Collation::of(sort)` must give for every Text column of a p3b file.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
+enum WantColl {
+    /// Not known until the probe has run: the test prints what it finds.
+    Todo,
+    Is(Collation),
+}
+
+/// The sweep tables (`t_sweep`, `t_sweep2`) of a p3b file.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
+enum WantSweep {
+    /// Not known until the VM run: present or not, the test prints the counts.
+    Todo,
+    /// The file has no sweep tables.
+    Absent,
+    /// Rows Access accepted: the rows file's lines minus the `REFUSED` lines.
+    Rows { t_sweep: usize, t_sweep2: usize },
+}
+
+/// What a unique Text index did with the second value of a probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // variants are used once the VM run fills P3B_FIXTURES
+enum Probe {
+    Todo,
+    Accepted,
+    Refused,
+}
+
+/// The probes `make-p3b-fixtures.ps1` runs, in the order of `P3bFixture::probes`.
+const P3B_PROBE_CASES: [&str; 4] = [
+    "case_twin",           // "abc" then "ABC"
+    "trailing_space",      // "abc" then "abc  "
+    "case_pair_0186_0254", // U+0186 then U+0254 (upper/lower with different codes, F5)
+    "empty_vs_space",      // "" then " "
+];
+
+/// One p3b fixture, built by `scripts/vm/make-p3b-fixtures.ps1`.
+struct P3bFixture {
+    name: &'static str,
+    version: JetVersion,
+    coll: WantColl,
+    sweep: WantSweep,
+    probes: [Probe; 4],
+}
+
+/// Rows of `t_text`: the script's `-TextRows` default (3000) plus the empty string.
+const P3B_TEXT_ROWS: usize = 3001;
+
+const TODO_PROBES: [Probe; 4] = [Probe::Todo; 4];
+
+// FILLED AFTER VM RUN: the orchestrator replaces every `Todo` with what the probe
+// run printed (`SORT`/`PROBE`/`COUNT` lines of make-p3b-fixtures.ps1 and the
+// `RawColumn.sort` this test prints), and removes files the run did not build.
+// The `-gen` files exist only when one cohort needed a separate General database.
+const P3B_FIXTURES: [P3bFixture; 6] = [
+    P3bFixture {
+        name: "p3b-jet4.mdb",
+        version: JetVersion::Jet4,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+    P3bFixture {
+        name: "p3b-ace12.accdb",
+        version: JetVersion::Ace12,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+    P3bFixture {
+        name: "p3b-ace14.accdb",
+        version: JetVersion::Ace14,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+    P3bFixture {
+        name: "p3b-jet4-gen.mdb",
+        version: JetVersion::Jet4,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+    P3bFixture {
+        name: "p3b-ace12-gen.accdb",
+        version: JetVersion::Ace12,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+    P3bFixture {
+        name: "p3b-ace14-gen.accdb",
+        version: JetVersion::Ace14,
+        coll: WantColl::Todo,
+        sweep: WantSweep::Todo,
+        probes: TODO_PROBES,
+    },
+];
+
+/// The live rows of `table`: the raw variable bytes of its `columns`
+/// (`None` = null), as `key_columns` reads them.
+fn raw_var_values(
+    s: &mut WriteSession,
+    table: &str,
+    columns: &[&str],
+) -> Vec<Vec<Option<Vec<u8>>>> {
+    let (tdef, _) = raw(s, table);
+    let catalog = read_catalog(&mut s.reader).unwrap();
+    let def = read_table_def(
+        &mut s.reader,
+        table,
+        find_table(&catalog, table).unwrap().table_page,
+    )
+    .unwrap();
+    let cols: Vec<_> = columns
+        .iter()
+        .map(|n| def.columns.iter().find(|c| c.name == *n).unwrap())
+        .collect();
+    let has_var = def.columns.iter().any(|c| !c.is_fixed);
+    let mut out = Vec::new();
+    for n in 0..s.reader.page_count() {
+        let page = s.reader.read_page_copy(n).unwrap();
+        if page[0] != 0x01 || u32::from_le_bytes(page[4..8].try_into().unwrap()) != tdef {
+            continue;
+        }
+        let parsed = parse_data_page(&page);
+        for slot in parsed.slots.iter().filter(|x| x.flags == 0 && x.ok) {
+            let row = &page[slot.start..slot.end];
+            let vals = key_columns(row, has_var, &cols)
+                .unwrap_or_else(|d| panic!("{table}: {}", d.detail));
+            out.push(
+                vals.iter()
+                    .map(|v| match v {
+                        Raw::Bytes(b) => Some(b.to_vec()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
+/// Jet4 and ACE store a compressed Text value as `FF FE` + one byte per char.
+fn is_compressed(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE])
+}
+
+#[test]
+fn p3b_fixtures_open_and_select() {
+    for fx in &P3B_FIXTURES {
+        let name = fx.name;
+        let Some(bytes) = fixture(name) else { continue };
+        let mut s = WriteSession::from_bytes(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(s.reader.header().version, fx.version, "{name}");
+        let catalog = read_catalog(&mut s.reader).unwrap();
+
+        // Which tables the file must have, and their row counts when known.
+        let mut tables: Vec<(&str, Option<usize>)> = vec![("t_text", Some(P3B_TEXT_ROWS))];
+        for t in ["t_sweep", "t_sweep2"] {
+            let present = find_table(&catalog, t).is_ok();
+            match fx.sweep {
+                WantSweep::Absent => assert!(!present, "{name}: has {t}"),
+                WantSweep::Todo => {
+                    if present {
+                        tables.push((t, None));
+                    }
+                }
+                WantSweep::Rows { t_sweep, t_sweep2 } => {
+                    assert!(present, "{name}: no {t}");
+                    tables.push((t, Some(if t == "t_sweep" { t_sweep } else { t_sweep2 })));
+                }
+            }
+        }
+
+        for (table, rows) in &tables {
+            let table = *table;
+            let entry =
+                find_table(&catalog, table).unwrap_or_else(|e| panic!("{name} {table}: {e}"));
+            // Text keys are not checked yet (T3/T4): that is the only finding.
+            let found: Vec<_> = s
+                .source_report
+                .findings
+                .iter()
+                .filter(|f| f.object.as_deref() == Some(table))
+                .collect();
+            for f in &found {
+                assert_eq!(
+                    f.kind,
+                    FindingKind::IndexKeyUnchecked,
+                    "{name} {table}: {f:?}"
+                );
+            }
+
+            let (_, r) = raw(&mut s, table);
+            match rows {
+                Some(n) => assert_eq!(r.num_rows as usize, *n, "{name} {table} rows"),
+                None => eprintln!(
+                    "{name} {table}: {} rows (count not recorded yet)",
+                    r.num_rows
+                ),
+            }
+
+            // Every Text column carries the sort order the file is meant to have.
+            let def = read_table_def(&mut s.reader, table, entry.table_page).unwrap();
+            for col in def
+                .columns
+                .iter()
+                .filter(|c| c.col_type == ColumnType::Text)
+            {
+                let sort = r
+                    .columns
+                    .iter()
+                    .find(|c| c.col_num == col.col_num)
+                    .unwrap()
+                    .sort;
+                match fx.coll {
+                    WantColl::Todo => eprintln!(
+                        "{name} {table}.{}: sort {sort:02x?} = {:?}",
+                        col.name,
+                        Collation::of(sort)
+                    ),
+                    WantColl::Is(want) => assert_eq!(
+                        Collation::of(sort),
+                        Some(want),
+                        "{name} {table}.{}: sort {sort:02x?}",
+                        col.name
+                    ),
+                }
+            }
+        }
+
+        // A12: `su` is the uncompressed twin of `s`; Access compressed at least one `s`.
+        let raw_rows = raw_var_values(&mut s, "t_text", &["s", "su"]);
+        assert_eq!(raw_rows.len(), P3B_TEXT_ROWS, "{name}: live t_text rows");
+        let (mut compressed_s, mut compressed_su) = (0, 0);
+        for row in &raw_rows {
+            compressed_s += usize::from(row[0].as_deref().is_some_and(is_compressed));
+            compressed_su += usize::from(row[1].as_deref().is_some_and(is_compressed));
+        }
+        assert!(compressed_s > 0, "{name}: no compressed t_text.s value");
+        assert_eq!(
+            compressed_su, 0,
+            "{name}: t_text.su holds a compressed value"
+        );
+
+        // su = s for every row, and no two PK values are equal after folding
+        // ASCII case and dropping trailing spaces, when the probe said Access
+        // refuses such a pair (case_twin, trailing_space).
+        let catalog = read_catalog(&mut s.reader).unwrap();
+        let tdef = find_table(&catalog, "t_text").unwrap();
+        let def = read_table_def(&mut s.reader, "t_text", tdef.table_page).unwrap();
+        let pos = |n: &str| def.columns.iter().position(|c| c.name == n).unwrap();
+        let (i_s, i_su) = (pos("s"), pos("su"));
+        let data = read_table_rows(&mut s.reader, &def).unwrap();
+        assert_eq!(data.skipped_rows, 0, "{name}");
+        let mut seen = std::collections::BTreeSet::new();
+        let mut folded_twins = 0;
+        for row in &data.rows {
+            let (Value::Text(a), Value::Text(b)) = (&row[i_s], &row[i_su]) else {
+                panic!("{name}: t_text row without s/su text: {row:?}");
+            };
+            assert_eq!(a, b, "{name}: su differs from s");
+            if !seen.insert(a.trim_end_matches(' ').to_ascii_lowercase()) {
+                folded_twins += 1;
+            }
+        }
+        if fx.probes[0] == Probe::Refused || fx.probes[1] == Probe::Refused {
+            assert_eq!(
+                folded_twins, 0,
+                "{name}: PK values Access should have refused"
+            );
+        }
+
+        for (case, got) in P3B_PROBE_CASES.iter().zip(fx.probes) {
+            if got == Probe::Todo {
+                eprintln!("{name}: probe {case} not recorded yet");
+            }
+        }
     }
 }
