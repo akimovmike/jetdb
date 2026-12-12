@@ -43,7 +43,6 @@ pub(crate) struct KeyError(pub String);
 /// The census-A parameters the encoder reports (docs/write-plan-p3b.md, X9).
 /// `EntryLen` and `Composite` are reported by the caller, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) enum Param {
     /// A1/A10/A12: every UTF-16 unit looked up (the value is the unit).
     Unit,
@@ -109,7 +108,6 @@ const HIGH_SURROGATE_EXTRA_BYTE: u8 = 0x3E;
 /// A General surrogate handler (type SURROGATE in the Java) has inline bytes,
 /// one extra byte and nothing else, which the encoder treats exactly like an
 /// `I` handler, so it is returned as `Code::Intl`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn handler_for(coll: Collation, unit: u16) -> Result<Cow<'static, Code>, KeyError> {
     let (first, ext) = match coll {
         Collation::GenLegacy => (Table::LegacyFirst, Table::LegacyExt),
@@ -246,7 +244,6 @@ fn trim_trailing(bytes: &mut Vec<u8>, min: u8, max: u8) {
 ///
 /// Every census-A parameter used is passed to `report` as it is used; an
 /// `Err` from `report` aborts, with `out` restored to its length at entry.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn encode_text(
     units: &[u16],
     coll: Collation,
@@ -567,7 +564,6 @@ fn write_crazy_codes(
 /// is an `Err`. Segments end at every `0x00` byte, as in Jackcess's
 /// `decodeTextValue`, so an uncompressed pair `xx 00` is an odd segment: an
 /// `Err`, not a guess.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn units_from_raw(raw: &[u8], enc: TextEncoding) -> Result<Vec<u16>, KeyError> {
     if enc.is_jet3() {
         return Err(KeyError("Jet3 text has no key".to_string()));

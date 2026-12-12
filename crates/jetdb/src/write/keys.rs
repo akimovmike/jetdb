@@ -2,12 +2,23 @@
 //! row stores (never from a decoded `Value`, so the checker and the later
 //! writer agree on every byte). Format: docs/write-format-notes.md, "Index
 //! key encoding — non-text".
+//!
+//! Text keys (General legacy and General collations only) are encoded by
+//! `collate::encode_text` from the UTF-16 units of the stored value. Every
+//! text byte passes through [`encode`], which checks each census-A parameter
+//! the text encoder reports against `collate::proven` (X9) and refuses a
+//! composite entry over 510 bytes (X8); a value that fails is an `Err`, never
+//! a guessed key. Every [`KeyColumn`] is built by [`key_column`] (X5).
+//! Binary, decimal, memo and extended date-time keys are not encoded here, and
+//! the checker reports them as unchecked.
 
+use super::collate::{self, proven, KeyError, Param};
+use super::tdef_raw::{RawColumn, RawTdef};
+use crate::encoding::TextEncoding;
 use crate::format::ColumnType;
+use crate::table::ColumnDef;
 
-/// The column types whose keys are encoded here. Text, binary, decimal and
-/// extended date-time keys are not, and the checker reports them as
-/// unchecked.
+/// The column types whose keys are encoded here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyType {
     Byte,
@@ -20,9 +31,18 @@ pub(super) enum KeyType {
     Timestamp,
     Boolean,
     Guid,
+    /// Text of a column with a collation (E3): variable-length, keyed from
+    /// the UTF-16 units of the stored value decoded with `enc`.
+    Text {
+        coll: Collation,
+        enc: TextEncoding,
+    },
 }
 
 impl KeyType {
+    /// The key type of a column type that has a sort-order-free key. Text has
+    /// no key type of its own: its sort order is a property of the column
+    /// (see [`key_column`]).
     pub fn of(ty: &ColumnType) -> Option<Self> {
         Some(match ty {
             ColumnType::Byte => Self::Byte,
@@ -39,10 +59,11 @@ impl KeyType {
         })
     }
 
-    /// Bytes of the value in a row; a boolean lives in the null mask.
+    /// Bytes of the value in a row; a boolean lives in the null mask. Text is
+    /// variable-length and has no fixed size (0, never checked).
     pub fn size(self) -> usize {
         match self {
-            Self::Boolean => 0,
+            Self::Boolean | Self::Text { .. } => 0,
             Self::Byte => 1,
             Self::Int => 2,
             Self::Long | Self::Float => 4,
@@ -55,7 +76,6 @@ impl KeyType {
 /// The collation a Text column's own sort order names (X2): LCID 1033, variant
 /// byte 0, version 0 or 1. Nothing else has a collation here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) enum Collation {
     /// 1033, variant 0, version 0.
     GenLegacy,
@@ -68,7 +88,6 @@ impl Collation {
     /// match only: a stored value of 0 (which Jackcess replaces by the
     /// format default), another LCID, a variant other than 0 or another
     /// version is `None`, with no fallback.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn of(sort: [u8; 4]) -> Option<Self> {
         match sort {
             [0x09, 0x04, 0, 0] => Some(Self::GenLegacy),
@@ -83,6 +102,53 @@ impl Collation {
 pub(super) struct KeyColumn {
     pub ty: KeyType,
     pub ascending: bool,
+}
+
+/// The key column of an index column, from the column definition and the
+/// raw descriptor (X5: the one place a `KeyColumn` is built). `Err` is the
+/// reason the keys of this column are not encoded.
+pub(super) fn key_column(
+    col: &ColumnDef,
+    raw: &RawColumn,
+    enc: TextEncoding,
+    order: u8,
+) -> Result<KeyColumn, String> {
+    if col.is_calculated {
+        return Err("calculated column".to_string());
+    }
+    let ty = match col.col_type {
+        ColumnType::Memo => return Err("Memo column".to_string()),
+        ColumnType::Text => {
+            // Jet3 stores a 2-byte sort order and a code page, not units.
+            if enc.is_jet3() {
+                return Err("Text column of a Jet3 file".to_string());
+            }
+            match Collation::of(raw.sort) {
+                Some(coll) => KeyType::Text { coll, enc },
+                None => {
+                    return Err(format!(
+                        "Text column, sort order {}/{}/v{}",
+                        u16::from_le_bytes([raw.sort[0], raw.sort[1]]),
+                        raw.sort[2],
+                        raw.sort[3]
+                    ))
+                }
+            }
+        }
+        ref other => KeyType::of(other).ok_or_else(|| format!("{other:?} column"))?,
+    };
+    Ok(KeyColumn {
+        ty,
+        ascending: order & 1 != 0,
+    })
+}
+
+/// The raw descriptor of column `col_num`, or the reason there is none.
+pub(super) fn raw_column(raw: &RawTdef, col_num: u16) -> Result<&RawColumn, String> {
+    raw.columns
+        .iter()
+        .find(|c| c.col_num == col_num)
+        .ok_or_else(|| format!("column {col_num} has no raw descriptor"))
 }
 
 /// The raw content of one column of a row.
@@ -106,6 +172,30 @@ const ASC_FALSE: u8 = 0xFF;
 const GUID_MORE: u8 = 0x09;
 const GUID_LAST: u8 = 0x08;
 
+/// Whether a surrogate unit of `units` has no partner: a high one not followed
+/// by a low one, or a low one not preceded by a high one.
+fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        match units[i] {
+            0xD800..=0xDBFF => {
+                if !matches!(units.get(i + 1), Some(0xDC00..=0xDFFF)) {
+                    return true;
+                }
+                i += 1;
+            }
+            0xDC00..=0xDFFF => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Longest composite entry that is keyed (`IndexData.MAX_KEY_LENGTH`); a
+/// longer one is cut by Access with a digest, which is not proven (X8).
+const MAX_KEY_LENGTH: usize = 510;
+
 /// Append the key of one column to `out`.
 fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), String> {
     let (not_null, null) = if col.ascending {
@@ -119,6 +209,21 @@ fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), Stri
             return Ok(());
         }
         (Raw::Boolean(v), KeyType::Boolean) => vec![if v { ASC_TRUE } else { ASC_FALSE }],
+        (Raw::Bytes(b), KeyType::Text { coll, enc }) => {
+            // Variable length: no size check. Strict decode; an odd length
+            // or a dangling byte is an unkeyable value (X3).
+            let units =
+                collate::units_from_raw(b, enc).map_err(|e| format!("Text column: {}", e.0))?;
+            // The decode above keeps a lone surrogate as the stored unit;
+            // what Access keys it as is not known, so it is unkeyable.
+            if has_unpaired_surrogate(&units) {
+                return Err("Text column: text holds an unpaired surrogate".to_string());
+            }
+            out.push(not_null);
+            let mut report = |p: Param, v: u32| proven::admit(coll, p, v);
+            return collate::encode_text(&units, coll, col.ascending, &mut report, out)
+                .map_err(|e: KeyError| format!("Text column: {}", e.0));
+        }
         (Raw::Bytes(b), ty) if ty != KeyType::Boolean => {
             if b.len() != ty.size() {
                 return Err(format!(
@@ -189,8 +294,28 @@ pub(super) fn encode(cols: &[KeyColumn], values: &[Raw]) -> Result<Vec<u8>, Stri
     for (&col, &raw) in cols.iter().zip(values) {
         encode_column(&mut out, col, raw)?;
     }
+    // The whole-entry parameters (A9, A13), once per key and collation, when a
+    // Text column holds a value (a null is a flag only and needs no proof).
+    let mut seen: Vec<Collation> = Vec::new();
+    for (col, raw) in cols.iter().zip(values) {
+        if let (KeyType::Text { coll, .. }, false) = (col.ty, matches!(raw, Raw::Null)) {
+            if seen.contains(&coll) {
+                continue;
+            }
+            seen.push(coll);
+            if out.len() > MAX_KEY_LENGTH {
+                return Err("key longer than 510 bytes, truncation not proven".to_string());
+            }
+            proven::admit(coll, Param::EntryLen, out.len() as u32).map_err(|e| e.0)?;
+            proven::admit(coll, Param::Composite, cols.len() as u32).map_err(|e| e.0)?;
+        }
+    }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "tests_text_keys.rs"]
+mod tests_text_keys;
 
 #[cfg(test)]
 mod tests {

@@ -32,6 +32,11 @@
 use std::sync::OnceLock;
 
 mod encode;
+pub(super) mod proven;
+
+#[cfg(test)]
+pub(super) use encode::handler_for;
+pub(super) use encode::{encode_text, units_from_raw, KeyError, Param};
 
 const GENLEG: &str = include_str!("index_codes_genleg.txt");
 const GEN: &str = include_str!("index_codes_gen.txt");

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::edit::{self, RowId};
 use super::fsck::{fsck, gate, index_digests, FsckReport};
 use super::ibuild::{build_tree, index_entries, pages_needed};
-use super::keys::KeyType;
+use super::keys::{self, KeyType};
 use super::pages::{empty_data_page, parse_data_page, Pages, TYPE_DATA};
 use super::tdef_raw::{RawRealIdx, RawTdef};
 use super::{btree, caps, tdef_raw, umap, WriteError};
@@ -575,6 +575,7 @@ impl WriteSession {
                         label: &label,
                         tdef,
                         def: &def,
+                        raw: &raw,
                         owned: &owned,
                     },
                     &raw.real_idxs[i],
@@ -644,7 +645,7 @@ impl WriteSession {
             if idx.cols.is_empty() {
                 return Err(format!("index {label} has no key column"));
             }
-            for &(n, _) in &idx.cols {
+            for &(n, order) in &idx.cols {
                 let Some(c) = def.columns.iter().find(|c| c.col_num == n) else {
                     return Err(format!(
                         "index {label} uses column {n}, which does not exist"
@@ -657,11 +658,31 @@ impl WriteSession {
                         c.name
                     ));
                 }
-                if KeyType::of(&c.col_type).is_none_or(|k| k == KeyType::BigInt) {
-                    return Err(format!(
-                        "index {label} column {} is a {:?} column, whose keys are not built yet",
-                        c.name, c.col_type
-                    ));
+                let k = keys::raw_column(raw, n)
+                    .and_then(|r| keys::key_column(c, r, def.text_encoding, order))
+                    .map_err(|why| {
+                        format!(
+                            "index {label} column {} is a {:?} column, whose keys are not built \
+                             yet ({why})",
+                            c.name, c.col_type
+                        )
+                    })?;
+                match k.ty {
+                    KeyType::BigInt => {
+                        return Err(format!(
+                            "index {label} column {} is a {:?} column, whose keys are not built \
+                             yet",
+                            c.name, c.col_type
+                        ))
+                    }
+                    KeyType::Text { .. } => {
+                        return Err(format!(
+                            "index {label} column {} is a Text column, whose keys are not \
+                             written yet",
+                            c.name
+                        ))
+                    }
+                    _ => {}
                 }
             }
         }
@@ -747,8 +768,14 @@ impl WriteSession {
                 "its tree has a page its usage map does not have".into(),
             ));
         }
-        let entries = index_entries(&mut Pages::new(&mut self.reader), t.owned, t.def, idx)
-            .map_err(&refuse)?;
+        let entries = index_entries(
+            &mut Pages::new(&mut self.reader),
+            t.owned,
+            t.def,
+            t.raw,
+            idx,
+        )
+        .map_err(&refuse)?;
         let needed = pages_needed(&entries);
         if needed == 0 {
             return Err(refuse("its entries cannot be packed into pages".into()));
@@ -1042,6 +1069,7 @@ struct Rebuild<'a> {
     /// The first page of the table definition, the owner of its index pages.
     tdef: u32,
     def: &'a TableDef,
+    raw: &'a RawTdef,
     /// The data pages of the table.
     owned: &'a BTreeSet<u32>,
 }

@@ -35,7 +35,6 @@ pub(super) struct RawColumn {
     /// variant (byte 2), version (byte 3). Meaningful only for Text and Memo
     /// columns; for other types these bytes mean something else (precision,
     /// scale, flags) and must not be read as a sort order.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub sort: [u8; 4],
 }
 

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::{Checker, Finding, FindingKind, IndexScope, Severity, TableInfo};
 use crate::table::{ColumnDef, TableDef};
 use crate::write::btree::{self, TYPE_LEAF, TYPE_NODE};
-use crate::write::keys::{self, KeyColumn, KeyType, Raw};
+use crate::write::keys::{self, KeyColumn, Raw};
 use crate::write::pages::Pages;
 use crate::write::pages::{FLAG_STUB, FLAG_TARGET};
 use crate::write::rows;
@@ -18,8 +18,6 @@ use crate::write::tdef_raw::{RawRealIdx, RawTdef};
 
 const FLAG_UNIQUE: u8 = 0x01;
 const FLAG_IGNORE_NULLS: u8 = 0x02;
-/// Order byte of an index column: set for ascending.
-const ORDER_ASCENDING: u8 = 0x01;
 /// Access allows 32 indexes per table; a table claiming more is not walked
 /// past this many, which bounds the work a hostile file can ask for.
 const MAX_INDEXES: usize = 64;
@@ -610,21 +608,15 @@ impl Checker<'_> {
                         reason = Some(format!("column {col_num} is missing"));
                         break;
                     };
-                    let usable = KeyType::of(&col.col_type).filter(|_| !col.is_calculated);
-                    match usable {
-                        Some(ty) => cols.push((
-                            col,
-                            KeyColumn {
-                                ty,
-                                ascending: order & ORDER_ASCENDING != 0,
-                            },
-                        )),
-                        None => {
-                            reason = Some(if col.is_calculated {
-                                "calculated column".to_string()
-                            } else {
-                                format!("{:?} column", col.col_type)
-                            });
+                    let built = match &t.raw {
+                        Some(raw) => keys::raw_column(raw, col_num)
+                            .and_then(|r| keys::key_column(col, r, def.text_encoding, order)),
+                        None => Err("the raw table definition is unreadable".to_string()),
+                    };
+                    match built {
+                        Ok(k) => cols.push((col, k)),
+                        Err(why) => {
+                            reason = Some(why);
                             break;
                         }
                     }

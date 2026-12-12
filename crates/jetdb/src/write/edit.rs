@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::encode::encode;
 use super::fsck::Finding;
-use super::keys::{self, KeyColumn, KeyType, Raw};
+use super::keys::{self, KeyColumn, Raw};
 use super::lval::{self, INLINE_MAX};
 use super::pages::{
     add_row, empty_data_page, overwrite_row, parse_data_page, set_flags, Pages, FLAG_DELETED,
@@ -660,17 +660,23 @@ impl Table {
             let mut kcols = Vec::new();
             for &(n, order) in &idx.cols {
                 let col = self.def.columns.iter().find(|c| c.col_num == n);
-                let Some((col, ty)) = col.and_then(|c| Some((c, KeyType::of(&c.col_type)?))) else {
-                    return refuse(
-                        &self.name,
-                        format!("index {label} column {n} has no key encoding"),
-                    );
+                let built = col
+                    .ok_or_else(|| "the column does not exist".to_string())
+                    .and_then(|c| {
+                        let r = keys::raw_column(&self.raw, n)?;
+                        Ok((c, keys::key_column(c, r, self.def.text_encoding, order)?))
+                    });
+                let (col, k) = match built {
+                    Ok(b) => b,
+                    Err(why) => {
+                        return refuse(
+                            &self.name,
+                            format!("index {label} column {n} has no key encoding ({why})"),
+                        )
+                    }
                 };
                 cols.push(col);
-                kcols.push(KeyColumn {
-                    ty,
-                    ascending: order & 1 != 0,
-                });
+                kcols.push(k);
             }
             out.push(CheckedIndex {
                 label,

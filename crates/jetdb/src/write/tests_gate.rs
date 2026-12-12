@@ -136,8 +136,20 @@ fn assert_refused_with_inherited(
     inherited: &Finding,
 ) {
     let refused = gate(out, &fx.src, touched, &BTreeSet::new()).expect_err("the gate must refuse");
+    // The detail names the first value that could not be keyed, which the
+    // edit may change; the finding is the same index's.
+    let same = |f: &Finding| {
+        (f.severity, f.kind, &f.object, f.page, f.index)
+            == (
+                inherited.severity,
+                inherited.kind,
+                &inherited.object,
+                inherited.page,
+                inherited.index,
+            )
+    };
     assert!(
-        refused.contains(inherited),
+        refused.iter().any(same),
         "the refused list lacks the inherited finding {inherited:?}: {refused:#?}"
     );
 }

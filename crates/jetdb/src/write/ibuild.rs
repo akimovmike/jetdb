@@ -9,10 +9,10 @@
 use std::collections::BTreeSet;
 
 use super::btree::{TYPE_LEAF, TYPE_NODE};
-use super::keys::{self, KeyColumn, KeyType};
+use super::keys::{self, KeyColumn};
 use super::pages::{Pages, FLAG_STUB, FLAG_TARGET, PAGE_SIZE};
 use super::rows;
-use super::tdef_raw::RawRealIdx;
+use super::tdef_raw::{RawRealIdx, RawTdef};
 use crate::format::ColumnType;
 use crate::table::{ColumnDef, TableDef};
 
@@ -37,8 +37,6 @@ pub(super) struct IdxEntry {
 
 /// The real-index flag: a row whose key columns are all null has no entry.
 const FLAG_IGNORE_NULLS: u8 = 0x02;
-/// Order byte of an index column: set for ascending.
-const ORDER_ASCENDING: u8 = 0x01;
 
 /// The entries an index must hold, from the live rows of the table whose
 /// data pages are `owned`, sorted by `(key, ptr)`.
@@ -59,6 +57,7 @@ pub(super) fn index_entries(
     pc: &mut Pages,
     owned: &BTreeSet<u32>,
     def: &TableDef,
+    raw: &RawTdef,
     idx: &RawRealIdx,
 ) -> Result<Vec<IdxEntry>, String> {
     let mut cols: Vec<&ColumnDef> = Vec::with_capacity(idx.cols.len());
@@ -69,16 +68,11 @@ pub(super) fn index_entries(
             .iter()
             .find(|c| c.col_num == num)
             .ok_or_else(|| format!("index column {num} is not in the table"))?;
-        if col.is_calculated {
-            return Err(format!("index column {} is calculated", col.name));
-        }
-        let ty = KeyType::of(&col.col_type)
-            .ok_or_else(|| format!("{:?} column {} has no key encoding", col.col_type, col.name))?;
+        let k = keys::raw_column(raw, num)
+            .and_then(|r| keys::key_column(col, r, def.text_encoding, order))
+            .map_err(|why| format!("column {} has no key encoding ({why})", col.name))?;
         cols.push(col);
-        kcols.push(KeyColumn {
-            ty,
-            ascending: order & ORDER_ASCENDING != 0,
-        });
+        kcols.push(k);
     }
     if cols.is_empty() {
         return Err("an index with no columns".to_string());

@@ -10,7 +10,7 @@ use super::ibuild::{build_tree, index_entries, pages_needed, IdxEntry};
 use super::keys::{self, KeyColumn, KeyType};
 use super::pages::Pages;
 use super::rows::{self, tests_rows::for_each_table};
-use super::tdef_raw::{self, RawRealIdx};
+use super::tdef_raw::{self, RawRealIdx, RawTdef};
 use super::tests::{
     assert_clean, assert_kinds, data_pages, load, put_u16, put_u32, reader, row_range, run,
     run_all, tdef_page, u16_at, u32_at, E, PS,
@@ -1057,7 +1057,9 @@ fn live_rows_without_entries_leave_the_keys_unchecked() {
     let rep = run_all(&b);
     assert!(unchecked_no_key_compared(&rep), "{:#?}", rep.findings);
     assert!(has(&rep, E, FindingKind::IndexCardinality));
-    assert_eq!(rep.stats.indexes_verified_empty, 0, "{:?}", rep.stats);
+    // The file's own empty Text indexes are verified-empty; the emptied one is not.
+    let base = run_all(&load(COMP)).stats.indexes_verified_empty;
+    assert_eq!(rep.stats.indexes_verified_empty, base, "{:?}", rep.stats);
 }
 
 #[test]
@@ -1671,12 +1673,11 @@ fn guid_keys_match_corpus() {
             let keyed: Option<Vec<KeyColumn>> = cols
                 .iter()
                 .map(|(c, o)| {
-                    KeyType::of(&c.col_type)
-                        .filter(|_| !c.is_calculated)
-                        .map(|ty| KeyColumn {
-                            ty,
-                            ascending: o & 1 != 0,
-                        })
+                    keys::raw_column(&t.raw, c.col_num)
+                        .and_then(|r| keys::key_column(c, r, t.def.text_encoding, *o))
+                        .ok()
+                        // Text keys have their own oracle (tests_text_keys).
+                        .filter(|k| !matches!(k.ty, KeyType::Text { .. }))
                 })
                 .collect();
             match keyed {
@@ -2672,12 +2673,17 @@ fn ignore_nulls_all_null_entry_is_error() {
 // ---- B4: entries from rows ----
 
 /// Whether every column of `idx` is one the writer encodes keys for.
-fn key_encodable(def: &crate::table::TableDef, idx: &RawRealIdx) -> bool {
-    idx.cols.iter().all(|&(n, _)| {
+fn key_encodable(def: &crate::table::TableDef, raw: &RawTdef, idx: &RawRealIdx) -> bool {
+    idx.cols.iter().all(|&(n, o)| {
         def.columns
             .iter()
             .find(|c| c.col_num == n)
-            .is_some_and(|c| KeyType::of(&c.col_type).is_some() && !c.is_calculated)
+            .is_some_and(|c| {
+                keys::raw_column(raw, n)
+                    .and_then(|r| keys::key_column(c, r, def.text_encoding, o))
+                    // Text keys are refused until the proven set exists.
+                    .is_ok_and(|k| !matches!(k.ty, KeyType::Text { .. }))
+            })
     })
 }
 
@@ -2718,7 +2724,7 @@ fn entries_from_rows_equal_access_entries() {
             if !matches!(pc.page_type(idx.root), Ok(3 | 4)) || visited.contains(&idx.root) {
                 continue;
             }
-            if !key_encodable(&t.def, idx) {
+            if !key_encodable(&t.def, &t.raw, idx) {
                 count.unkeyed += 1;
                 continue;
             }
@@ -2731,7 +2737,7 @@ fn entries_from_rows_equal_access_entries() {
                 .into_iter()
                 .map(|e| (e.key, e.ptr))
                 .collect();
-            let got = match index_entries(&mut pc, &owned, &t.def, idx) {
+            let got = match index_entries(&mut pc, &owned, &t.def, &t.raw, idx) {
                 Ok(g) => g,
                 Err(e) => {
                     failures.push(format!("{} {} root {}: {e}", t.file, t.def.name, idx.root));
@@ -2839,7 +2845,7 @@ fn entries_point_at_header_slot_of_moved_row() {
         let idx = t.raw.real_idxs[0].clone();
         let before = {
             let mut pc = Pages::new(&mut s.reader);
-            index_entries(&mut pc, &owned, &t.def, &idx).expect("entries")
+            index_entries(&mut pc, &owned, &t.def, &t.raw, &idx).expect("entries")
         };
         // A row of the fullest page grows (a 510-byte name does not fit the
         // page), so it moves behind a stub.
@@ -2874,7 +2880,7 @@ fn entries_point_at_header_slot_of_moved_row() {
             let mut pc = Pages::new(&mut s.reader);
             assert_eq!(pc.row(header).unwrap().slot.flags, FLAG_STUB, "{name}");
             assert_eq!(pc.row(moved.pg_row()).unwrap().slot.flags, FLAG_TARGET);
-            index_entries(&mut pc, &owned, &t.def, &idx).expect("entries")
+            index_entries(&mut pc, &owned, &t.def, &t.raw, &idx).expect("entries")
         };
         let ptrs: BTreeSet<u32> = after.iter().map(|e| e.ptr).collect();
         assert!(
@@ -2903,7 +2909,7 @@ fn entries_skip_all_null_rows_only() {
     // columns) index of `COMP`: nulls are set in the rows' masks and the
     // index is read with the IGNORE_NULLS flag on and off.
     use crate::format::ColumnType;
-    let mut found: Option<(PathBuf, crate::table::TableDef, RawRealIdx)> = None;
+    let mut found: Option<(PathBuf, crate::table::TableDef, RawTdef, RawRealIdx)> = None;
     for_each_table(|_, t| {
         if found.is_some() {
             return;
@@ -2915,13 +2921,17 @@ fn entries_skip_all_null_rows_only() {
                     .iter()
                     .any(|c| c.col_num == n && c.col_type == ColumnType::Long)
             });
-            if idx.cols.len() == 2 && plain && key_encodable(&t.def, idx) && t.rows.len() > 4 {
-                found = Some((t.path.clone(), t.def.clone(), idx.clone()));
+            if idx.cols.len() == 2
+                && plain
+                && key_encodable(&t.def, &t.raw, idx)
+                && t.rows.len() > 4
+            {
+                found = Some((t.path.clone(), t.def.clone(), t.raw.clone(), idx.clone()));
                 return;
             }
         }
     });
-    let (path, def, idx) = found.expect("a composite Long index in the corpus");
+    let (path, def, raw, idx) = found.expect("a composite Long index in the corpus");
     let b = std::fs::read(&path).expect("read");
     let owned: BTreeSet<u32> = def.data_pages.iter().copied().collect();
     let entries_of = |bytes: &[u8], flags: u8| {
@@ -2929,7 +2939,7 @@ fn entries_skip_all_null_rows_only() {
         let mut pc = Pages::new(&mut r);
         let mut idx = idx.clone();
         idx.flags = flags;
-        index_entries(&mut pc, &owned, &def, &idx).expect("entries")
+        index_entries(&mut pc, &owned, &def, &raw, &idx).expect("entries")
     };
     let base = entries_of(&b, 0);
     let n = base.len();

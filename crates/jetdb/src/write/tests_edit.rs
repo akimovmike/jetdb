@@ -1317,8 +1317,9 @@ fn update_growth_on_cohosted_indexed_table_passes_gate() {
     };
     let t = Table::load(&mut s, "MSysObjects").unwrap();
     let hosts = map_hosts(&t);
-    // The selection: three other tables keep maps on the same page, two of
-    // them with findings about their indexes, and none with a finding about
+    // The selection: three other tables keep maps on the same page, one of
+    // them with findings about its indexes (MSysRelationships' Text indexes
+    // hold no entry, so they are checked), and none with a finding about
     // anything else (such a finding would refuse the save, see below).
     let mut with_index_findings = Vec::new();
     for other in ["MSysACEs", "MSysQueries", "MSysRelationships"] {
@@ -1338,7 +1339,7 @@ fn update_growth_on_cohosted_indexed_table_passes_gate() {
             with_index_findings.push(other);
         }
     }
-    assert_eq!(with_index_findings, ["MSysQueries", "MSysRelationships"]);
+    assert_eq!(with_index_findings, ["MSysQueries"]);
     // An OLE column of a row that no index holds: the value is stored in
     // long-value pages, which are allocated, so the maps are rewritten.
     let def = s.table_def("MSysObjects").unwrap();
