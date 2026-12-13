@@ -1192,11 +1192,9 @@ fn scrub_t_text(name: &str, bytes: &[u8]) -> Vec<u8> {
             Err(e) => panic!("{name}: {e}"),
         }
     }
-    assert!(
-        !bad.is_empty() && bad.len() < all / 2,
-        "{name}: {} of {all}",
-        bad.len()
-    );
+    // Every Access-written row keys: no t_text value places a code where the
+    // two General legacy writers disagree (`Param::Positions`).
+    assert!(bad.is_empty(), "{name}: {} of {all} unkeyable", bad.len());
     raw_delete(&mut s, "t_text", &bad);
     s.source_report
         .findings

@@ -541,7 +541,7 @@ T-1 ─┬─ T-0 (system guard) ───────────────�
   - **Baseline delta:** 419 Text `IndexKeyUnchecked` lines removed, none added.
 - **T5b (2026-12-12, opened by T4):** the before-item rule leaves out common punctuation (`! " # $ % ) * + , . / : ; < = ? @ [ \ ] ^ \` { | }`) and most non-Latin units. The reason is sweep coverage, not an observed mismatch: the T5 sweep put each unit alone. Fix: `sweep-rows.py --pairs` writes one `t_pair` row per unit (and per surrogate pair), followed by U+00E9 and U+0001, which are proven in both collations. `add-p3b-pairs.ps1` adds that table to `p3b-jet4.mdb` and `p3b-ace14.accdb`. A differing pair row excludes its lead unit (`PAIR_REF`, `pair_lead`).
   - **Result (2026-12-13):** Access stored all 64 511 `t_pair` rows in both files and refused none. Proven units: GenLegacy 3 994 → 65 493, General 2 663 → 35 617. Max limits: GenLegacy IOffset 252, ExtraLen 253, UPos 254; General IOffset 168, ExtraLen 169, UPos 250. Baseline: 27 more Text `IndexKeyUnchecked` lines removed, none added.
-  - **(e) `FD` units, General.** In General, 28 893 lead units differ from Access. 28 287 of them are every ext-table unit with a 4-byte `FD xx yy zz` inline code. On these Access puts the next unprintable code one character later (`80 0F` → `80 13`); the extra codes are unchanged. Jackcess does not model this, so these units stay out of the set: they are refused, not keyed. This also explains row (d): 3225 is one of these units. The rest are expansion letters (Æ, ヿ, ㎠, …: Access counts 2-4 characters), the context marks of (a), and 0EC6-0ECB (Access fill `00` where we write `02`). GenLegacy has 41 such units, all expansion letters or context marks.
+  - **(e) `FD` units, General** (superseded by T4b: these are 4-byte sort elements, now keyed). In General, 28 893 lead units differ from Access. 28 287 of them are every ext-table unit with a 4-byte `FD xx yy zz` inline code. On these Access puts the next unprintable code one character later (`80 0F` → `80 13`); the extra codes are unchanged. Jackcess does not model this, so these units stay out of the set: they are refused, not keyed. This also explains row (d): 3225 is one of these units. The rest are expansion letters (Æ, ヿ, ㎠, …: Access counts 2-4 characters), the context marks of (a), and 0EC6-0ECB (Access fill `00` where we write `02`). GenLegacy has 41 such units, all expansion letters or context marks.
   - **U+FEFF:** Access stores a value that starts with U+FEFF uncompressed (`FF FE …`). Every reader, Jackcess included, takes those bytes for the compressed-text marker. The key path refuses the row, and the writer already refuses such values (`encode.rs`). `text_keys_match_sweep` checks that this is the only such row.
 - **T6 (2026-12-13):** `keyable` accepts Text keys with a collation. `check_keys` encodes every real index for the new rows, so an unproven value is refused at the call (Semantics 6). It also skips the first-column raw-byte pre-filter when that column is Text (X7). Write tests: 1352 passed. Teeth:
   - with the pre-filter forced on, the case, PK and compressed twin tests fail;
@@ -552,4 +552,32 @@ T-1 ─┬─ T-0 (system guard) ───────────────�
   - **GenLegacy:** a letter byte followed by a letter byte is one 1-byte element, and any other byte starts a 2-byte element (several boundary choices tie on the data).
   - **I-class:** the extra code masks the shift until the element count exceeds the extra length.
   - **Out of scope:** the context marks (U+0651, U+3005, U+309D, U+30FC…, which Access keys as `FF FF`) and the X units that Access gives an extra byte are different classes.
-  - **Plan:** implement the per-element advance, give the element count a `Param`, and add a VM family that puts weighted units at offsets above 0, in runs, before Z runs crossing a multiple of 7, and as I units away from the lead. Admit only what those rows match.
+  - **Result:** Access tracks two positions, both counted from the inline code.
+    - Extra codes are placed by **element**, unprintable codes by **word**.
+    - A General element is 2 bytes, or 4 when it starts with `FD`. A word is 2 bytes.
+    - That explains T5b's "(e) `FD` units": an `FD` code is one element but two words, so it moves the unprintable code by one and leaves the extra codes alone.
+    - In GenLegacy, a word is one element.
+    - An extra code also counts one character per byte, because a table code holds one extra byte for each element it covers.
+    - Code: `encode.rs` `advance()`. Test `collate_positions_count_sort_elements` pins four Access pair keys (ß in both collations, U+4DB5, U+FBEA); each differed before the fix.
+  - **New `Param::Positions`:** reported before each extra or unprintable code, it is how many places that code sits from where Jackcess's count puts it (the fill before an extra code; the unprintable position). Jackcess counts one place per unit and one extra char per unit with extra bytes. Nothing else in the key depends on the count.
+    - Two earlier versions over-refused. "The most places one unit moved", reported per unit and then before each code, put 6 `testIndexCodes*` Table14 indexes (17 800 rows each) back to Unchecked.
+    - Their rows hold Ǆ (U+01C4, inline `4F 78`): 2 elements **and** 2 extra bytes. So `charOffset − numChars`, and every fill and unprintable position after it, is the same under both counts. The keys are identical, which is why these rows matched before and after T4b.
+    - The data contradict the plan's "the element count is a function of the unit, `Unit` covers it". Two writers of General legacy disagree.
+    - Access 2010 (all `p3b-jet4` / `p3b-ace12` pair and `t_text` rows) moves by element.
+    - The corpus entry of `testUnicodeCompV2003.mdb` (a Jackcess test file, row U+0001..U+00FF) moves by one per unit, as Jackcess does. It first differs at Æ, and is 685 bytes and untruncated, which Access 2010 never writes. Whatever wrote it, Jet 4.0 or Jackcess, may have written other General-legacy files too.
+    - So the generator cuts the GenLegacy limit to `Positions` 0. Admitted GenLegacy keys stay byte-identical to the pre-T4b encoder. A value is refused there only where the two counts place a code differently, e.g. ß, Æ, Œ followed by an extra or unprintable code: 28 `t_pair` and 112 `t_sweep` rows of `p3b-jet4`, none of `t_text`.
+    - General is written only by ACE, so it gets the measured limit, 5.
+    - Guard: `long_key_truncation_matches_access` now fails if a long entry that differs before byte 508 is refused only by its length. With the GenLegacy limit lifted, it fails on this row.
+  - **Evidence:**
+    - After the fix, `text_keys_match_sweep` finds 0 differing `t_text` rows in all three files.
+    - The `t_pair` and `t_sweep` rows that still differ (jet4 13 + 14, ace14 27 + 22) all belong to the out-of-scope classes.
+    - The combination rows of `t_sweep` already put weighted units away from the lead, and all of those rows match (GenLegacy: I 476, S 114; General: FD 667, I 504, S 129). So no VM family was needed.
+    - Truncation (F21): ACE14 General 1 771 of 1 771 long entries now equal the truncated form (T4 had 1 668 of 1 771). Jet4 GenLegacy 892 of 893; the other one is the `testUnicodeCompV2003` entry. T4's "84 of 103 differ before byte 508" came from this encoder bug. Wiring truncation is bead **T4c**; production still refuses entries over 510 bytes, and the test pins the measured state.
+  - **Proven set:** GenLegacy 65 521 units, `Positions` 0; General 35 617 → 64 479 units, `Positions` 5, IOffset 169.
+    - 31 General units are out:
+      - the context marks of (a);
+      - 06D6/06D7, FD24/FD6F and A015;
+      - 0EC6-0ECB (Access fills with `00`);
+      - the X units to which Access adds an extra byte (0B3C/0B3D, 0B70, 0DCA, 0E4C, 1DCA, 1DFF).
+    - Baseline: unchanged.
+    - In the T6 tests, `scrub_t_text` now finds every `t_text` row keyable in all three files (before T4b, ß rows were outside the unit set).

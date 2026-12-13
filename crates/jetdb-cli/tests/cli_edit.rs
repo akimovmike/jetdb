@@ -369,7 +369,7 @@ fn edit_dry_run_writes_nothing_and_runs_gate() {
         // B7: the numeric-keyed p2_keyed is allowed; so is (P3b T6) the
         // text-keyed p2_textkey, whose keys are built now.
         assert!(ok(&o).starts_with("would insert 1 row"));
-        // A code outside the proven set (U+00C6) still refuses, naming the
+        // A code outside the proven set (U+3005) still refuses, naming the
         // index, as the real run does.
         let o = run(&[
             "edit",
@@ -378,7 +378,7 @@ fn edit_dry_run_writes_nothing_and_runs_gate() {
             "-t",
             "p2_textkey",
             "--set",
-            "code=\u{C6}1",
+            "code=\u{3005}1",
             "--dry-run",
         ]);
         let err = failed(&o, 1);
@@ -677,7 +677,7 @@ fn edit_refusal_message_names_guard() {
                 "--where",
                 "code=K001",
                 "--set",
-                "code=\u{C6}999",
+                "code=\u{3005}999",
             ],
         );
         let err = failed(&o, 1);
@@ -1078,12 +1078,13 @@ fn edit_text_keyed_table_inserts_and_refuses_unproven_unit() {
             &["delete", "-t", "p2_textkey", "--where", "code=K001"],
         ));
         assert_eq!(table_rows(&out2, "p2_textkey").1.len(), before - 1);
-        // The twin that still refuses: a code outside the proven set.
+        // The twin that still refuses: a code outside the proven set (U+3005,
+        // a context mark, in both collations).
         let out3 = dir.join("out3.mdb");
         let o = edit(
             &src,
             &out3,
-            &["insert", "-t", "p2_textkey", "--set", "code=\u{C6}1"],
+            &["insert", "-t", "p2_textkey", "--set", "code=\u{3005}1"],
         );
         let err = failed(&o, 1);
         assert!(

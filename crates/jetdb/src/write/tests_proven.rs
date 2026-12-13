@@ -38,6 +38,7 @@ fn start_of(p: Param) -> u32 {
     match p {
         Param::Unit | Param::IOffset | Param::ExtraLen | Param::PCase | Param::UPos => 0,
         Param::Sections => 0,
+        Param::Positions => 0,
         Param::UCount | Param::ZRun | Param::Composite => 1,
         // flag + END_TEXT + closing 0x00
         Param::EntryLen => 3,
@@ -180,8 +181,24 @@ fn derive_all(ev: &Evidence) -> DerivedAll {
     for c in COLLS {
         let name = coll_name(c);
         let obs = ev.matched.get(name).expect("evidence for the collation");
-        let (l, n) = derive(obs, ev.mismatch_units.get(name).unwrap_or(&empty));
+        let (mut l, n) = derive(obs, ev.mismatch_units.get(name).unwrap_or(&empty));
         notes.extend(n.into_iter().map(|x| format!("{name}: {x}")));
+        if c == Collation::GenLegacy {
+            // Access 2010 moves positions by sort element in General legacy too,
+            // but the corpus entry of testUnicodeCompV2003.mdb (U+0001..U+00FF,
+            // not written by Access 2010: 685 bytes, untruncated) moves them by
+            // one per unit, as Jackcess does. Both engines write this sort
+            // order, so a value is proven only where the two counts put every
+            // extra and unprintable code at the same place.
+            for (p, d) in &mut l {
+                if *p == Param::Positions {
+                    *d = Derived::Max(0);
+                }
+            }
+            notes.push(format!(
+                "{name}: Positions cut to 0 (two writers disagree above 0)"
+            ));
+        }
         out.push((name, l));
     }
     (out, notes)
@@ -339,6 +356,8 @@ const KEYS_SRC: &str = include_str!("keys.rs");
 /// a count or a length.
 const ENCODE_RULES: &[(&str, &str, usize)] = &[
     ("handler_for(coll, unit)", "Unit", 3),
+    ("let jack_fill", "Positions", 1),
+    ("let jack = cur_jack_offset", "Positions", 1),
     ("let fill_chars", "IOffset", 8),
     ("ex.bytes.is_empty()", "ExtraLen", 3),
     ("sections |=", "Sections", 14),
@@ -431,7 +450,15 @@ fn encoder_params_are_reported() {
         ENCODE_SRC,
         ENCODE_RULES,
         &[
-            "Unit", "IOffset", "ExtraLen", "PCase", "UPos", "UCount", "ZRun", "Sections",
+            "Unit",
+            "IOffset",
+            "ExtraLen",
+            "PCase",
+            "UPos",
+            "UCount",
+            "ZRun",
+            "Sections",
+            "Positions",
         ],
     )
     .unwrap_or_else(|e| panic!("encode.rs: {e}"));
@@ -448,7 +475,15 @@ fn encoder_params_scan_fails_without_a_report() {
             ENCODE_SRC,
             ENCODE_RULES,
             &[
-                "Unit", "IOffset", "ExtraLen", "PCase", "UPos", "UCount", "ZRun", "Sections",
+                "Unit",
+                "IOffset",
+                "ExtraLen",
+                "PCase",
+                "UPos",
+                "UCount",
+                "ZRun",
+                "Sections",
+                "Positions",
             ][..],
         ),
         (KEYS_SRC, KEYS_RULES, &["EntryLen", "Composite"][..]),
@@ -508,10 +543,40 @@ fn unit_ok(c: Collation, u: u32) -> bool {
     }
 }
 
-/// Units of a class inside the proven unit set, for building values.
+/// Whether an extra code (é) and an unprintable code (U+0001) placed after
+/// `u` stay inside the `Positions` limit.
+fn places_ok(c: Collation, u: u32) -> bool {
+    places_after(c, u).is_none()
+}
+
+/// A value of `u` then a code it moves past the `Positions` limit, if any.
+fn places_after(c: Collation, u: u32) -> Option<Vec<u16>> {
+    let lim = match max_of(c, Param::Positions) {
+        Some(proven::Limit::Max(m)) => m,
+        _ => 0,
+    };
+    [0xE9u16, 0x01].into_iter().find_map(|next| {
+        let v = vec![u as u16, next];
+        let mut ok = true;
+        let _ = collate::encode_text(
+            &v,
+            c,
+            true,
+            &mut |p, x| {
+                ok &= p != Param::Positions || x <= lim;
+                Ok(())
+            },
+            &mut Vec::new(),
+        );
+        (!ok).then_some(v)
+    })
+}
+
+/// Units of a class inside the proven unit set (and `Positions` limit), for
+/// building values.
 fn pool(c: Collation, pick: impl Fn(&Code) -> bool) -> Vec<u16> {
     (0x80u32..0xFFFF)
-        .filter(|u| !(0xD800..=0xDFFF).contains(u) && unit_ok(c, *u))
+        .filter(|u| !(0xD800..=0xDFFF).contains(u) && unit_ok(c, *u) && places_ok(c, *u))
         .filter(|&u| collate::handler_for(c, u as u16).is_ok_and(|code| pick(&code)))
         .map(|u| u as u16)
         .collect()
@@ -644,6 +709,14 @@ fn value_outside_limits_is_unkeyable() {
                 found
             };
             cases.push((Param::PCase, wrap));
+            // Positions: a unit of the set that moves the code after it off
+            // Jackcess's place by more than allowed.
+            cases.push((
+                Param::Positions,
+                (0x80u32..0xFFFF)
+                    .filter(|&u| !(0xD800..=0xDFFF).contains(&u) && unit_ok(c, u))
+                    .find_map(|u| places_after(c, u)),
+            ));
             cases.push((
                 Param::UPos,
                 past(Param::UPos).filter(|&n| n <= 254).map(|n| {
@@ -750,11 +823,11 @@ struct Target {
 }
 
 /// The first even-length value of `t_text` column `s` that the index
-/// `pk_text` holds, in `p3b-jet4.mdb`.
+/// `pk_text` holds, in `p3b-ace14.accdb` (General: every Access-written row of it keys).
 fn fixture_target() -> Option<Target> {
     let path = p3b_fixture_paths()
         .into_iter()
-        .find(|p| p.ends_with("p3b-jet4.mdb"))?;
+        .find(|p| p.ends_with("p3b-ace14.accdb"))?;
     let mut found: Option<Target> = None;
     for_each_table_of(std::slice::from_ref(&path), &mut |_, t| {
         if found.is_some() || t.def.name != "t_text" {
@@ -806,7 +879,7 @@ fn fixture_target() -> Option<Target> {
 /// A unit outside the proven set of `GenLegacy`, not a surrogate.
 fn unproven_unit() -> u16 {
     (0u32..=0xFFFF)
-        .find(|u| !unit_ok(Collation::GenLegacy, *u) && !(0xD800..=0xDFFF).contains(u))
+        .find(|u| !unit_ok(Collation::General, *u) && !(0xD800..=0xDFFF).contains(u))
         .expect("a unit outside the set") as u16
 }
 
@@ -825,7 +898,7 @@ fn scratch_with_unit(t: &Target, unit: u16) -> Vec<u8> {
 #[test]
 fn unproven_unit_is_unchecked_not_error() {
     skip_if_missing!();
-    let t = fixture_target().expect("a t_text value in p3b-jet4.mdb");
+    let t = fixture_target().expect("a t_text value in p3b-ace14.accdb");
     let unit = unproven_unit();
     let before_bytes = std::fs::read(&t.path).expect("read");
     let before = run_all(&before_bytes);
@@ -862,10 +935,10 @@ fn unproven_unit_is_unchecked_not_error() {
 #[test]
 fn rebuild_refuses_value_outside_limits() {
     skip_if_missing!();
-    let t = fixture_target().expect("a t_text value in p3b-jet4.mdb");
+    let t = fixture_target().expect("a t_text value in p3b-ace14.accdb");
     let unit = unproven_unit();
     let bytes = scratch_with_unit(&t, unit);
-    let path = scratch_dir().join("scratch-unproven.mdb");
+    let path = scratch_dir().join("scratch-unproven.accdb");
     std::fs::write(&path, &bytes).expect("write scratch");
     let mut done = false;
     for_each_table_of(std::slice::from_ref(&path), &mut |_, tbl| {
@@ -1052,6 +1125,38 @@ fn long_key_truncation_matches_access() {
     for e in &examples {
         println!("  not the truncated form: {e}");
     }
+    // An entry that differs before byte 508 is a mismatch of the key itself,
+    // which length alone must not be what refuses: the production limits
+    // other than EntryLen refuse it too (T4b: the testUnicodeCompV2003.mdb
+    // entry, refused by Positions).
+    for r in recs
+        .iter()
+        .filter(|r| !r.eq_full && !r.eq_trunc && r.common < 508)
+    {
+        let refused = r.units.iter().any(|u| {
+            proven::production(|| {
+                collate::encode_text(
+                    u,
+                    r.coll,
+                    r.dir == "asc",
+                    &mut |p, v| {
+                        if p == Param::EntryLen {
+                            Ok(())
+                        } else {
+                            proven::admit(r.coll, p, v)
+                        }
+                    },
+                    &mut Vec::new(),
+                )
+            })
+            .is_err()
+        });
+        assert!(
+            refused,
+            "{} {} index {} [{}]: differs from Access at byte {} but only its length refuses it",
+            r.file, r.table, r.index, r.dir, r.common
+        );
+    }
     // Truncation is proven for a collation only if every over-510 entry of
     // every format equals the truncated form.
     for c in COLLS {
@@ -1072,8 +1177,17 @@ fn long_key_truncation_matches_access() {
         let e = proven::all_proven(|| encode(&[text_col(c, true)], &[Raw::Bytes(&bytes)]))
             .expect_err("over 510 is unkeyable");
         assert!(e.contains("longer than 510 bytes"), "{e}");
-        if proven_trunc {
-            panic!("{name}: every over-510 entry equals the truncated form in every format: wire truncate_entry into keys::encode");
+        // Measured with the fixtures (T4b): General (ACE14 only) 1771 of 1771
+        // truncated; General legacy 892 of 893, the other being the corpus
+        // entry its Positions limit refuses. Wiring truncation is its own bead
+        // (T4c); until then production refuses, and a change in what the data
+        // show fails here.
+        if have_fixtures {
+            assert_eq!(
+                proven_trunc,
+                c == Collation::General,
+                "{name}: truncation proven"
+            );
         }
     }
     if have_fixtures {

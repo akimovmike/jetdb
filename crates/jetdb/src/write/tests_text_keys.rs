@@ -182,7 +182,7 @@ pub(super) struct Scan {
 }
 
 /// The census-A parameters, in the order of the generated table.
-pub(super) const ALL_PARAMS: [Param; 10] = [
+pub(super) const ALL_PARAMS: [Param; 11] = [
     Param::Unit,
     Param::IOffset,
     Param::ExtraLen,
@@ -193,6 +193,7 @@ pub(super) const ALL_PARAMS: [Param; 10] = [
     Param::Sections,
     Param::EntryLen,
     Param::Composite,
+    Param::Positions,
 ];
 
 /// Index of `p` in [`ALL_PARAMS`]; exhaustive, so a new variant fails to build.
@@ -208,6 +209,7 @@ pub(super) fn pidx(p: Param) -> usize {
         Param::Sections => 7,
         Param::EntryLen => 8,
         Param::Composite => 9,
+        Param::Positions => 10,
     }
 }
 
@@ -221,7 +223,7 @@ pub(super) fn coll_name(c: Collation) -> &'static str {
 /// The values of each parameter that keys equal to Access's entries reported.
 #[derive(Default)]
 pub(super) struct Obs {
-    seen: [Vec<bool>; 10],
+    seen: [Vec<bool>; ALL_PARAMS.len()],
     /// Matching keys (encoded text values).
     pub keys: u64,
     /// Units seen in a matching key with an offset-dependent item (an extra
@@ -356,7 +358,7 @@ fn record(c: &mut Census, units: &[u16], coll: Collation, asc: bool) {
                 pcase3 |= v == 3;
             }
             Param::Sections => sections.push(v),
-            Param::EntryLen | Param::Composite => {}
+            Param::EntryLen | Param::Composite | Param::Positions => {}
         }
         Ok(())
     };

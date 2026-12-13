@@ -70,6 +70,12 @@ pub(crate) enum Param {
     EntryLen,
     /// A13: reported by the caller.
     Composite,
+    /// A2: reported before each extra or unprintable code: how many places
+    /// its position (the fill before an extra code, the unprintable position)
+    /// is from the one Jackcess's count gives (one place per unit, one extra
+    /// char per unit with extra bytes; see `advance` for ours). 0 keys the
+    /// value the way Jackcess does.
+    Positions,
 }
 
 const END_TEXT: u8 = 0x01;
@@ -218,6 +224,37 @@ impl<'a> CodeParts<'a> {
 }
 
 /// `usize` to a report value, saturating.
+/// How far an inline code moves Access's two positions: `(elements,
+/// words)`. Extra codes are placed by element, unprintable codes by word;
+/// Jackcess moves both by one per unit. A General element is 2 bytes, or 4
+/// when it starts with 0xFD; a word is 2 bytes. A GenLegacy letter byte
+/// (0x38..0x70) followed by another letter byte (0x30..0x80) is a 1-byte
+/// element, any other byte starts a 2-byte one, and a word is an element.
+/// Fitted on Access's keys of every swept unit; the GenLegacy byte ranges
+/// are not the only ones that fit, and only proven units reach the encoder.
+fn advance(coll: Collation, inline: &[u8]) -> (usize, usize) {
+    let (mut elements, mut i) = (0, 0);
+    while i < inline.len() {
+        i += match coll {
+            Collation::General if inline[i] == 0xFD => 4,
+            Collation::General => 2,
+            Collation::GenLegacy => {
+                let letter = (0x38..0x70).contains(&inline[i]);
+                match inline.get(i + 1) {
+                    Some(next) if !(letter && (0x30..0x80).contains(next)) => 2,
+                    _ => 1,
+                }
+            }
+        };
+        elements += 1;
+    }
+    let words = match coll {
+        Collation::General => inline.len().div_ceil(2),
+        Collation::GenLegacy => elements,
+    };
+    (elements.max(1), words.max(1))
+}
+
 fn rv(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
@@ -280,11 +317,18 @@ fn encode_body(
     let mut unprintable_count = 0usize;
     let mut crazy_codes: Option<Vec<u8>> = None;
     let mut char_offset = 0usize;
+    let mut word_offset = 0usize;
+    // Jackcess's offsets: one place per unit with inline codes, one extra
+    // char per unit with extra bytes. `Param::Positions` is how far a code's
+    // position is from the one these give.
+    let mut jack_offset = 0usize;
+    let mut jack_chars = 0usize;
 
     for &unit in units {
         report(Param::Unit, u32::from(unit))?;
         let code = handler_for(coll, unit)?;
         let cur_char_offset = char_offset;
+        let cur_word_offset = word_offset;
 
         // the pieces of the handler (`getInlineBytes`, `getExtraBytes`,
         // `getExtraByteModifier`, `getUnprintableBytes`, `getCrazyFlag`)
@@ -296,22 +340,39 @@ fn encode_body(
             crazy_flag,
         } = CodeParts::of(&code);
 
+        // only chars with inline codes advance the charOffset, by their
+        // elements (an expansion such as U+00DF "ss" has two), and the
+        // unprintable position by their words
+        let (elements, words) = inline.map_or((0, 0), |i| advance(coll, i));
+        let cur_jack_offset = jack_offset;
         if let Some(inline) = inline {
-            // write the "inline" codes immediately; only chars with inline
-            // codes advance the charOffset
+            // write the "inline" codes immediately
             out.extend_from_slice(inline);
-            char_offset += 1;
+            char_offset += elements;
+            word_offset += words;
+            jack_offset += 1;
         }
 
         if bytes.is_some() || modifier != 0 {
             let ex = extra_codes.get_or_insert_with(ExtraCodes::default);
+            // X9: the fill before this code, ours against Jackcess's
+            let fill = cur_char_offset.saturating_sub(ex.num_chars);
+            let jack_fill = cur_jack_offset.saturating_sub(jack_chars);
+            report(Param::Positions, rv(fill.abs_diff(jack_fill)))?;
+            jack_chars = jack_chars.max(cur_jack_offset) + usize::from(bytes.is_some());
             write_extra_codes(cur_char_offset, bytes, modifier, ex, report)?;
         }
 
         if let Some(unprint) = unprint {
             let codes = unprintable_codes.get_or_insert_with(Vec::new);
+            // X9: the unprintable position, ours against Jackcess's (the
+            // extra stream length is the same in both)
+            let num_chars = extra_codes.as_ref().map_or(0, |ex| ex.num_chars);
+            let ours = cur_word_offset as i64 - num_chars as i64;
+            let jack = cur_jack_offset as i64 - jack_chars as i64;
+            report(Param::Positions, rv(ours.abs_diff(jack) as usize))?;
             write_unprintable_codes(
-                cur_char_offset,
+                cur_word_offset,
                 unprint,
                 codes,
                 extra_codes.as_ref(),
@@ -433,9 +494,11 @@ fn write_extra_codes(
     }
 
     if let Some(bytes) = bytes {
-        // write the actual extra codes and update the number of chars
+        // write the actual extra codes and update the number of chars: one
+        // per byte, since a table code holds one extra byte per sort element
+        // it covers (Jackcess counts one per unit, which Access does not)
         extra_codes.bytes.extend_from_slice(bytes);
-        extra_codes.num_chars += 1;
+        extra_codes.num_chars += bytes.len();
         extra_codes.last_is_fill = false;
     } else {
         // extra code modifiers modify the existing extra code bytes and do
@@ -844,6 +907,49 @@ mod tests {
         );
     }
 
+    /// Access's own keys (pair rows of the p3b fixtures, ascending): a
+    /// multi-element code moves the extra and unprintable positions once per
+    /// element, and General's `FD` codes move only the unprintable one.
+    #[test]
+    fn collate_positions_count_sort_elements() {
+        let hex = |s: &str| -> Vec<u8> {
+            s.split(' ')
+                .map(|b| u8::from_str_radix(b, 16).unwrap())
+                .collect()
+        };
+        for (coll, units, access) in [
+            // U+00DF "ss": two elements, two positions
+            (
+                GenLegacy,
+                [0x00DF, 0x00E9, 0x0001],
+                "6B 6B 51 01 02 02 0E 01 01 01 80 13 06 03 00",
+            ),
+            (
+                General,
+                [0x00DF, 0x00E9, 0x0001],
+                "0E 91 0E 91 0E 21 01 02 02 0E 01 01 01 80 13 06 03 00",
+            ),
+            // a 4-byte FD element: one extra position, two unprintable ones
+            (
+                General,
+                [0x4DB5, 0x00E9, 0x0001],
+                "FD FF A8 E9 0E 21 01 02 0E 01 01 01 80 13 06 03 00",
+            ),
+            // two elements with one extra byte: one placeholder after it
+            (
+                General,
+                [0xFBEA, 0x00E9, 0x0001],
+                "29 D7 29 0B 0E 21 01 D6 02 0E 01 01 01 80 13 06 03 00",
+            ),
+        ] {
+            assert_eq!(
+                enc_units(&units, coll, true),
+                hex(access),
+                "{coll:?} {units:04X?}"
+            );
+        }
+    }
+
     #[test]
     fn collate_unprintable_offset() {
         // U+0001 = U3: code bytes [03]; each code is (7+4*pos)|0x8000 BE, 06, 03.
@@ -1135,7 +1241,8 @@ mod tests {
         use Param::*;
         // genleg: é (I, extra 0E) | U+02B9 (P, PC) | U+0001 (U) | U+3041 (Z,
         // flag 02, no extra) | U+304C (Z, extra 03, flag 03)
-        //  é:      Unit E9; writes an extra at charOffset 0 -> IOffset 0;
+        //  é:      Unit E9; every unit takes one place, as in Jackcess, so
+        //          Positions is 0 throughout; extra at charOffset 0 -> IOffset 0;
         //  P:      Unit 2B9; offset 1 -> IOffset 1; the last byte is a real
         //          one (0E) -> PCase 1; 0E+0C = 1A
         //  U:      Unit 1; extras len 1 + (1-1) - 0 -> UPos 1
@@ -1149,14 +1256,18 @@ mod tests {
             reports(&units, GenLegacy),
             vec![
                 (Unit, 0xE9),
+                (Positions, 0),
                 (IOffset, 0),
                 (Unit, 0x2B9),
+                (Positions, 0),
                 (IOffset, 1),
                 (PCase, 1),
                 (Unit, 1),
+                (Positions, 0),
                 (UPos, 1),
                 (Unit, 0x3041),
                 (Unit, 0x304C),
+                (Positions, 0),
                 (IOffset, 2),
                 (ExtraLen, 3),
                 (Sections, 7),
@@ -1172,9 +1283,34 @@ mod tests {
                     .any(|&(p, _)| p == EntryLen || p == Composite));
             }
         }
+        // Positions: how far the code after `unit` (é's extra, or U+0001's
+        // unprintable) is from Jackcess's place; a unit with nothing placed
+        // after it reports nothing. U+00DF has two elements and no extra
+        // byte; U+4DB5 (General) one 4-byte element of two words.
+        for (coll, unit, next, places) in [
+            (GenLegacy, 0x61, 0xE9, 0),
+            (GenLegacy, 0xDF, 0xE9, 1),
+            (General, 0xDF, 0xE9, 1),
+            (General, 0x4DB5, 0xE9, 0),
+            (General, 0x4DB5, 0x01, 1),
+        ] {
+            assert!(!reports(&[unit], coll).iter().any(|&(p, _)| p == Positions));
+            let got: Vec<u32> = reports(&[unit, next], coll)
+                .iter()
+                .filter(|&&(p, _)| p == Positions)
+                .map(|&(_, v)| v)
+                .collect();
+            assert_eq!(got, vec![places], "{coll:?} U+{unit:04X}");
+        }
+        // The rest leave Positions out.
+        let reports_np = |units: &[u16], coll| {
+            let mut r = reports(units, coll);
+            r.retain(|&(p, _)| p != Positions);
+            r
+        };
         // PCase 0: a P alone (General U+0593 = P05) -> prefix byte
         assert_eq!(
-            reports(&[0x593], General),
+            reports_np(&[0x593], General),
             vec![
                 (Unit, 0x593),
                 (IOffset, 0),
@@ -1185,7 +1321,7 @@ mod tests {
         );
         // PCase 2: 'a' then P: fill byte at offset 1
         assert_eq!(
-            reports(&[0x61, 0x593], General),
+            reports_np(&[0x61, 0x593], General),
             vec![
                 (Unit, 0x61),
                 (Unit, 0x593),
@@ -1197,7 +1333,7 @@ mod tests {
         );
         // extras that trim to nothing: ExtraLen 0, no section
         assert_eq!(
-            reports(&[0x1D9A, 0x592], General),
+            reports_np(&[0x1D9A, 0x592], General),
             vec![
                 (Unit, 0x1D9A),
                 (IOffset, 0),
@@ -1210,11 +1346,11 @@ mod tests {
         );
         // crazy all trimmed: Sections 2|8 = 10, ZRun 1, no extras at all
         assert_eq!(
-            reports(&[0x3042], GenLegacy),
+            reports_np(&[0x3042], GenLegacy),
             vec![(Unit, 0x3042), (Sections, 10), (ZRun, 1)]
         );
         // trailing spaces are cut before any report: only the section mask
-        assert_eq!(reports(&[0x20, 0x20], GenLegacy), vec![(Sections, 0)]);
+        assert_eq!(reports_np(&[0x20, 0x20], GenLegacy), vec![(Sections, 0)]);
 
         // an Err from report aborts and restores `out`
         let mut out = vec![0x7F];
@@ -1235,7 +1371,7 @@ mod tests {
         );
         assert_eq!(r, Err(KeyError("UPos too big".to_string())));
         assert_eq!(out, [0x7F]);
-        assert_eq!(seen, 7); // stopped at the UPos report, nothing after it
+        assert_eq!(seen, 10); // stopped at the UPos report, nothing after it
     }
 
     // -- property: no key is a proper prefix of another (F6) ---------------
