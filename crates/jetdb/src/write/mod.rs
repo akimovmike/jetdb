@@ -14,6 +14,7 @@ mod lval;
 mod pages;
 mod rows;
 mod session;
+mod tdef_new;
 mod tdef_raw;
 mod text;
 mod umap;

@@ -6,27 +6,27 @@ use std::collections::BTreeSet;
 
 use super::pages::Pages;
 
-const TYPE_TDEF: u8 = 0x02;
+pub(super) const TYPE_TDEF: u8 = 0x02;
 
 // Offsets from the start of the tdef buffer (docs/write-format-notes.md).
-const ROW_COUNT: usize = 16;
-const MAX_COLS: usize = 41;
-const VAR_COLS: usize = 43;
-const COLS: usize = 45;
-const LOGICAL_IDXS: usize = 47;
-const REAL_IDXS: usize = 51;
-const OWNED_MAP: usize = 55;
-const FREE_MAP: usize = 59;
-const COUNT_BLOCKS: usize = 63;
-const COUNT_BLOCK_LEN: usize = 12;
-const COLUMN_LEN: usize = 25;
+pub(super) const ROW_COUNT: usize = 16;
+pub(super) const MAX_COLS: usize = 41;
+pub(super) const VAR_COLS: usize = 43;
+pub(super) const COLS: usize = 45;
+pub(super) const LOGICAL_IDXS: usize = 47;
+pub(super) const REAL_IDXS: usize = 51;
+pub(super) const OWNED_MAP: usize = 55;
+pub(super) const FREE_MAP: usize = 59;
+pub(super) const COUNT_BLOCKS: usize = 63;
+pub(super) const COUNT_BLOCK_LEN: usize = 12;
+pub(super) const COLUMN_LEN: usize = 25;
 /// Bytes of a column entry that hold the sort order: 11-12 LCID (u16 LE),
 /// 13 collation variant, 14 version (`ColumnImpl.readSortOrder`).
-const SORT: std::ops::Range<usize> = 11..15;
-const REAL_IDX_LEN: usize = 52;
-const LOGICAL_IDX_LEN: usize = 28;
+pub(super) const SORT: std::ops::Range<usize> = 11..15;
+pub(super) const REAL_IDX_LEN: usize = 52;
+pub(super) const LOGICAL_IDX_LEN: usize = 28;
 /// Slots for the columns of an index.
-const IDX_SLOTS: usize = 10;
+pub(super) const IDX_SLOTS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub(super) struct RawColumn {
@@ -116,11 +116,11 @@ impl Cursor<'_> {
     }
 }
 
-fn u16_at(b: &[u8], pos: usize) -> u16 {
+pub(super) fn u16_at(b: &[u8], pos: usize) -> u16 {
     u16::from_le_bytes([b[pos], b[pos + 1]])
 }
 
-fn u32_at(b: &[u8], pos: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], pos: usize) -> u32 {
     u32::from_le_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]])
 }
 
