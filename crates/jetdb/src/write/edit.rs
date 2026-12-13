@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::encode::encode;
 use super::fsck::Finding;
-use super::keys::{self, KeyColumn, Raw};
+use super::keys::{self, KeyColumn, KeyType, Raw};
 use super::lval::{self, INLINE_MAX};
 use super::pages::{
     add_row, empty_data_page, overwrite_row, parse_data_page, set_flags, Pages, FLAG_DELETED,
@@ -614,9 +614,10 @@ impl Table {
     }
 }
 
-/// A real index whose keys a call must check: unique (flag 0x01, or the
-/// index of the primary key) and/or with NULL refused in every column (the
-/// primary key, or flag 0x08).
+/// A real index whose keys a call checks: every one is encoded (Semantics 6);
+/// a unique one (flag 0x01, or the index of the primary key) is also checked
+/// for duplicates, and one with NULL refused in every column (the primary
+/// key, or flag 0x08) for NULLs.
 struct CheckedIndex<'a> {
     label: String,
     unique: bool,
@@ -641,7 +642,7 @@ impl Table {
             .or_else(|why| refuse(&self.name, why))
     }
 
-    /// The indexes whose keys are checked (K4, Semantics 9).
+    /// Every real index of the table, with its key rules (K4, Semantics 6).
     fn checked_indexes(&self) -> Result<Vec<CheckedIndex<'_>>, WriteError> {
         let mut out = Vec::new();
         for (i, idx) in self.raw.real_idxs.iter().enumerate() {
@@ -652,9 +653,6 @@ impl Table {
                 .any(|l| l.real as usize == i && l.index_type == index_type::PRIMARY);
             let unique = pk || idx.flags & index_flags::UNIQUE != 0;
             let no_nulls = pk || idx.flags & index_flags::REQUIRED != 0;
-            if !unique && !no_nulls {
-                continue;
-            }
             let label = index_label(&self.def, &self.raw, i);
             let mut cols = Vec::new();
             let mut kcols = Vec::new();
@@ -725,11 +723,13 @@ impl Table {
         shown.join(", ")
     }
 
-    /// The null and uniqueness rules for the rows a call is about to write
-    /// (`new_rows`: their bytes as they will be stored), before anything is
-    /// staged. `excluded` are the rows the call replaces: their old keys are
-    /// not compared, so a key may shift to a value another of them held.
+    /// The key rules for the rows a call is about to write (`new_rows`: their
+    /// bytes as they will be stored), before anything is staged. `excluded`
+    /// are the rows the call replaces: their old keys are not compared, so a
+    /// key may shift to a value another of them held.
     ///
+    /// - Every real index, unique or not, must key each new row: a value
+    ///   outside the proven set is refused here, never at save (Semantics 6).
     /// - A primary-key column, and a column of an index with flag 0x08,
     ///   refuses NULL.
     /// - In a unique index (flag 0x01, or the primary key) a key that has any
@@ -754,11 +754,19 @@ impl Table {
         // Per index: the new keys and the row of the call that has each, and
         // the bytes of the first key column of those, so that a live row whose
         // first column differs from all of them is passed without encoding.
+        // Only for a first column whose key is a function of its bytes alone:
+        // a Text key folds case and storage form (X7), so Text rows are all
+        // encoded.
+        let raw_filter: Vec<bool> = indexes
+            .iter()
+            .map(|idx| !matches!(idx.kcols.first().map(|k| k.ty), Some(KeyType::Text { .. })))
+            .collect();
         let mut news: Vec<HashMap<Vec<u8>, usize>> = vec![HashMap::new(); indexes.len()];
         let mut firsts: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); indexes.len()];
         for (r, row) in new_rows.iter().enumerate() {
             for (k, idx) in indexes.iter().enumerate() {
                 let raw = self.key_raw(idx, row, has_var)?;
+                let key = self.encode_key(idx, &raw)?;
                 if let Some(at) = raw.iter().position(|c| matches!(c, Raw::Null)) {
                     if idx.no_nulls {
                         return Err(WriteError::KeyViolation(format!(
@@ -773,10 +781,9 @@ impl Table {
                 if !idx.unique {
                     continue;
                 }
-                if let Some(Raw::Bytes(b)) = raw.first() {
+                if let (true, Some(Raw::Bytes(b))) = (raw_filter[k], raw.first()) {
                     firsts[k].insert(b.to_vec());
                 }
-                let key = self.encode_key(idx, &raw)?;
                 if news[k].insert(key, r).is_some() {
                     let shown = self.key_text(s, idx, row);
                     return Err(WriteError::KeyViolation(format!(
@@ -801,7 +808,7 @@ impl Table {
                 if raw.iter().any(|c| matches!(c, Raw::Null)) {
                     continue;
                 }
-                if let Some(Raw::Bytes(b)) = raw.first() {
+                if let (true, Some(Raw::Bytes(b))) = (raw_filter[k], raw.first()) {
                     if !firsts[k].contains(*b) {
                         continue;
                     }

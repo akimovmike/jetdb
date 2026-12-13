@@ -7,13 +7,14 @@ use std::io::Cursor;
 use std::path::Path;
 
 use super::super::edit::{walk, AutoAssign, Op, RowId, Table};
+use super::super::keys::{self, Collation};
 use super::super::pages::{parse_data_page, DataPage, Pages, FLAG_DELETED, FLAG_STUB, FLAG_TARGET};
 use super::super::rows::{raw_row, Encoded, RawRow};
 use super::super::tdef_raw::{self, RawTdef};
 use super::super::{umap, FindingKind, WriteError};
 use super::tests::corpus;
 use super::tests_alloc::{check, check_gate, fault_everywhere, state};
-use super::tests_fixtures::{fixture, FIXTURES};
+use super::tests_fixtures::{fixture, unproven_text, FIXTURES};
 use super::WriteSession;
 use crate::catalog::{find_table, read_catalog};
 use crate::data::{read_table_rows, Value};
@@ -1536,7 +1537,31 @@ fn ops_fault_at_every_write_step_restore_state() {
         let (n, steps) = fault_everywhere(&mut s, |s| s.delete("p2_keyed", &[id]));
         assert_eq!((n, steps >= 2), (1, true), "{name}");
         assert_eq!(tdef_count(&mut s, "p2_keyed"), 60);
-        save(&mut s);
+        // Text-keyed (T6): p2_textkey is keyable too, and its insert, key
+        // update and delete (which encode every key before staging) are
+        // all-or-nothing at every step.
+        let held = tdef_count(&mut s, "p2_textkey");
+        let (id, steps) = fault_everywhere(&mut s, |s| {
+            s.insert("p2_textkey", &[("code", Value::Text("T1".into()))])
+        });
+        assert!(steps >= 2, "{name}: {steps} steps");
+        let (n, steps) = fault_everywhere(&mut s, |s| {
+            s.update("p2_textkey", &[id], &[("code", Value::Text("T2".into()))])
+        });
+        assert_eq!((n, steps >= 1), (1, true), "{name}");
+        let (n, steps) = fault_everywhere(&mut s, |s| s.delete("p2_textkey", &[id]));
+        assert_eq!((n, steps >= 2), (1, true), "{name}");
+        assert_eq!(tdef_count(&mut s, "p2_textkey"), held);
+        let (id, _) = fault_everywhere(&mut s, |s| {
+            s.insert("p2_textkey", &[("code", Value::Text("T3".into()))])
+        });
+        let out = save(&mut s);
+        let back = plain_rows(out, "p2_textkey");
+        assert!(
+            back.iter().any(|r| r[0] == Value::Text("T3".into())),
+            "{name}"
+        );
+        let _ = id;
     }
 }
 
@@ -1651,9 +1676,10 @@ fn update_refuses(t: &Table, set: &[(&str, Value)], words: &[&str]) {
 }
 
 /// P3a B7: the blanket index refusal is gone. An insert and a delete on the
-/// numeric-keyed `p2_keyed` are allowed (the save rebuilds its index); its
-/// text-keyed twin `p2_textkey`, whose keys are not built, still refuses,
-/// naming the index and the column. (Was `refuses_index`, which asserted the
+/// numeric-keyed `p2_keyed` are allowed (the save rebuilds its index). P3b T6:
+/// so are they on its text-keyed twin `p2_textkey`, whose keys are built now;
+/// the twin that still refuses is a code outside the proven set, at the call,
+/// naming the table and the index. (Was `refuses_index`, which asserted the
 /// refusal on both.)
 #[test]
 fn index_refusal_follows_keyable() {
@@ -1672,15 +1698,38 @@ fn index_refusal_follows_keyable() {
 
         let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
         let rows = s.rows("p2_textkey").unwrap().len();
-        refused_with(&mut s, &["p2_textkey", "index", "code", "key"], |s| {
-            s.insert("p2_textkey", &[("code", Value::Text("Q".into()))])
+        let coll = text_coll(&mut s, "p2_textkey");
+        // The twin that still refuses: nothing is staged.
+        let bad = unproven_text(coll, "Q");
+        refused_with(&mut s, &["p2_textkey", "index", "proven"], |s| {
+            s.insert("p2_textkey", &[("code", Value::Text(bad.clone()))])
         });
-        refused_with(&mut s, &["p2_textkey", "index", "code", "key"], |s| {
-            s.delete("p2_textkey", &ids[..1])
-        });
+        // The allowed calls.
+        s.insert("p2_textkey", &[("code", Value::Text("Q".into()))])
+            .unwrap();
+        assert_eq!(s.delete("p2_textkey", &ids[..1]).unwrap(), 1);
         assert_eq!(s.rows("p2_textkey").unwrap().len(), rows, "{name}");
-        save(&mut s);
+        let out = save(&mut s);
+        let back = plain_rows(out, "p2_textkey");
+        assert_eq!(back.len(), rows, "{name}");
+        assert!(
+            back.iter().any(|r| r[0] == Value::Text("Q".into())),
+            "{name}"
+        );
     }
+}
+
+/// The collation of the first Text column of `table`.
+fn text_coll(s: &mut WriteSession, table: &str) -> Collation {
+    let t = Table::load(s, table).unwrap();
+    let n = t
+        .def
+        .columns
+        .iter()
+        .find(|c| c.col_type == ColumnType::Text)
+        .unwrap()
+        .col_num;
+    Collation::of(keys::raw_column(&t.raw, n).unwrap().sort).unwrap()
 }
 
 #[test]
@@ -2209,15 +2258,31 @@ fn setting_indexed_column_follows_keyable() {
         let out = save(&mut s);
         let ids: Vec<i32> = plain_rows(out, "p2_keyed").iter().map(id_of).collect();
         assert!(ids.contains(&1000) && ids.len() == 60, "{name}");
-        // A column of a text key, whose keys the checker does not check.
+        // A column of a text key: its keys are built now (P3b T6), so a free
+        // code goes through; the twin that refuses is a code outside the
+        // proven set, at the call.
         let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
-        refused_with(&mut s, &["p2_textkey", "index", "code"], |s| {
+        let coll = text_coll(&mut s, "p2_textkey");
+        let bad = unproven_text(coll, "Z");
+        refused_with(&mut s, &["p2_textkey", "index", "proven"], |s| {
             s.update(
                 "p2_textkey",
                 &ids[..1],
-                &[("code", Value::Text("Z".into()))],
+                &[("code", Value::Text(bad.clone()))],
             )
         });
+        s.update(
+            "p2_textkey",
+            &ids[..1],
+            &[("code", Value::Text("Z".into()))],
+        )
+        .unwrap();
+        let out = save(&mut s);
+        let codes = plain_rows(out, "p2_textkey");
+        assert!(
+            codes.iter().any(|r| r[0] == Value::Text("Z".into())),
+            "{name}"
+        );
         assert_eq!(s.rows("p2_keyed").unwrap().len(), 60, "{name}");
         save(&mut s);
     }
@@ -3148,6 +3213,171 @@ const SYSTEM_TABLES: [&str; 8] = [
     "MSysRelationships",
 ];
 const PER_NAME: usize = 3;
+
+/// P3b T6: the system tables with Text keys (MSysObjects, MSysAccessStorage)
+/// are keyable now (their keys encode), so only the system-table guard still
+/// refuses an insert, a delete and a key update on them. Counts the tables
+/// whose `keyable` passes: for them the guard is the only refusal.
+#[test]
+fn system_tables_stay_refused_with_text_keys() {
+    let mut sessions: Vec<(String, WriteSession)> = fixture_sessions()
+        .into_iter()
+        .map(|(n, s)| (n.to_string(), s))
+        .collect();
+    for name in ["p3b-jet4.mdb", "p3b-ace12.accdb", "p3b-ace14.accdb"] {
+        if let Some(b) = fixture(name) {
+            sessions.push((name.to_string(), WriteSession::from_bytes(b).unwrap()));
+        }
+    }
+    sessions.extend(corpus_sessions());
+    let (mut keyable_text, mut tables) = (0, 0);
+    for (path, mut s) in sessions {
+        for name in ["MSysObjects", "MSysAccessStorage"] {
+            let Ok(t) = Table::load(&mut s, name) else {
+                continue;
+            };
+            assert!(t.is_system, "{path}: {name}");
+            let has_text = t.raw.real_idxs.iter().any(|i| {
+                i.cols.iter().any(|&(n, _)| {
+                    t.def
+                        .columns
+                        .iter()
+                        .any(|c| c.col_num == n && c.col_type == ColumnType::Text)
+                })
+            });
+            // A table another rule refuses first proves nothing about the guard.
+            if !has_text
+                || t.refuse_table(Op::Insert).is_err()
+                || t.refuse_table(Op::Delete).is_err()
+            {
+                continue;
+            }
+            tables += 1;
+            // Whether the Text keys alone would have let the table through.
+            if s.keyable(&t.name, &t.def, &t.raw).is_ok() {
+                keyable_text += 1;
+            }
+            let words = ["system table", "DDL"];
+            refused_with(&mut s, &words, |s| s.insert(name, &[]));
+            let rows = s.rows(name).unwrap();
+            let Some(first) = rows.first() else { continue };
+            let id = first.0;
+            refused_with(&mut s, &words, |s| s.delete(name, &[id]));
+            // Every Text column of an index, set to its own value.
+            for idx in &t.raw.real_idxs {
+                for &(n, _) in &idx.cols {
+                    let Some(at) = t.def.columns.iter().position(|c| c.col_num == n) else {
+                        continue;
+                    };
+                    if t.def.columns[at].col_type != ColumnType::Text {
+                        continue;
+                    }
+                    let col = t.def.columns[at].name.clone();
+                    let v = first.1[at].clone();
+                    refused_with(&mut s, &words, |s| {
+                        s.update(name, &[id], &[(col.as_str(), v)])
+                    });
+                }
+            }
+        }
+    }
+    println!("{tables} system tables with a Text index, {keyable_text} keyable but for the guard");
+    if tables > 0 {
+        assert!(
+            keyable_text > 0,
+            "no system table with Text keys is keyable"
+        );
+    }
+}
+
+/// P3b T6: a Text index of a sort order other than 1033/0/v0|v1 (1041, an
+/// unknown variant or version) and an index on a Memo column still refuse.
+/// Real tables of the corpus with a Memo index (testIndexCodes* Table11) are
+/// refused for insert and delete. No writable file has a Text index of
+/// another sort order on a user table (the 1041 indexes of vbaJapanese* are on
+/// system tables, which the guard refuses anyway; the p2/p3/p3b fixtures are
+/// 1033), so the sort-order twin alters the raw descriptor of p2_textkey and
+/// calls `keyable`.
+#[test]
+fn refuses_memo_and_unknown_sort_order_keys() {
+    // (1) The altered descriptor: every key column refuses, naming the index.
+    for (name, mut s) in fixture_sessions() {
+        let t = Table::load(&mut s, "p2_textkey").unwrap();
+        s.keyable("p2_textkey", &t.def, &t.raw).unwrap();
+        for (sort, why) in [
+            ([0x11, 0x04, 0, 0], "sort order 1041/0/v0"),
+            ([0x09, 0x04, 1, 0], "sort order 1033/1/v0"),
+            ([0x09, 0x04, 0, 2], "sort order 1033/0/v2"),
+            ([0, 0, 0, 0], "sort order 0/0/v0"),
+        ] {
+            let mut raw = t.raw.clone();
+            let n = t.raw.real_idxs[0].cols[0].0;
+            raw.columns
+                .iter_mut()
+                .find(|c| c.col_num == n)
+                .unwrap()
+                .sort = sort;
+            let m = s.keyable("p2_textkey", &t.def, &raw).unwrap_err();
+            assert!(
+                m.contains("index") && m.contains(why) && m.contains("code"),
+                "{name}: {m}"
+            );
+        }
+        // A Memo column in the index.
+        let mut def = t.def.clone();
+        let n = t.raw.real_idxs[0].cols[0].0;
+        def.columns
+            .iter_mut()
+            .find(|c| c.col_num == n)
+            .unwrap()
+            .col_type = ColumnType::Memo;
+        let m = s.keyable("p2_textkey", &def, &t.raw).unwrap_err();
+        assert!(m.contains("index") && m.contains("Memo"), "{name}: {m}");
+    }
+    // (2) Real tables of the corpus.
+    let mut seen = Vec::new();
+    for (path, mut s) in corpus_sessions() {
+        let catalog = read_catalog(&mut s.reader).unwrap();
+        for e in catalog
+            .iter()
+            .filter(|e| e.object_type == crate::format::ObjectType::Table)
+        {
+            let Ok(t) = Table::load(&mut s, &e.name) else {
+                continue;
+            };
+            if t.is_system || t.refuse_table(Op::Insert).is_err() {
+                continue;
+            }
+            let unkeyed = t.raw.real_idxs.iter().find_map(|idx| {
+                idx.cols.iter().find_map(|&(n, order)| {
+                    let col = t.def.columns.iter().find(|c| c.col_num == n).unwrap();
+                    keys::raw_column(&t.raw, n)
+                        .and_then(|r| keys::key_column(col, r, t.def.text_encoding, order))
+                        .err()
+                })
+            });
+            let Some(why) = unkeyed else {
+                continue;
+            };
+            seen.push(format!("{path}: {}: {why}", e.name));
+            let name = e.name.clone();
+            let words = [name.as_str(), "index"];
+            refused_with(&mut s, &words, |s| s.insert(&name, &[]));
+            let rows = s.rows(&name).unwrap();
+            if let Some(first) = rows.first() {
+                let id = first.0;
+                refused_with(&mut s, &words, |s| s.delete(&name, &[id]));
+            }
+        }
+    }
+    println!("tables with an unkeyable index: {seen:#?}");
+    if !seen.is_empty() {
+        assert!(
+            seen.iter().any(|m| m.ends_with("Memo column")),
+            "no table with a Memo index: {seen:#?}"
+        );
+    }
+}
 
 #[test]
 fn refuses_system_table_insert_delete_key_update() {

@@ -667,22 +667,12 @@ impl WriteSession {
                             c.name, c.col_type
                         )
                     })?;
-                match k.ty {
-                    KeyType::BigInt => {
-                        return Err(format!(
-                            "index {label} column {} is a {:?} column, whose keys are not built \
-                             yet",
-                            c.name, c.col_type
-                        ))
-                    }
-                    KeyType::Text { .. } => {
-                        return Err(format!(
-                            "index {label} column {} is a Text column, whose keys are not \
-                             written yet",
-                            c.name
-                        ))
-                    }
-                    _ => {}
+                if k.ty == KeyType::BigInt {
+                    return Err(format!(
+                        "index {label} column {} is a {:?} column, whose keys are not built \
+                         yet",
+                        c.name, c.col_type
+                    ));
                 }
             }
         }

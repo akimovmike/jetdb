@@ -366,9 +366,23 @@ fn edit_dry_run_writes_nothing_and_runs_gate() {
             "code=Q100",
             "--dry-run",
         ]);
-        // B7: the numeric-keyed p2_keyed is allowed now; the text-keyed
-        // p2_textkey (keys not built yet) still refuses, naming its index.
-        assert!(failed(&o, 1).contains("index"));
+        // B7: the numeric-keyed p2_keyed is allowed; so is (P3b T6) the
+        // text-keyed p2_textkey, whose keys are built now.
+        assert!(ok(&o).starts_with("would insert 1 row"));
+        // A code outside the proven set (U+00C6) still refuses, naming the
+        // index, as the real run does.
+        let o = run(&[
+            "edit",
+            s(&src),
+            "insert",
+            "-t",
+            "p2_textkey",
+            "--set",
+            "code=\u{C6}1",
+            "--dry-run",
+        ]);
+        let err = failed(&o, 1);
+        assert!(err.contains("p2_textkey") && err.contains("index"), "{err}");
 
         // So does the save check: a database that carries a finding in its
         // own table is refused by a dry run as by a save.
@@ -650,10 +664,29 @@ fn edit_refuses_system_table() {
 fn edit_refusal_message_names_guard() {
     each_fixture!("guard", |src, dir| {
         let out = dir.join("out.mdb");
-        // The key column of an index that is not keyable (text keys): the
-        // library names the guard. (B7: the numeric key of p2_keyed is
-        // allowed now.)
+        // The key column of a text-keyed table (P3b T6: keyable now, so a
+        // free code goes through; a code outside the proven set is refused
+        // at the call, and the library names the index).
         let o = edit(
+            &src,
+            &out,
+            &[
+                "update",
+                "-t",
+                "p2_textkey",
+                "--where",
+                "code=K001",
+                "--set",
+                "code=\u{C6}999",
+            ],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.starts_with("jetdb: ") && err.contains("p2_textkey") && err.contains("index"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        ok(&edit(
             &src,
             &out,
             &[
@@ -665,12 +698,10 @@ fn edit_refusal_message_names_guard() {
                 "--set",
                 "code=K999",
             ],
-        );
-        let err = failed(&o, 1);
-        assert!(
-            err.starts_with("jetdb: ") && err.contains("p2_textkey") && err.contains("index"),
-            "{err}"
-        );
+        ));
+        let (_, rows) = table_rows(&out, "p2_textkey");
+        assert!(rows.iter().any(|r| r[0] == "K999") && !rows.iter().any(|r| r[0] == "K001"));
+        fs::remove_file(&out).unwrap();
         // A database that carries a finding in the table is refused at the
         // operation, naming the finding.
         let bad = dir.join("bad.mdb");
@@ -1015,26 +1046,50 @@ fn edit_update_key_column() {
 }
 
 #[test]
-fn edit_text_keyed_table_still_refuses_insert() {
+fn edit_text_keyed_table_inserts_and_refuses_unproven_unit() {
     each_fixture!("text_keyed", |src, dir| {
         let out = dir.join("out.mdb");
-        let o = edit(
+        // P3b T6: the Text keys of p2_textkey are built, so insert, delete and
+        // a key update go through and the output reads back.
+        ok(&edit(
             &src,
             &out,
             &["insert", "-t", "p2_textkey", "--set", "code=ZZZ"],
+        ));
+        let (_, rows) = table_rows(&out, "p2_textkey");
+        assert!(rows.iter().any(|r| r[0] == "ZZZ"));
+        let before = rows.len();
+        // A case twin of a live code is a duplicate key, nothing is written.
+        let out2 = dir.join("out2.mdb");
+        let o = edit(
+            &out,
+            &out2,
+            &["insert", "-t", "p2_textkey", "--set", "code=zzz"],
+        );
+        let err = failed(&o, 1);
+        assert!(
+            err.contains("p2_textkey") && err.contains("already held"),
+            "{err}"
+        );
+        assert!(!out2.exists());
+        ok(&edit(
+            &out,
+            &out2,
+            &["delete", "-t", "p2_textkey", "--where", "code=K001"],
+        ));
+        assert_eq!(table_rows(&out2, "p2_textkey").1.len(), before - 1);
+        // The twin that still refuses: a code outside the proven set.
+        let out3 = dir.join("out3.mdb");
+        let o = edit(
+            &src,
+            &out3,
+            &["insert", "-t", "p2_textkey", "--set", "code=\u{C6}1"],
         );
         let err = failed(&o, 1);
         assert!(
             err.starts_with("jetdb: ") && err.contains("p2_textkey") && err.contains("index"),
             "{err}"
         );
-        assert!(!out.exists());
-        let o = edit(
-            &src,
-            &out,
-            &["delete", "-t", "p2_textkey", "--where", "code=K001"],
-        );
-        assert!(failed(&o, 1).contains("index"));
-        assert!(!out.exists());
+        assert!(!out3.exists());
     });
 }

@@ -65,7 +65,9 @@ fn p2_fixtures_open_and_select() {
             let (_, keyed) = raw(&mut s, "p2_keyed");
             assert_eq!((keyed.num_rows, keyed.real_idxs.len()), (60, 1), "{name}");
 
-            // p2_textkey carries findings, all of them about its (text) index.
+            // With nothing proven, p2_textkey carries findings, all of them
+            // about its (text) index (`p2_textkey_is_checked_once_proven` has
+            // the production side).
             let textkey: Vec<_> = s
                 .source_report
                 .findings
@@ -101,6 +103,64 @@ fn p2_fixtures_open_and_select() {
             );
         }
     });
+}
+
+/// A unit above ASCII that is outside the proven set of `coll`, taken from
+/// the generated limits (not picked by hand). Asserted outside the set.
+pub(super) fn unproven_unit(coll: Collation) -> u16 {
+    use super::super::collate::proven::{limits_of, Limit};
+    use super::super::collate::Param;
+    let ranges = match limits_of(coll).iter().find(|(p, _)| *p == Param::Unit) {
+        Some(&(_, Limit::Set(r))) => r,
+        other => panic!("{coll:?}: no Unit set: {other:?}"),
+    };
+    let inside = |u: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
+    let u = (0x80u32..0xD800)
+        .find(|&u| !inside(u))
+        .expect("a unit outside the set");
+    assert!(!inside(u), "{coll:?}: U+{u:04X} is in the proven set");
+    u as u16
+}
+
+/// `prefix` and the unproven unit of `coll`, as text.
+pub(super) fn unproven_text(coll: Collation, prefix: &str) -> String {
+    let u = char::from_u32(u32::from(unproven_unit(coll))).unwrap();
+    format!("{prefix}{u}")
+}
+
+/// Production table: the Text keys of p2_textkey are inside the proven set, so
+/// the source holds no finding about it, and its index is checked.
+#[test]
+fn p2_textkey_is_checked_once_proven() {
+    for (name, version) in FIXTURES {
+        let Some(bytes) = fixture(name) else { continue };
+        let mut s = WriteSession::from_bytes(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(s.reader.header().version, version, "{name}");
+        let found: Vec<_> = s
+            .source_report
+            .findings
+            .iter()
+            .filter(|f| f.object.as_deref() == Some("p2_textkey"))
+            .collect();
+        assert!(found.is_empty(), "{name}: {found:?}");
+        let scope = &s.source_report.index_scopes[&("p2_textkey".to_string(), 0)];
+        assert!(scope.checked, "{name}");
+        // Jet4 is General legacy; the ACE14 file is General (v1).
+        let (_, r) = raw(&mut s, "p2_textkey");
+        let want = if version == JetVersion::Jet4 {
+            Collation::GenLegacy
+        } else {
+            Collation::General
+        };
+        for c in &r.columns {
+            assert_eq!(
+                Collation::of(c.sort),
+                Some(want),
+                "{name} col {}",
+                c.col_num
+            );
+        }
+    }
 }
 
 /// `(file, version)` of each P3 fixture, built by Access through
@@ -219,8 +279,7 @@ enum WantSweep {
 
 /// What a unique Text index did with the second value of a probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // `Accepted` is read by the text-key write tests (text-key writes)
-enum Probe {
+pub(super) enum Probe {
     Accepted,
     Refused,
 }
@@ -240,7 +299,7 @@ const P3B_TEXT_ROWS: usize = 3001;
 /// What Access did with the probes (make-p3b-fixtures.ps1 `PROBE` lines, 2026-12-12):
 /// the same in every format. A case twin, a trailing-space twin and "" vs " " are
 /// duplicates of a unique index (their keys are equal); U+0186 and U+0254 are not.
-const PROBES: [Probe; 4] = [
+pub(super) const PROBES: [Probe; 4] = [
     Probe::Refused,  // case_twin: "abc" then "ABC"
     Probe::Refused,  // trailing_space: "abc" then "abc  "
     Probe::Accepted, // case_pair_0186_0254: U+0186 then U+0254 (F5)
@@ -285,7 +344,7 @@ const P3B_FIXTURES: [P3bFixture; 3] = [
 
 /// The live rows of `table`: the raw variable bytes of its `columns`
 /// (`None` = null), as `key_columns` reads them.
-fn raw_var_values(
+pub(super) fn raw_var_values(
     s: &mut WriteSession,
     table: &str,
     columns: &[&str],
@@ -328,7 +387,7 @@ fn raw_var_values(
 }
 
 /// Jet4 and ACE store a compressed Text value as `FF FE` + one byte per char.
-fn is_compressed(bytes: &[u8]) -> bool {
+pub(super) fn is_compressed(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xFE])
 }
 

@@ -9,12 +9,13 @@
 use std::collections::BTreeMap;
 
 use super::super::encode::encode;
+use super::super::keys::Collation;
 use super::super::pages::{add_row, empty_data_page, set_flags, FLAG_DELETED};
-use super::super::rows::RawRow;
+use super::super::rows::{Encoded, RawRow};
 use super::super::tests::{load, reader};
 use super::super::{Finding, FindingKind, Severity};
 use super::tests_alloc::state;
-use super::tests_fixtures::{fixture, FIXTURES, P3_FIXTURES};
+use super::tests_fixtures::{fixture, unproven_text, FIXTURES, P3_FIXTURES};
 use super::*;
 
 type Key = (String, u16);
@@ -36,7 +37,7 @@ fn save_bytes(s: &mut WriteSession) -> Result<Vec<u8>, WriteError> {
     Ok(out)
 }
 
-fn info(s: &mut WriteSession, table: &str) -> (u32, RawTdef, TableDef) {
+pub(super) fn info(s: &mut WriteSession, table: &str) -> (u32, RawTdef, TableDef) {
     let tdef = find_table(&read_catalog(&mut s.reader).unwrap(), table)
         .unwrap()
         .table_page;
@@ -70,7 +71,7 @@ fn seeded(def: &TableDef, seed: i64) -> Vec<(String, Value)> {
         .collect()
 }
 
-fn bump_count(s: &mut WriteSession, tdef: u32, delta: i64) {
+pub(super) fn bump_count(s: &mut WriteSession, tdef: u32, delta: i64) {
     let mut page = s.reader.read_page_copy(tdef).unwrap();
     let n = i64::from(u32::from_le_bytes(page[16..20].try_into().unwrap())) + delta;
     page[16..20].copy_from_slice(&(n as u32).to_le_bytes());
@@ -106,8 +107,50 @@ fn raw_add(s: &mut WriteSession, table: &str, seeds: impl IntoIterator<Item = i6
     .unwrap();
 }
 
+/// Add one row of `values` to `table` as bytes (like `raw_add`, but the
+/// columns are given, so a value the API would refuse or not key can go in).
+pub(super) fn raw_add_row(s: &mut WriteSession, table: &str, values: &[(&str, Value)]) {
+    let (_, _, def) = info(s, table);
+    let encoded: Vec<(&str, Encoded)> = values
+        .iter()
+        .map(|(name, v)| {
+            let col = def.columns.iter().find(|c| c.name == *name).unwrap();
+            (*name, encode(col, v).unwrap())
+        })
+        .collect();
+    raw_add_encoded(s, table, &encoded);
+}
+
+/// `raw_add_row` with the column bytes given too: a Text value stored
+/// compressed (`FF FE` + one byte per char), as Access does, goes in as
+/// `Encoded::Var`.
+pub(super) fn raw_add_encoded(s: &mut WriteSession, table: &str, values: &[(&str, Encoded)]) {
+    let (tdef, raw, def) = info(s, table);
+    s.staged(|s| {
+        let mut row = RawRow::empty(&def, raw.max_cols, raw.var_cols)?;
+        for (name, e) in values {
+            let col = def.columns.iter().find(|c| c.name == *name).unwrap();
+            row.set(table, col, e.clone())?;
+        }
+        let bytes = row.to_bytes();
+        let page_no = s.place_row(
+            raw.owned_map,
+            raw.free_map,
+            tdef,
+            bytes.len(),
+            empty_data_page(4096, tdef),
+        )?;
+        let mut page = s.reader.read_page_copy(page_no)?;
+        add_row(&mut page, &bytes, 0)?;
+        s.reader.write_page(page_no, page)?;
+        bump_count(s, tdef, 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Flag the rows `ids` of `table` deleted (plain rows only), count them off.
-fn raw_delete(s: &mut WriteSession, table: &str, ids: &[RowId]) {
+pub(super) fn raw_delete(s: &mut WriteSession, table: &str, ids: &[RowId]) {
     let (tdef, _, _) = info(s, table);
     let mut by_page: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     for id in ids {
@@ -323,10 +366,16 @@ fn save_leaves_session_unchanged() {
             "{name}: a refused save changed the session"
         );
     }
-    // A save refused by the rebuild itself.
+    // A save refused by the rebuild itself: a raw-added row whose code is
+    // outside the proven set cannot be keyed.
     for (name, _) in FIXTURES {
         let Some(mut s) = open(name) else { continue };
-        raw_add(&mut s, "p2_textkey", [500]);
+        let coll = Collation::of(info(&mut s, "p2_textkey").1.columns[0].sort).unwrap();
+        raw_add_row(
+            &mut s,
+            "p2_textkey",
+            &[("code", Value::Text(unproven_text(coll, "Q")))],
+        );
         let before = state(&mut s);
         assert!(save_bytes(&mut s).is_err(), "{name}");
         assert!(state(&mut s) == before, "{name}");
@@ -615,12 +664,56 @@ fn rebuild_to_and_from_empty() {
     }
 }
 
+/// P3b T6: a key-dirty Text index is rebuilt now (its keys are in the proven
+/// set), and the save passes with the index `checked`. A value outside the
+/// proven set, or an unproven table, still refuses the save and writes
+/// nothing. (Was: the rebuild refused every Text index.)
 #[test]
 fn rebuild_refuses_key_dirty_text_index() {
-    for (name, _) in FIXTURES {
+    for (name, version) in FIXTURES {
         let Some(mut s) = open(name) else { continue };
+        let coll = Collation::of(info(&mut s, "p2_textkey").1.columns[0].sort).unwrap();
+        let _ = version;
         let index = s.table_def("p2_textkey").unwrap().indexes[0].name.clone();
-        raw_add(&mut s, "p2_textkey", [500]);
+        let src = s.source_report.clone();
+        let rows_before = s.rows("p2_textkey").unwrap().len();
+
+        // The twin that still refuses: nothing proven (the old behaviour).
+        raw_add_row(&mut s, "p2_textkey", &[("code", Value::Text("ZZ9".into()))]);
+        let before = state(&mut s);
+        crate::write::collate::proven::nothing_proven(|| {
+            let m = text_of(save_bytes(&mut s).unwrap_err());
+            assert!(
+                m.contains("p2_textkey") && m.contains(&index),
+                "{name}: {m}"
+            );
+        });
+        assert!(state(&mut s) == before, "{name}: something was written");
+        assert!(!s.reader.in_scope());
+
+        // The proven set: the save rebuilds the index, and it is checked.
+        let want = keys("p2_textkey", 1);
+        assert_eq!(rebuilt_now(&mut s).unwrap(), want, "{name}");
+        let out = save_bytes(&mut s).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_clean(&src, &out, &want, name);
+        assert!(
+            state(&mut s) == before,
+            "{name}: the save changed the session"
+        );
+        let mut reopened = WriteSession::from_bytes(out).unwrap();
+        assert_eq!(
+            reopened.rows("p2_textkey").unwrap().len(),
+            rows_before + 1,
+            "{name}"
+        );
+
+        // The twin that still refuses: a code outside the proven set. The row
+        // cannot be keyed, so the rebuild refuses and nothing is written.
+        raw_add_row(
+            &mut s,
+            "p2_textkey",
+            &[("code", Value::Text(unproven_text(coll, "Q")))],
+        );
         let before = state(&mut s);
         let m = text_of(save_bytes(&mut s).unwrap_err());
         assert!(
@@ -629,17 +722,79 @@ fn rebuild_refuses_key_dirty_text_index() {
         );
         assert!(state(&mut s) == before, "{name}: something was written");
         assert!(!s.reader.in_scope());
-        // With no finding of the source about it, the text key alone makes
-        // the table not keyable.
-        s.source_report
+    }
+}
+
+/// An old row outside the proven set is an unkeyed row of the source: the
+/// fsck of the file says `IndexKeyUnchecked`, and `keyable` refuses the table
+/// for insert, delete and key update (census B15). Another table of the same
+/// file is not held back, and a non-key update is the P2 path.
+#[test]
+fn old_row_outside_proven_set_refuses_table() {
+    for (name, _) in FIXTURES {
+        let Some(mut s) = open(name) else { continue };
+        let coll = Collation::of(info(&mut s, "p2_textkey").1.columns[0].sort).unwrap();
+        // A file that holds the row and an index entry for it, as one written
+        // by an engine that knows the key (all_proven stands for it): jetdb
+        // with the production table cannot key that row.
+        let bytes = crate::write::collate::proven::all_proven(|| {
+            raw_add_row(
+                &mut s,
+                "p2_textkey",
+                &[("code", Value::Text(unproven_text(coll, "Q")))],
+            );
+            save_bytes(&mut s).unwrap_or_else(|e| panic!("{name}: {e}"))
+        });
+        let mut s = match WriteSession::from_bytes(bytes) {
+            Ok(s) => s,
+            Err(WriteError::Refused(f)) => panic!("{name}: {f:#?}"),
+            Err(e) => panic!("{name}: {e}"),
+        };
+        let about: Vec<_> = s
+            .source_report
             .findings
-            .retain(|f| f.object.as_deref() != Some("p2_textkey"));
-        let m = text_of(save_bytes(&mut s).unwrap_err());
+            .iter()
+            .filter(|f| f.object.as_deref() == Some("p2_textkey"))
+            .collect();
+        assert!(!about.is_empty(), "{name}: no finding about the old row");
         assert!(
-            m.contains("p2_textkey") && m.contains(&index),
-            "{name}: {m}"
+            about
+                .iter()
+                .all(|f| f.kind == FindingKind::IndexKeyUnchecked && f.index == Some(0)),
+            "{name}: {about:?}"
         );
-        assert!(state(&mut s) == before, "{name}: something was written");
+        let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
+        let words = ["p2_textkey", "IndexKeyUnchecked", "could not be keyed"];
+        let before = state(&mut s);
+        for m in [
+            text_of(
+                s.insert("p2_textkey", &[("code", Value::Text("A1".into()))])
+                    .unwrap_err(),
+            ),
+            text_of(s.delete("p2_textkey", &ids[..1]).unwrap_err()),
+            text_of(
+                s.update(
+                    "p2_textkey",
+                    &ids[..1],
+                    &[("code", Value::Text("A2".into()))],
+                )
+                .unwrap_err(),
+            ),
+        ] {
+            for w in words {
+                assert!(m.contains(w), "{name}: {m:?} lacks {w:?}");
+            }
+        }
+        assert!(state(&mut s) == before, "{name}: a refusal wrote");
+        // A non-key update is the P2 path, and another table is untouched.
+        s.update(
+            "p2_textkey",
+            &ids[..1],
+            &[("name", Value::Text("renamed".into()))],
+        )
+        .unwrap();
+        s.insert("p2_keyed", &[("id", Value::Long(1000))]).unwrap();
+        save_bytes(&mut s).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
 

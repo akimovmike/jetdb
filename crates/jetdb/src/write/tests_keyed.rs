@@ -6,16 +6,25 @@
 //! fsck + gate must pass with every rebuilt index `checked`, and a reopen
 //! through the plain read API.
 
+use std::collections::BTreeSet;
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use super::super::edit::walk;
 use super::super::fsck::fsck;
+use super::super::keys::{Collation, KeyColumn, KeyType, Raw};
+use super::super::rows::Encoded;
 use super::super::{FindingKind, Severity};
 use super::tests_alloc::{fault_everywhere, state};
-use super::tests_fixtures::{fixture, P3_FIXTURES};
+use super::tests_fixtures::{
+    fixture, is_compressed, raw_var_values, unproven_text, Probe, FIXTURES, P3_FIXTURES, PROBES,
+};
+use super::tests_rebuild::{raw_add_encoded, raw_delete};
 use super::*;
 use crate::data::read_table_rows;
+use crate::encoding::TextEncoding;
 use crate::file::PageReader;
+use crate::format::index_flags;
 
 fn p3() -> Vec<(&'static str, Vec<u8>)> {
     P3_FIXTURES
@@ -754,27 +763,59 @@ fn autonumber_pk_insert_passes_null_check() {
 
 // -- not keyable --------------------------------------------------------------
 
+/// P3b T6: `p2_textkey` is keyable (its Text keys are in the proven set), so
+/// insert, delete and key update go through. The twins that still refuse, at
+/// the call and with the session byte-identical: a code outside the proven
+/// set, and the same table opened with nothing proven (an unproven collation).
+/// (Was: every call on a Text-keyed table refused.)
 #[test]
 fn refuses_text_keyed_insert() {
-    for (name, bytes) in super::tests_fixtures::FIXTURES
-        .iter()
-        .filter_map(|&(n, _)| fixture(n).map(|b| (n, b)))
-    {
+    for (name, bytes) in p2() {
         let mut s = session(&bytes);
         let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
-        let words = ["p2_textkey", "index", "code", "Text"];
+        let coll = text_collation(&mut s, "p2_textkey");
+        let bad = unproven_text(coll, "Q");
+        let words = ["p2_textkey", "index", "proven"];
         refused_with(&mut s, &words, |s| {
-            s.insert("p2_textkey", &[("code", Value::Text("QQ".into()))])
+            s.insert("p2_textkey", &[("code", Value::Text(bad.clone()))])
         });
-        refused_with(&mut s, &words, |s| s.delete("p2_textkey", &ids[..1]));
         refused_with(&mut s, &words, |s| {
             s.update(
                 "p2_textkey",
                 &ids[..1],
-                &[("code", Value::Text("QQ".into()))],
+                &[("code", Value::Text(bad.clone()))],
             )
         });
-        let _ = name;
+        s.insert("p2_textkey", &[("code", Value::Text("QQ".into()))])
+            .unwrap();
+        s.update(
+            "p2_textkey",
+            &ids[..1],
+            &[("code", Value::Text("QR".into()))],
+        )
+        .unwrap();
+        assert_eq!(s.delete("p2_textkey", &ids[1..2]).unwrap(), 1);
+        let out = save(&mut s);
+        verify_text(&out, &["p2_textkey"]);
+        assert_eq!(read_back(&out, "p2_textkey").len(), ids.len(), "{name}");
+
+        // Nothing proven: the source has a finding about the index, so the
+        // table is not keyable and every call refuses.
+        super::super::collate::proven::nothing_proven(|| {
+            let mut s = session(&bytes);
+            let words = ["p2_textkey", "index", "finding"];
+            refused_with(&mut s, &words, |s| {
+                s.insert("p2_textkey", &[("code", Value::Text("QQ".into()))])
+            });
+            refused_with(&mut s, &words, |s| s.delete("p2_textkey", &ids[..1]));
+            refused_with(&mut s, &words, |s| {
+                s.update(
+                    "p2_textkey",
+                    &ids[..1],
+                    &[("code", Value::Text("QQ".into()))],
+                )
+            });
+        });
     }
 }
 
@@ -1090,5 +1131,897 @@ fn keyed_ops_fault_at_every_write_step_restore_state() {
         // `walk` still sees one row there.
         let t = edit::Table::load(&mut s, "k_empty").unwrap();
         assert_eq!(walk(&mut s, &t).unwrap().len(), 1);
+    }
+}
+
+// -- text keys (P3b T6) --------------------------------------------------------
+//
+// The committed fixtures carry the core assertions: `p2_textkey` of p2-jet4
+// (General legacy) and p2-ace14 (General, sort order version 1), a Text(10)
+// primary key. The local-only p3b files supply what they alone have: `t_text`'s
+// composite unique (Long, Text) index and its big trees. Access built t_text
+// with values outside the proven set, so its source fsck refuses the table:
+// `clean_t_text` deletes the rows that cannot be keyed (raw, the way a P2
+// test edits) and saves, once per file, and the tests start from that output.
+
+const P3B_FILES: [&str; 3] = ["p3b-jet4.mdb", "p3b-ace12.accdb", "p3b-ace14.accdb"];
+
+fn p2() -> Vec<(&'static str, Vec<u8>)> {
+    FIXTURES
+        .into_iter()
+        .filter_map(|(name, _)| fixture(name).map(|b| (name, b)))
+        .collect()
+}
+
+/// `t_text` of each p3b file that is present, with the rows that cannot be
+/// keyed deleted and every index rebuilt (a file the checker fully verifies).
+fn clean_t_text() -> &'static [(&'static str, Vec<u8>)] {
+    static CLEAN: OnceLock<Vec<(&'static str, Vec<u8>)>> = OnceLock::new();
+    CLEAN.get_or_init(|| {
+        P3B_FILES
+            .iter()
+            .filter_map(|&name| fixture(name).map(|b| (name, scrub_t_text(name, &b))))
+            .collect()
+    })
+}
+
+/// The two cohorts of `clean_t_text` the tests that save again use: ACE12
+/// (General legacy, a file with no sweep tables) and ACE14 (General); the
+/// insert test runs all three.
+fn clean_t_text_two() -> impl Iterator<Item = &'static (&'static str, Vec<u8>)> {
+    clean_t_text().iter().filter(|(n, _)| !n.contains("jet4"))
+}
+
+fn scrub_t_text(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut s = session(bytes);
+    // Every index as a plain one: the pass asks only whether a row keys, so
+    // it need not walk the table once per row for uniqueness.
+    let mut t = edit::Table::load(&mut s, "t_text").unwrap();
+    for idx in &mut t.raw.real_idxs {
+        idx.flags &= !(index_flags::UNIQUE | index_flags::REQUIRED);
+    }
+    t.raw.logical.clear();
+    let mut bad = Vec::new();
+    let mut all = 0;
+    for e in walk(&mut s, &t).unwrap() {
+        assert!(e.target.is_none(), "{name}: a moved row");
+        all += 1;
+        match t.check_keys(&mut s, &[&e.bytes], &BTreeSet::new()) {
+            Ok(()) => {}
+            Err(WriteError::Unsupported(_)) => bad.push(e.id),
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+    assert!(
+        !bad.is_empty() && bad.len() < all / 2,
+        "{name}: {} of {all}",
+        bad.len()
+    );
+    raw_delete(&mut s, "t_text", &bad);
+    s.source_report
+        .findings
+        .retain(|f| f.object.as_deref() != Some("t_text"));
+    let out = save(&mut s);
+    verify_text(&out, &["t_text"]);
+    out
+}
+
+/// `fsck` of a saved output: no finding about any of `tables`, and every real
+/// index of each compared with its rows (`checked`): no Text index of them is
+/// left `IndexKeyUnchecked`.
+fn verify_text(out: &[u8], tables: &[&str]) -> super::super::FsckReport {
+    let mut reader = PageReader::open_reader(Cursor::new(out.to_vec())).unwrap();
+    let rep = fsck(&mut reader).unwrap();
+    assert!(rep.save_eligible);
+    let bad: Vec<_> = rep
+        .findings
+        .iter()
+        .filter(|f| f.object.as_deref().is_some_and(|o| tables.contains(&o)))
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    for table in tables {
+        let scopes: Vec<_> = rep
+            .index_scopes
+            .iter()
+            .filter(|((t, _), _)| t == table)
+            .collect();
+        assert!(!scopes.is_empty(), "{table} has no index");
+        for ((t, i), scope) in scopes {
+            assert!(scope.checked, "{t} index {i} is not checked");
+        }
+    }
+    rep
+}
+
+fn text_collation(s: &mut WriteSession, table: &str) -> Collation {
+    let t = edit::Table::load(s, table).unwrap();
+    let n = t.raw.real_idxs[0].cols[0].0;
+    Collation::of(keys::raw_column(&t.raw, n).unwrap().sort).unwrap()
+}
+
+fn code_value(c: &str) -> [(&'static str, Value); 1] {
+    [("code", Value::Text(c.into()))]
+}
+
+fn texts(rows: &[Vec<Value>], col: usize) -> BTreeSet<String> {
+    rows.iter()
+        .filter_map(|r| match &r[col] {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The length of the key of `text` alone in a Text column of `coll`.
+fn text_key_len(coll: Collation, text: &str) -> Result<usize, String> {
+    let col = KeyColumn {
+        ty: KeyType::Text {
+            coll,
+            enc: TextEncoding::Unicode,
+        },
+        ascending: true,
+    };
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    keys::encode(&[col], &[Raw::Bytes(&units)]).map(|k| k.len())
+}
+
+/// `(unit, count)`: `"dddd" + unit * count` has a key of 450 to 500 bytes
+/// (4 digits and the unit repeated), and 255 of the unit are over 510 (X8).
+fn long_unit(coll: Collation) -> (char, usize) {
+    for c in '!'..='~' {
+        if !text_key_len(coll, &c.to_string().repeat(255)).is_err_and(|e| e.contains("510")) {
+            continue;
+        }
+        for n in (100..=250).rev() {
+            let t = format!("0000{}", c.to_string().repeat(n));
+            if text_key_len(coll, &t).is_ok_and(|l| (450..=500).contains(&l)) {
+                return (c, n);
+            }
+        }
+    }
+    panic!("{coll:?}: no unit makes a 450..500 byte key");
+}
+
+/// The level byte of the root of the index of `scope`.
+fn root_level(out: &[u8], rep: &super::super::FsckReport, table: &str, i: usize) -> u8 {
+    let root = rep.index_scopes[&(table.to_string(), i as u16)].root;
+    let mut r = PageReader::open_reader(Cursor::new(out.to_vec())).unwrap();
+    r.read_page_copy(root).unwrap()[26]
+}
+
+fn t_text_row(id: i32, s: &str, n: Option<i32>) -> Vec<(&'static str, Value)> {
+    vec![
+        ("id", Value::Long(id)),
+        ("s", Value::Text(s.into())),
+        ("n", n.map_or(Value::Null, Value::Long)),
+        ("su", Value::Text(s.into())),
+        (
+            "t",
+            Value::Text(format!("t-{}", s.chars().take(20).collect::<String>())),
+        ),
+        (
+            "tc",
+            Value::Text(format!("TC-{}", s.chars().take(20).collect::<String>())),
+        ),
+    ]
+}
+
+#[test]
+fn insert_into_text_keyed_table_saves_and_index_equals_rows() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let before = read_back(&save(&mut s), "p2_textkey");
+        let added = ["A1", "Z9", "a2", "éa", "ñ", "K0010", "zz zz"];
+        for c in added {
+            s.insert(
+                "p2_textkey",
+                &[
+                    ("code", Value::Text(c.into())),
+                    ("name", Value::Text(format!("n-{c}"))),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{name} {c}: {e}"));
+        }
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["p2_textkey"]);
+        assert_eq!(
+            rep.index_scopes
+                .keys()
+                .filter(|(t, _)| t == "p2_textkey")
+                .count(),
+            1
+        );
+        let back = read_back(&out, "p2_textkey");
+        assert_eq!(back.len(), before.len() + added.len(), "{name}");
+        let got = texts(&back, 0);
+        for c in added {
+            assert!(got.contains(c), "{name}: {c}");
+        }
+        // The other tables of the file are as they were.
+        assert_eq!(read_back(&out, "p2_keyed").len(), 60, "{name}");
+    }
+    for (name, bytes) in clean_t_text() {
+        let mut s = session(bytes);
+        let before = s.rows("t_text").unwrap().len();
+        let rows = [
+            t_text_row(90_001, "pk new 1", Some(1)),
+            // The same n with another s: the composite key differs in its
+            // Text column only.
+            t_text_row(90_002, "pk new 2", Some(1)),
+            t_text_row(90_003, "éé", None),
+            t_text_row(90_004, "Pk New 3", Some(7)),
+        ];
+        for r in &rows {
+            s.insert("t_text", r)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // A null in the IGNORE_NULLS index and a null in every nullable column.
+        s.insert(
+            "t_text",
+            &[
+                ("id", Value::Long(90_005)),
+                ("s", Value::Text("only s".into())),
+            ],
+        )
+        .unwrap();
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["t_text"]);
+        assert_eq!(
+            rep.index_scopes
+                .keys()
+                .filter(|(t, _)| t == "t_text")
+                .count(),
+            5
+        );
+        let back = read_back(&out, "t_text");
+        assert_eq!(back.len(), before + 5, "{name}");
+        assert!(texts(&back, 1).contains("pk new 2"), "{name}");
+    }
+}
+
+#[test]
+fn delete_from_text_keyed_table() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let all = s.rows("p2_textkey").unwrap();
+        let ids: Vec<RowId> = all.iter().map(|r| r.0).take(7).collect();
+        assert_eq!(s.delete("p2_textkey", &ids).unwrap(), 7);
+        let out = save(&mut s);
+        verify_text(&out, &["p2_textkey"]);
+        let back = read_back(&out, "p2_textkey");
+        assert_eq!(back.len(), all.len() - 7, "{name}");
+        // A deleted code is free again.
+        let gone = match &all[0].1[0] {
+            Value::Text(t) => t.clone(),
+            o => panic!("{o:?}"),
+        };
+        assert!(!texts(&back, 0).contains(&gone), "{name}");
+        s.insert("p2_textkey", &code_value(&gone)).unwrap();
+        // Everything: the index is an empty root leaf.
+        let ids: Vec<RowId> = s.rows("p2_textkey").unwrap().iter().map(|r| r.0).collect();
+        s.delete("p2_textkey", &ids).unwrap();
+        let out = save(&mut s);
+        verify_text(&out, &["p2_textkey"]);
+        assert!(read_back(&out, "p2_textkey").is_empty(), "{name}");
+    }
+    for (name, bytes) in clean_t_text_two() {
+        let mut s = session(bytes);
+        let all = s.rows("t_text").unwrap();
+        let ids: Vec<RowId> = all.iter().map(|r| r.0).step_by(3).collect();
+        let n = ids.len();
+        assert_eq!(s.delete("t_text", &ids).unwrap(), n);
+        let out = save(&mut s);
+        verify_text(&out, &["t_text"]);
+        assert_eq!(read_back(&out, "t_text").len(), all.len() - n, "{name}");
+    }
+}
+
+#[test]
+fn update_text_key_rebuilds_only_that_table() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let rows = s.rows("p2_textkey").unwrap();
+        // A new code, and a case-only change of the row's own code (the row
+        // is excluded from its own comparison).
+        s.update("p2_textkey", &[rows[2].0], &code_value("X3"))
+            .unwrap();
+        let own = match &rows[3].1[0] {
+            Value::Text(t) => t.to_ascii_lowercase(),
+            o => panic!("{o:?}"),
+        };
+        s.update("p2_textkey", &[rows[3].0], &code_value(&own))
+            .unwrap();
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["p2_textkey", "p2_keyed"]);
+        let got = texts(&read_back(&out, "p2_textkey"), 0);
+        assert!(got.contains("X3") && got.contains(&own), "{name}");
+        assert_eq!(got.len(), rows.len(), "{name}");
+        // No page of p2_keyed's index moved; one of p2_textkey's did.
+        let mut o = PageReader::open_reader(Cursor::new(out.clone())).unwrap();
+        let mut src = PageReader::open_reader(Cursor::new(bytes.clone())).unwrap();
+        let moved = |table: &str, o: &mut PageReader, src: &mut PageReader| {
+            let scope = &rep.index_scopes[&(table.to_string(), 0)];
+            scope.pages.iter().any(|&p| {
+                p >= src.page_count()
+                    || o.read_page_copy(p).unwrap() != src.read_page_copy(p).unwrap()
+            })
+        };
+        assert!(!moved("p2_keyed", &mut o, &mut src), "{name}");
+        assert!(moved("p2_textkey", &mut o, &mut src), "{name}");
+    }
+    for (name, bytes) in clean_t_text_two() {
+        // `su` is in ix_su_desc only: the other four indexes keep their pages.
+        let mut s = session(bytes);
+        let row = s.rows("t_text").unwrap()[5].clone();
+        s.update(
+            "t_text",
+            &[row.0],
+            &[("su", Value::Text("su changed".into()))],
+        )
+        .unwrap();
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["t_text"]);
+        let t = edit::Table::load(&mut s, "t_text").unwrap();
+        let su = t
+            .def
+            .columns
+            .iter()
+            .find(|c| c.name == "su")
+            .unwrap()
+            .col_num;
+        let mut o = PageReader::open_reader(Cursor::new(out.clone())).unwrap();
+        let mut src = PageReader::open_reader(Cursor::new(bytes.clone())).unwrap();
+        let mut changed = 0;
+        for (i, idx) in t.raw.real_idxs.iter().enumerate() {
+            let uses = idx.cols.iter().any(|&(c, _)| c == su);
+            let scope = &rep.index_scopes[&("t_text".to_string(), i as u16)];
+            let diff = scope.pages.iter().any(|&p| {
+                p != t.page
+                    && (p >= src.page_count()
+                        || o.read_page_copy(p).unwrap() != src.read_page_copy(p).unwrap())
+            });
+            assert_eq!(diff, uses, "{name}: index {i} (uses su: {uses})");
+            changed += usize::from(diff);
+        }
+        assert_eq!(changed, 1, "{name}");
+        // A key column in two indexes: both change.
+        let mut s = session(bytes);
+        let row = s.rows("t_text").unwrap()[6].clone();
+        s.update(
+            "t_text",
+            &[row.0],
+            &[("s", Value::Text("s changed".into()))],
+        )
+        .unwrap();
+        let out = save(&mut s);
+        verify_text(&out, &["t_text"]);
+        assert!(
+            texts(&read_back(&out, "t_text"), 1).contains("s changed"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn text_pk_insert_grows_levels() {
+    for (name, bytes) in clean_t_text_two() {
+        let mut s = session(bytes);
+        let coll = text_collation(&mut s, "t_text");
+        let (c, n) = long_unit(coll);
+        // Down to a few rows: the primary key is a single leaf.
+        let ids: Vec<RowId> = s
+            .rows("t_text")
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .skip(5)
+            .collect();
+        s.delete("t_text", &ids).unwrap();
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["t_text"]);
+        let pk = {
+            let t = edit::Table::load(&mut s, "t_text").unwrap();
+            t.raw
+                .logical
+                .iter()
+                .find(|l| l.index_type == crate::format::index_type::PRIMARY)
+                .unwrap()
+                .real
+        };
+        let before = root_level(&out, &rep, "t_text", pk as usize);
+        // 300 rows with keys of 450 to 500 bytes: 7 or 8 to a page.
+        for i in 0..300 {
+            let v = format!("{i:04}{}", c.to_string().repeat(n));
+            let len = text_key_len(coll, &v).unwrap();
+            assert!((450..=500).contains(&len), "{len}");
+            s.insert("t_text", &t_text_row(80_000 + i, &v, None))
+                .unwrap_or_else(|e| panic!("{name} {i}: {e}"));
+        }
+        let out = save(&mut s);
+        let rep = verify_text(&out, &["t_text"]);
+        let after = root_level(&out, &rep, "t_text", pk as usize);
+        eprintln!("{name}: pk_text root level {before} -> {after}");
+        assert!(after >= 2 && after > before, "{name}: {before} -> {after}");
+        assert_eq!(read_back(&out, "t_text").len(), 305, "{name}");
+        // A duplicate of the last long key is refused; and so is its case twin
+        // when the unit has one.
+        let last = format!("0299{}", c.to_string().repeat(n));
+        violates(&mut s, &["t_text", "pk_text", "already held"], |s| {
+            s.insert("t_text", &t_text_row(1, &last, None))
+        });
+        // Back down: the tree shrinks and still verifies.
+        let ids: Vec<RowId> = s
+            .rows("t_text")
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .skip(10)
+            .collect();
+        s.delete("t_text", &ids).unwrap();
+        let out = save(&mut s);
+        verify_text(&out, &["t_text"]);
+        assert_eq!(read_back(&out, "t_text").len(), 10, "{name}");
+    }
+}
+
+/// The table `p2_textkey` with its index flags set to what `flags` says, and
+/// the bytes of the row `values` would be.
+fn p2_row_bytes(t: &edit::Table, values: &[(&str, Value)]) -> Vec<u8> {
+    t.plan_insert(values).unwrap().row.to_bytes()
+}
+
+#[test]
+fn refuses_case_only_duplicate_in_unique_text_index() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let before = state(&mut s);
+        // The index as a plain unique one (not the primary key): the unique
+        // path of `check_keys` that a non-PK Text index takes.
+        let mut t = edit::Table::load(&mut s, "p2_textkey").unwrap();
+        t.raw.logical.clear();
+        assert!(
+            t.raw.real_idxs[0].flags & index_flags::UNIQUE != 0,
+            "{name}"
+        );
+        t.raw.real_idxs[0].flags &= !index_flags::REQUIRED;
+        let live = match &s.rows("p2_textkey").unwrap()[3].1[0] {
+            Value::Text(v) => v.clone(),
+            o => panic!("{o:?}"),
+        };
+        let twin = live.to_ascii_lowercase();
+        assert!(twin != live, "{name}: {live}");
+        let row = p2_row_bytes(&t, &code_value(&twin));
+        let m = match t.check_keys(&mut s, &[&row], &BTreeSet::new()) {
+            Err(WriteError::KeyViolation(m)) => m,
+            other => panic!("{name}: expected a violation for {twin}, got {other:?}"),
+        };
+        assert!(
+            m.contains("already held") && m.contains(&twin),
+            "{name}: {m}"
+        );
+        // Replacing that very row makes the key free.
+        let id = s.rows("p2_textkey").unwrap()[3].0;
+        t.check_keys(&mut s, &[&row], &BTreeSet::from([id]))
+            .unwrap();
+        // Another value is no twin.
+        let other = p2_row_bytes(&t, &code_value("other"));
+        t.check_keys(&mut s, &[&other], &BTreeSet::new()).unwrap();
+        // Twins inside one call.
+        let (a, b) = (
+            p2_row_bytes(&t, &code_value("pq")),
+            p2_row_bytes(&t, &code_value("PQ")),
+        );
+        match t.check_keys(&mut s, &[&a, &b], &BTreeSet::new()) {
+            Err(WriteError::KeyViolation(m)) => assert!(m.contains("two rows"), "{name}: {m}"),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(state(&mut s) == before, "{name}");
+    }
+    // The composite unique index of t_text, on its own: a twin of the Text
+    // column with the Long column equal is a duplicate.
+    for (name, bytes) in clean_t_text() {
+        let mut s = session(bytes);
+        let (t, n, live) = composite_only(&mut s, name);
+        let twin = swap_ascii_case(&live);
+        let row = p2_row_bytes(&t, &t_text_row(1, &twin, Some(n)));
+        match t.check_keys(&mut s, &[&row], &BTreeSet::new()) {
+            Err(WriteError::KeyViolation(m)) => {
+                assert!(
+                    m.contains("ux_n_s") && m.contains("already held"),
+                    "{name}: {m}"
+                )
+            }
+            other => panic!("{name}: expected a violation, got {other:?}"),
+        }
+    }
+}
+
+fn swap_ascii_case(v: &str) -> String {
+    v.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// `t_text` with only its composite unique index `ux_n_s` left, and `(n, s)`
+/// of a live row whose `s` has an ASCII letter and whose case-swapped twin is
+/// not a live value.
+fn composite_only(s: &mut WriteSession, name: &str) -> (edit::Table, i32, String) {
+    let mut t = edit::Table::load(s, "t_text").unwrap();
+    let rows = s.rows("t_text").unwrap();
+    let pos = t
+        .raw
+        .real_idxs
+        .iter()
+        .position(|i| i.cols.len() == 2)
+        .unwrap();
+    t.raw.real_idxs = vec![t.raw.real_idxs[pos].clone()];
+    t.raw.logical.retain(|l| l.real as usize == pos);
+    for l in &mut t.raw.logical {
+        l.real = 0;
+    }
+    assert_eq!(t.raw.real_idxs.len(), 1, "{name}");
+    assert!(
+        t.raw.real_idxs[0].flags & index_flags::UNIQUE != 0,
+        "{name}"
+    );
+    let live = texts(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(), 1);
+    let (n, v) = rows
+        .iter()
+        .find_map(|r| match (&r.1[2], &r.1[1]) {
+            (Value::Long(n), Value::Text(v))
+                if swap_ascii_case(v) != *v && !live.contains(&swap_ascii_case(v)) =>
+            {
+                Some((*n, v.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    (t, n, v)
+}
+
+#[test]
+fn refuses_text_twin_in_non_first_column() {
+    for (name, bytes) in clean_t_text() {
+        let mut s = session(bytes);
+        let before = state(&mut s);
+        let (t, n, live) = composite_only(&mut s, name);
+        let twin = swap_ascii_case(&live);
+        // (n, twin) twins (n, live): refused, although the first column's
+        // bytes are those of the live row and the Text column's are not.
+        let row = p2_row_bytes(&t, &t_text_row(1, &twin, Some(n)));
+        assert!(matches!(
+            t.check_keys(&mut s, &[&row], &BTreeSet::new()),
+            Err(WriteError::KeyViolation(_))
+        ));
+        // The same text with another n is a different key.
+        let row = p2_row_bytes(&t, &t_text_row(1, &twin, Some(n + 100_000)));
+        t.check_keys(&mut s, &[&row], &BTreeSet::new()).unwrap();
+        // And the whole API, with every index: the twin of s is refused, by
+        // the primary key or the composite one.
+        let m = violation(s.insert("t_text", &t_text_row(1, &twin, Some(n))));
+        assert!(
+            m.contains("t_text") && m.contains("already held"),
+            "{name}: {m}"
+        );
+        assert!(state(&mut s) == before, "{name}");
+    }
+}
+
+/// The live row is stored compressed (`FF FE` + one byte per char), the new
+/// equal value is written as UTF-16: the bytes differ, the keys are equal. The
+/// p2 files are all UTF-16, so the committed twin adds compressed rows the way
+/// Access stores them (raw), saves, and reopens; `t_text` of the p3b files has
+/// them from Access itself (A12).
+#[test]
+fn refuses_compressed_vs_uncompressed_twin() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let before = raw_var_values(&mut s, "p2_textkey", &["code"]).len();
+        for (code, tail) in [("Q1", &b"Q1"[..]), ("Ré", &[b'R', 0xE9][..])] {
+            let _ = code;
+            let mut v = vec![0xFF, 0xFE];
+            v.extend_from_slice(tail);
+            raw_add_encoded(&mut s, "p2_textkey", &[("code", Encoded::Var(v))]);
+        }
+        let out = save(&mut s);
+        verify_text(&out, &["p2_textkey"]);
+        let mut s = session(&out);
+        let raws = raw_var_values(&mut s, "p2_textkey", &["code"]);
+        assert_eq!(raws.len(), before + 2, "{name}");
+        assert_eq!(
+            raws.iter()
+                .filter(|r| r[0].as_deref().is_some_and(is_compressed))
+                .count(),
+            2,
+            "{name}"
+        );
+        // What the writer stores for a new value is UTF-16, not compressed.
+        s.insert("p2_textkey", &code_value("Z1")).unwrap();
+        let stored = raw_var_values(&mut s, "p2_textkey", &["code"]);
+        assert!(
+            stored
+                .iter()
+                .any(|r| r[0].as_deref() == Some(&[b'Z', 0, b'1', 0][..])),
+            "{name}"
+        );
+        // The same value as a live compressed one, and a case twin of it.
+        for live in ["Q1", "Ré"] {
+            violates(&mut s, &["p2_textkey", "already held", live], |s| {
+                s.insert("p2_textkey", &code_value(live))
+            });
+            violates(&mut s, &["already held"], |s| {
+                s.insert("p2_textkey", &code_value(&live.to_lowercase()))
+            });
+        }
+        let id = s.rows("p2_textkey").unwrap()[1].0;
+        violates(&mut s, &["already held", "Q1"], |s| {
+            s.update("p2_textkey", &[id], &code_value("Q1"))
+        });
+        verify_text(&save(&mut s), &["p2_textkey"]);
+    }
+    // Access's own: a compressed `s` of t_text is refused when written again,
+    // and so is its case twin.
+    for (name, bytes) in clean_t_text() {
+        let mut s = session(bytes);
+        let mut tried = 0;
+        for raw in raw_var_values(&mut s, "t_text", &["s"]) {
+            let Some(b) = raw[0].as_deref().filter(|b| is_compressed(b)) else {
+                continue;
+            };
+            let v = String::from_utf8_lossy(&b[2..]).into_owned();
+            if !v.is_ascii() || v.is_empty() {
+                continue;
+            }
+            violates(&mut s, &["t_text", "already held"], |s| {
+                s.insert("t_text", &t_text_row(1, &v, None))
+            });
+            if swap_ascii_case(&v) != v {
+                violates(&mut s, &["t_text", "already held"], |s| {
+                    s.insert("t_text", &t_text_row(1, &swap_ascii_case(&v), None))
+                });
+            }
+            tried += 1;
+            if tried == 40 {
+                break;
+            }
+        }
+        assert!(tried >= 20, "{name}: {tried} compressed values tried");
+    }
+}
+
+/// Access's probes, read from `PROBES`: each pair is inserted into a Text
+/// primary key; Access refused the second value of a pair as a duplicate
+/// (`Probe::Refused`) or took it (`Probe::Accepted`), and so must we. The
+/// pairs: case twin, trailing spaces, U+0186 / U+0254 (committed fixtures);
+/// "" / " " (`t_text`, whose key accepts a zero-length string).
+#[test]
+fn trailing_space_duplicate_follows_probe() {
+    let pairs: [(&str, &str); 3] = [("abc", "ABC"), ("abc", "abc  "), ("\u{186}", "\u{254}")];
+    for (name, bytes) in p2() {
+        for (i, (first, second)) in pairs.iter().enumerate() {
+            let mut s = session(&bytes);
+            let held = s.rows("p2_textkey").unwrap().len();
+            s.insert("p2_textkey", &code_value(first))
+                .unwrap_or_else(|e| panic!("{name} pair {i}: {e}"));
+            match PROBES[i] {
+                Probe::Refused => violates(&mut s, &["p2_textkey", "already held"], |s| {
+                    s.insert("p2_textkey", &code_value(second))
+                }),
+                Probe::Accepted => {
+                    s.insert("p2_textkey", &code_value(second))
+                        .unwrap_or_else(|e| panic!("{name} pair {i}: {e}"));
+                }
+            }
+            let want = held + if PROBES[i] == Probe::Accepted { 2 } else { 1 };
+            let out = save(&mut s);
+            verify_text(&out, &["p2_textkey"]);
+            assert_eq!(read_back(&out, "p2_textkey").len(), want, "{name} pair {i}");
+        }
+    }
+    for (name, bytes) in clean_t_text_two() {
+        let mut s = session(bytes);
+        let held = s.rows("t_text").unwrap().len();
+        let has_empty = s
+            .rows("t_text")
+            .unwrap()
+            .iter()
+            .any(|r| r.1[1] == Value::Text(String::new()));
+        let mut added = 0;
+        if !has_empty {
+            s.insert("t_text", &t_text_row(1, "", None)).unwrap();
+            added += 1;
+        }
+        match PROBES[3] {
+            Probe::Refused => violates(&mut s, &["t_text", "already held"], |s| {
+                s.insert("t_text", &t_text_row(2, " ", None))
+            }),
+            Probe::Accepted => {
+                s.insert("t_text", &t_text_row(2, " ", None)).unwrap();
+                added += 1;
+            }
+        }
+        let out = save(&mut s);
+        verify_text(&out, &["t_text"]);
+        assert_eq!(read_back(&out, "t_text").len(), held + added, "{name}");
+    }
+}
+
+#[test]
+fn refuses_case_only_duplicate_in_text_pk() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let t = edit::Table::load(&mut s, "p2_textkey").unwrap();
+        assert!(
+            t.raw
+                .logical
+                .iter()
+                .any(|l| l.index_type == crate::format::index_type::PRIMARY),
+            "{name}: not a primary key"
+        );
+        let rows = s.rows("p2_textkey").unwrap();
+        let live = match &rows[3].1[0] {
+            Value::Text(t) => t.clone(),
+            o => panic!("{o:?}"),
+        };
+        let twin = live.to_ascii_lowercase();
+        violates(&mut s, &["p2_textkey", "pk_textkey", "already held"], |s| {
+            s.insert("p2_textkey", &code_value(&twin))
+        });
+        violates(&mut s, &["p2_textkey", "pk_textkey", "already held"], |s| {
+            s.update("p2_textkey", &[rows[7].0], &code_value(&twin))
+        });
+        // A null primary key.
+        violates(&mut s, &["p2_textkey", "NULL"], |s| {
+            s.insert("p2_textkey", &[("name", Value::Text("no code".into()))])
+        });
+        violates(&mut s, &["p2_textkey", "NULL"], |s| {
+            s.update("p2_textkey", &[rows[7].0], &[("code", Value::Null)])
+        });
+        verify_text(&save(&mut s), &["p2_textkey"]);
+    }
+    for (_name, bytes) in clean_t_text() {
+        let mut s = session(bytes);
+        let rows = s.rows("t_text").unwrap();
+        let live = rows
+            .iter()
+            .find_map(|r| match &r.1[1] {
+                Value::Text(v) if swap_ascii_case(v) != *v => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap();
+        violates(&mut s, &["t_text", "pk_text", "already held"], |s| {
+            s.insert("t_text", &t_text_row(1, &swap_ascii_case(&live), None))
+        });
+        violates(&mut s, &["t_text", "NULL"], |s| {
+            s.insert("t_text", &[("id", Value::Long(1))])
+        });
+    }
+}
+
+#[test]
+fn refuses_unproven_unit_at_call() {
+    // The committed twin: a non-unique Text index, made of p2_textkey's by
+    // clearing its unique and required flags (and its primary-key mark). The
+    // call encodes every index, so the unit refuses at once.
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let before = state(&mut s);
+        let coll = text_collation(&mut s, "p2_textkey");
+        let mut t = edit::Table::load(&mut s, "p2_textkey").unwrap();
+        t.raw.logical.clear();
+        t.raw.real_idxs[0].flags &= !(index_flags::UNIQUE | index_flags::REQUIRED);
+        let bad = p2_row_bytes(&t, &code_value(&unproven_text(coll, "Q")));
+        match t.check_keys(&mut s, &[&bad], &BTreeSet::new()) {
+            Err(WriteError::Unsupported(m)) => assert!(m.contains("proven"), "{name}: {m}"),
+            other => panic!("{name}: expected a refusal, got {other:?}"),
+        }
+        let good = p2_row_bytes(&t, &code_value("fine"));
+        t.check_keys(&mut s, &[&good], &BTreeSet::new()).unwrap();
+        assert!(state(&mut s) == before, "{name}");
+    }
+    // The real thing, on t_text's non-unique Text indexes: ix_t, ix_tc and
+    // ix_su_desc. Insert and key update, the session unchanged.
+    for (_name, bytes) in clean_t_text_two() {
+        let mut s = session(bytes);
+        let coll = text_collation(&mut s, "t_text");
+        let bad = unproven_text(coll, "x");
+        let (c, _) = long_unit(coll);
+        let long = c.to_string().repeat(255);
+        assert!(text_key_len(coll, &long).unwrap_err().contains("510"));
+        let id = s.rows("t_text").unwrap()[4].0;
+        for (col, value, index) in [
+            ("t", bad.clone(), "ix_t"),
+            ("tc", bad.clone(), "ix_tc"),
+            ("su", bad.clone(), "ix_su_desc"),
+            ("su", long.clone(), "ix_su_desc"),
+        ] {
+            let words = ["t_text", index];
+            let mut row = t_text_row(70_000, "fresh s", None);
+            row.retain(|(c, _)| *c != col);
+            row.push((col, Value::Text(value.clone())));
+            refused_with(&mut s, &words, |s| s.insert("t_text", &row));
+            refused_with(&mut s, &words, |s| {
+                s.update("t_text", &[id], &[(col, Value::Text(value.clone()))])
+            });
+        }
+        // The same row with a proven value goes through.
+        s.insert("t_text", &t_text_row(70_000, "fresh s", None))
+            .unwrap();
+        s.update("t_text", &[id], &[("tc", Value::Text("proven".into()))])
+            .unwrap();
+    }
+}
+
+#[test]
+fn key_violation_on_text_keys_leaves_session_byte_identical() {
+    for (name, bytes) in p2() {
+        let mut s = session(&bytes);
+        let rows = s.rows("p2_textkey").unwrap();
+        let live = match &rows[2].1[0] {
+            Value::Text(t) => t.clone(),
+            o => panic!("{o:?}"),
+        };
+        // Something staged first: the comparison is with that state.
+        s.insert("p2_textkey", &code_value("staged")).unwrap();
+        let ids: Vec<RowId> = rows.iter().map(|r| r.0).collect();
+        let w = ["p2_textkey"];
+        violates(&mut s, &w, |s| s.insert("p2_textkey", &code_value(&live)));
+        violates(&mut s, &w, |s| {
+            s.insert("p2_textkey", &code_value(&live.to_ascii_lowercase()))
+        });
+        violates(&mut s, &w, |s| {
+            s.insert("p2_textkey", &code_value("STAGED"))
+        });
+        violates(&mut s, &w, |s| {
+            s.insert("p2_textkey", &code_value(&format!("{live}  ")))
+        });
+        violates(&mut s, &w, |s| {
+            s.insert("p2_textkey", &[("name", Value::Text("x".into()))])
+        });
+        violates(&mut s, &w, |s| {
+            s.update("p2_textkey", &[ids[5]], &code_value(&live))
+        });
+        violates(&mut s, &w, |s| {
+            s.update("p2_textkey", &[ids[5]], &[("code", Value::Null)])
+        });
+        // Two rows of a call set to one code (twins of each other).
+        violates(&mut s, &["two rows"], |s| {
+            s.update("p2_textkey", &ids[..2], &code_value("same"))
+        });
+        // A refusal (not a violation) leaves the session the same way.
+        let coll = text_collation(&mut s, "p2_textkey");
+        let bad = unproven_text(coll, "Q");
+        refused_with(&mut s, &w, |s| s.insert("p2_textkey", &code_value(&bad)));
+        let out = save(&mut s);
+        verify_text(&out, &["p2_textkey"]);
+        assert_eq!(
+            read_back(&out, "p2_textkey").len(),
+            rows.len() + 1,
+            "{name}"
+        );
+    }
+    for (name, bytes) in clean_t_text_two() {
+        let mut s = session(bytes);
+        let rows = s.rows("t_text").unwrap();
+        let (n, live) = rows
+            .iter()
+            .find_map(|r| match (&r.1[2], &r.1[1]) {
+                (Value::Long(n), Value::Text(v)) => Some((*n, v.clone())),
+                _ => None,
+            })
+            .unwrap();
+        violates(&mut s, &["t_text"], |s| {
+            s.insert("t_text", &t_text_row(1, &live, Some(n)))
+        });
+        violates(&mut s, &["t_text"], |s| {
+            s.update("t_text", &[rows[3].0], &[("s", Value::Text(live.clone()))])
+        });
+        let _ = name;
     }
 }
