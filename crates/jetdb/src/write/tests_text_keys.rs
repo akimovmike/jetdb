@@ -182,7 +182,7 @@ pub(super) struct Scan {
 }
 
 /// The census-A parameters, in the order of the generated table.
-pub(super) const ALL_PARAMS: [Param; 11] = [
+pub(super) const ALL_PARAMS: [Param; 12] = [
     Param::Unit,
     Param::IOffset,
     Param::ExtraLen,
@@ -194,6 +194,7 @@ pub(super) const ALL_PARAMS: [Param; 11] = [
     Param::EntryLen,
     Param::Composite,
     Param::Positions,
+    Param::Truncated,
 ];
 
 /// Index of `p` in [`ALL_PARAMS`]; exhaustive, so a new variant fails to build.
@@ -210,6 +211,7 @@ pub(super) fn pidx(p: Param) -> usize {
         Param::EntryLen => 8,
         Param::Composite => 9,
         Param::Positions => 10,
+        Param::Truncated => 11,
     }
 }
 
@@ -358,7 +360,7 @@ fn record(c: &mut Census, units: &[u16], coll: Collation, asc: bool) {
                 pcase3 |= v == 3;
             }
             Param::Sections => sections.push(v),
-            Param::EntryLen | Param::Composite | Param::Positions => {}
+            Param::EntryLen | Param::Composite | Param::Positions | Param::Truncated => {}
         }
         Ok(())
     };
@@ -769,12 +771,31 @@ fn scan_table(
                             // X8/F21: the whole entry untruncated, against
                             // Access's entry, whole or cut as the Java cuts it.
                             let mut full = Vec::new();
-                            let built = kcols
-                                .iter()
-                                .zip(&raw)
-                                .try_for_each(|(k, r)| encode_column(&mut full, *k, *r));
+                            let (built, rec) = proven::record(|| {
+                                kcols
+                                    .iter()
+                                    .zip(&raw)
+                                    .try_for_each(|(k, r)| encode_column(&mut full, *k, *r))
+                            });
                             if built.is_ok() {
                                 let cut = truncate_entry(&full);
+                                // An entry Access stored cut, equal to ours cut:
+                                // evidence for every parameter it reported,
+                                // and for the cut itself.
+                                if !flip && cut == e.key {
+                                    let mut seen_colls: Vec<Collation> = Vec::new();
+                                    for &(c, p, v) in &rec.params {
+                                        let o = scan.ev.matched.entry(coll_name(c)).or_default();
+                                        if !seen_colls.contains(&c) {
+                                            seen_colls.push(c);
+                                            o.keys += 1;
+                                            o.mark(Param::Truncated, 1);
+                                            o.mark(Param::EntryLen, cut.len() as u32);
+                                            o.mark(Param::Composite, kcols.len() as u32);
+                                        }
+                                        o.mark(p, v);
+                                    }
+                                }
                                 s.trunc.push(TruncRec {
                                     file: t.file.clone(),
                                     table: t.def.name.clone(),
@@ -1085,51 +1106,8 @@ pub(super) use skip_if_missing;
 
 // ---- Access's truncation of long keys (IndexData.java:1441-1472) ----
 
-/// `MAX_KEY_LENGTH`, `KEY_DIGEST_LENGTH`, `KEPT_KEY_LENGTH`.
-const MAX_KEY_LENGTH: usize = 510;
-const KEPT_KEY_LENGTH: usize = MAX_KEY_LENGTH - 2;
-const KEY_DIGEST_POLY: u32 = 0x8005;
-
-/// `createKeyDigestTable` (:1476-1488): the MSB-first CRC-16 step for
-/// `KEY_DIGEST_POLY`, with the register kept byte-swapped.
-fn key_digest_table() -> &'static [u16; 256] {
-    static T: OnceLock<[u16; 256]> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut table = [0u16; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            let mut reg = (i as u32) << 8;
-            for _ in 0..8 {
-                reg = ((reg << 1) & 0xFFFF)
-                    ^ if reg & 0x8000 != 0 {
-                        KEY_DIGEST_POLY
-                    } else {
-                        0
-                    };
-            }
-            *slot = (((reg & 0xFF) << 8) | (reg >> 8)) as u16;
-        }
-        table
-    })
-}
-
-/// `truncateEntryBytes` (:1450-1468): an entry over 510 bytes keeps its first
-/// 508, and bytes 508-509 become the digest of bytes 508..len-1 (the very
-/// last byte does not feed it), high byte first.
-pub(super) fn truncate_entry(entry: &[u8]) -> Vec<u8> {
-    if entry.len() <= MAX_KEY_LENGTH {
-        return entry.to_vec();
-    }
-    let table = key_digest_table();
-    let mut digest: u32 = 0;
-    for &b in &entry[KEPT_KEY_LENGTH..entry.len() - 1] {
-        digest =
-            ((digest >> 8) ^ u32::from(table[(digest & 0xFF) as usize]) ^ u32::from(b)) & 0xFFFF;
-    }
-    let mut out = entry[..MAX_KEY_LENGTH].to_vec();
-    out[KEPT_KEY_LENGTH] = (digest >> 8) as u8;
-    out[KEPT_KEY_LENGTH + 1] = digest as u8;
-    out
-}
+pub(super) use super::truncate_entry;
+use super::{key_digest_table, KEPT_KEY_LENGTH, MAX_KEY_LENGTH};
 
 #[test]
 fn key_digest_port_follows_the_java_recurrence() {
@@ -1423,8 +1401,12 @@ fn long_keys_unkeyable_until_proven() {
             let e =
                 proven::all_proven(|| encode(&cols, &[Raw::Bytes(&bytes)])).expect_err("over 510");
             assert!(e.contains("longer than 510 bytes"), "{coll:?} {asc}: {e}");
-            let e = encode(&cols, &[Raw::Bytes(&bytes)]).expect_err("production");
-            assert!(!e.is_empty());
+            // Production cuts it where truncation is proven (T4c), else refuses.
+            let cut = proven::production(|| proven::admit(coll, Param::Truncated, 1)).is_ok();
+            match proven::production(|| encode(&cols, &[Raw::Bytes(&bytes)])) {
+                Ok(k) => assert!(cut && k.len() == MAX_KEY_LENGTH, "{coll:?} {asc}"),
+                Err(e) => assert!(!cut && e.contains("510"), "{coll:?} {asc}: {e}"),
+            }
         }
     }
     // The longest prefix that still fits is keyed in all_proven; the same
@@ -1455,10 +1437,15 @@ fn long_keys_unkeyable_until_proven() {
         for l in x.over510.iter().take(3) {
             println!("  {l}");
         }
+        // fsck (production) keys them only where truncation is proven.
+        let cut = x
+            .coll
+            .is_some_and(|c| proven::production(|| proven::admit(c, Param::Truncated, 1)).is_ok());
         assert!(
-            x.fsck_unkeyed,
+            x.fsck_unkeyed || cut,
             "{} {}: fsck did not report it",
-            x.file, x.table
+            x.file,
+            x.table
         );
     }
     assert_eq!(mism, 0);

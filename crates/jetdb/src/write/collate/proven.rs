@@ -14,13 +14,14 @@
 //! region and prints that it did; without it the test fails on any difference.
 //!
 //! Two kinds of limit: a **set** (sorted inclusive ranges: `Unit`, `Sections`,
-//! `PCase`) and a **max** (`IOffset`, `ExtraLen`, `UPos`, `UCount`, `ZRun`,
-//! `EntryLen`, `Composite`): every value from the smallest one the parameter
-//! can take up to the limit was observed, a contiguous prefix and not the
-//! largest value seen. A parameter nothing proved has an empty set. `PCase`
-//! 3 (a P modifier wrapped an extra byte to 0x00, F6) is never in a set, and
-//! an entry over 510 bytes (X8) is never admitted: no format-independent rule
-//! for Access's truncation was proven.
+//! `PCase`, `Truncated`) and a **max** (`IOffset`, `ExtraLen`, `UPos`,
+//! `UCount`, `ZRun`, `EntryLen`, `Composite`, `Positions`): every value from
+//! the smallest one the parameter can take up to the limit was observed, a
+//! contiguous prefix and not the largest value seen. A parameter nothing
+//! proved has an empty set. `PCase` 3 (a P modifier wrapped an extra byte to
+//! 0x00, F6) is never in a set. `Truncated` 1 (an entry over 510 bytes, cut
+//! as F21 says, X8) is in the set of a collation only where every entry over
+//! 510 bytes Access stored equals the cut form.
 //!
 //! Tests can switch the table on the current thread: [`all_proven`] admits
 //! everything except an entry over 510 bytes, [`nothing_proven`] admits
@@ -56,36 +57,38 @@ type Limits = &'static [(Param, Limit)];
 // files `tests_rows::eligible` accepts) and of the fixtures p3b-jet4.mdb, p3b-ace12.accdb
 // and p3b-ace14.accdb (crates/jetdb/tests/write-fixtures/), ascending and descending.
 // Unit: seen in a matching key before an offset-dependent item and in one without, and
-// never alone (or leading a t_pair row) in a differing key. Matching keys per collation: GenLegacy 1111513, General 557884.
+// never alone (or leading a t_pair row) in a differing key. Matching keys per collation: GenLegacy 1112405, General 559655.
 /// General legacy (1033 / 0 / v0).
 #[rustfmt::skip]
 const GEN_LEGACY: Limits = &[
     (Param::Unit, Limit::Set(&[(1, 1616), (1618, 3659), (3661, 12292), (12294, 12336), (12339, 12444), (12447, 12539), (12543, 65147), (65150, 65278), (65280, 65391), (65393, 65535)])),
-    (Param::IOffset, Limit::Max(252)),
-    (Param::ExtraLen, Limit::Max(253)),
+    (Param::IOffset, Limit::Max(258)),
+    (Param::ExtraLen, Limit::Max(258)),
     (Param::PCase, Limit::Set(&[(0, 2)])),
     (Param::UPos, Limit::Max(254)),
-    (Param::UCount, Limit::Max(126)),
-    (Param::ZRun, Limit::Max(219)),
+    (Param::UCount, Limit::Max(255)),
+    (Param::ZRun, Limit::Max(255)),
     (Param::Sections, Limit::Set(&[(0, 7), (10, 11), (14, 15)])),
     (Param::EntryLen, Limit::Max(510)),
     (Param::Composite, Limit::Max(2)),
     (Param::Positions, Limit::Max(0)),
+    (Param::Truncated, Limit::Set(&[(0, 0)])),
 ];
 /// General (1033 / 0 / v1).
 #[rustfmt::skip]
 const GENERAL: Limits = &[
     (Param::Unit, Limit::Set(&[(1, 1749), (1752, 2875), (2878, 2927), (2929, 3529), (3531, 3659), (3661, 3781), (3783, 3783), (3788, 7625), (7627, 7678), (7680, 12292), (12294, 12336), (12342, 12346), (12348, 12444), (12447, 12447), (12449, 12539), (12543, 40980), (40982, 55295), (56320, 64803), (64805, 64878), (64880, 65278), (65280, 65391), (65393, 65535)])),
-    (Param::IOffset, Limit::Max(169)),
-    (Param::ExtraLen, Limit::Max(169)),
+    (Param::IOffset, Limit::Max(260)),
+    (Param::ExtraLen, Limit::Max(256)),
     (Param::PCase, Limit::Set(&[(0, 2)])),
-    (Param::UPos, Limit::Max(250)),
-    (Param::UCount, Limit::Max(126)),
-    (Param::ZRun, Limit::Max(219)),
+    (Param::UPos, Limit::Max(255)),
+    (Param::UCount, Limit::Max(255)),
+    (Param::ZRun, Limit::Max(255)),
     (Param::Sections, Limit::Set(&[(0, 7), (10, 11), (14, 15)])),
     (Param::EntryLen, Limit::Max(510)),
     (Param::Composite, Limit::Max(2)),
-    (Param::Positions, Limit::Max(5)),
+    (Param::Positions, Limit::Max(63)),
+    (Param::Truncated, Limit::Set(&[(0, 1)])),
 ];
 // END GENERATED
 
@@ -101,10 +104,6 @@ fn limits(coll: Collation) -> Limits {
 pub(crate) fn limits_of(coll: Collation) -> Limits {
     limits(coll)
 }
-
-/// Longest entry the test switch still admits (X8).
-#[cfg(test)]
-const MAX_ENTRY_LEN: u32 = 510;
 
 /// Which table `admit` uses on this thread.
 #[cfg(test)]
@@ -201,7 +200,9 @@ fn decide(coll: Collation, p: Param, v: u32) -> Result<(), KeyError> {
     #[cfg(test)]
     match mode() {
         Mode::AllProven => {
-            return if p == Param::EntryLen && v > MAX_ENTRY_LEN {
+            // An entry over 510 bytes stays out, so the scans compare it
+            // whole and cut on their own (X8).
+            return if p == Param::Truncated && v == 1 {
                 Err(KeyError(
                     "key longer than 510 bytes, truncation not proven".to_string(),
                 ))
@@ -254,7 +255,8 @@ mod tests {
             all_proven(|| {
                 assert!(admit(Collation::General, Param::Unit, 0xFFFF).is_ok());
                 assert!(admit(Collation::General, Param::EntryLen, 510).is_ok());
-                assert!(admit(Collation::General, Param::EntryLen, 511).is_err());
+                assert!(admit(Collation::General, Param::Truncated, 0).is_ok());
+                assert!(admit(Collation::General, Param::Truncated, 1).is_err());
                 all_proven(|| assert!(admit(Collation::GenLegacy, Param::UPos, 9).is_ok()));
                 assert!(admit(Collation::GenLegacy, Param::UPos, 9).is_ok());
             });

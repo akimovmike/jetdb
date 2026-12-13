@@ -192,9 +192,53 @@ fn has_unpaired_surrogate(units: &[u16]) -> bool {
     false
 }
 
-/// Longest composite entry that is keyed (`IndexData.MAX_KEY_LENGTH`); a
-/// longer one is cut by Access with a digest, which is not proven (X8).
-const MAX_KEY_LENGTH: usize = 510;
+/// Longest composite entry Access stores (`IndexData.MAX_KEY_LENGTH`); a
+/// longer one is cut to its first 508 bytes and a 2-byte digest (F21), for a
+/// collation whose proven set admits `Param::Truncated` 1 (X8).
+pub(super) const MAX_KEY_LENGTH: usize = 510;
+pub(super) const KEPT_KEY_LENGTH: usize = MAX_KEY_LENGTH - 2;
+const KEY_DIGEST_POLY: u32 = 0x8005;
+
+/// `createKeyDigestTable` (`IndexData.java:1476-1488`): the MSB-first CRC-16
+/// step for `KEY_DIGEST_POLY`, with the register kept byte-swapped.
+pub(super) fn key_digest_table() -> &'static [u16; 256] {
+    static T: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut table = [0u16; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut reg = (i as u32) << 8;
+            for _ in 0..8 {
+                reg = ((reg << 1) & 0xFFFF)
+                    ^ if reg & 0x8000 != 0 {
+                        KEY_DIGEST_POLY
+                    } else {
+                        0
+                    };
+            }
+            *slot = (((reg & 0xFF) << 8) | (reg >> 8)) as u16;
+        }
+        table
+    })
+}
+
+/// `truncateEntryBytes` (`IndexData.java:1450-1468`): an entry over 510 bytes
+/// keeps its first 508, and bytes 508-509 become the digest of bytes
+/// 508..len-1 (the very last byte does not feed it), high byte first.
+pub(super) fn truncate_entry(entry: &[u8]) -> Vec<u8> {
+    if entry.len() <= MAX_KEY_LENGTH {
+        return entry.to_vec();
+    }
+    let table = key_digest_table();
+    let mut digest: u32 = 0;
+    for &b in &entry[KEPT_KEY_LENGTH..entry.len() - 1] {
+        digest =
+            ((digest >> 8) ^ u32::from(table[(digest & 0xFF) as usize]) ^ u32::from(b)) & 0xFFFF;
+    }
+    let mut out = entry[..MAX_KEY_LENGTH].to_vec();
+    out[KEPT_KEY_LENGTH] = (digest >> 8) as u8;
+    out[KEPT_KEY_LENGTH + 1] = digest as u8;
+    out
+}
 
 /// Append the key of one column to `out`.
 fn encode_column(out: &mut Vec<u8>, col: KeyColumn, raw: Raw) -> Result<(), String> {
@@ -296,19 +340,28 @@ pub(super) fn encode(cols: &[KeyColumn], values: &[Raw]) -> Result<Vec<u8>, Stri
     }
     // The whole-entry parameters (A9, A13), once per key and collation, when a
     // Text column holds a value (a null is a flag only and needs no proof).
-    let mut seen: Vec<Collation> = Vec::new();
+    let mut colls: Vec<Collation> = Vec::new();
     for (col, raw) in cols.iter().zip(values) {
         if let (KeyType::Text { coll, .. }, false) = (col.ty, matches!(raw, Raw::Null)) {
-            if seen.contains(&coll) {
-                continue;
+            if !colls.contains(&coll) {
+                colls.push(coll);
             }
-            seen.push(coll);
-            if out.len() > MAX_KEY_LENGTH {
-                return Err("key longer than 510 bytes, truncation not proven".to_string());
-            }
-            proven::admit(coll, Param::EntryLen, out.len() as u32).map_err(|e| e.0)?;
-            proven::admit(coll, Param::Composite, cols.len() as u32).map_err(|e| e.0)?;
         }
+    }
+    let over = out.len() > MAX_KEY_LENGTH;
+    if over && colls.is_empty() {
+        return Err("key longer than 510 bytes".to_string());
+    }
+    for &coll in &colls {
+        proven::admit(coll, Param::Truncated, u32::from(over))
+            .map_err(|e| format!("key longer than 510 bytes, truncation not proven: {}", e.0))?;
+    }
+    if over {
+        out = truncate_entry(&out);
+    }
+    for &coll in &colls {
+        proven::admit(coll, Param::EntryLen, out.len() as u32).map_err(|e| e.0)?;
+        proven::admit(coll, Param::Composite, cols.len() as u32).map_err(|e| e.0)?;
     }
     Ok(out)
 }

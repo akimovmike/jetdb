@@ -38,7 +38,7 @@ fn start_of(p: Param) -> u32 {
     match p {
         Param::Unit | Param::IOffset | Param::ExtraLen | Param::PCase | Param::UPos => 0,
         Param::Sections => 0,
-        Param::Positions => 0,
+        Param::Positions | Param::Truncated => 0,
         Param::UCount | Param::ZRun | Param::Composite => 1,
         // flag + END_TEXT + closing 0x00
         Param::EntryLen => 3,
@@ -46,7 +46,10 @@ fn start_of(p: Param) -> u32 {
 }
 
 fn is_max_kind(p: Param) -> bool {
-    !matches!(p, Param::Unit | Param::Sections | Param::PCase)
+    !matches!(
+        p,
+        Param::Unit | Param::Sections | Param::PCase | Param::Truncated
+    )
 }
 
 fn ranges(vals: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
@@ -76,7 +79,7 @@ fn derive(obs: &Obs, alone_mismatch: &BTreeSet<u32>) -> (Vec<(Param, Derived)>, 
                 Derived::Set(ranges(ok))
             }
             Param::PCase => Derived::Set(ranges(seen.iter().copied().filter(|&v| v != 3))),
-            Param::Sections => Derived::Set(ranges(seen.iter().copied())),
+            Param::Sections | Param::Truncated => Derived::Set(ranges(seen.iter().copied())),
             _ => {
                 let start = start_of(p);
                 let mut max: Option<u32> = None;
@@ -190,13 +193,19 @@ fn derive_all(ev: &Evidence) -> DerivedAll {
             // one per unit, as Jackcess does. Both engines write this sort
             // order, so a value is proven only where the two counts put every
             // extra and unprintable code at the same place.
+            // The same entry is 685 bytes and stored whole: its writer does
+            // not cut long entries (F21), so neither is truncation proven.
             for (p, d) in &mut l {
                 if *p == Param::Positions {
                     *d = Derived::Max(0);
                 }
+                if *p == Param::Truncated {
+                    *d = Derived::Set(vec![(0, 0)]);
+                }
             }
             notes.push(format!(
-                "{name}: Positions cut to 0 (two writers disagree above 0)"
+                "{name}: Positions cut to 0 (two writers disagree above 0), Truncated to 0 \
+                 (one of them stores entries over 510 bytes whole)"
             ));
         }
         out.push((name, l));
@@ -374,7 +383,9 @@ const ENCODE_RULES: &[(&str, &str, usize)] = &[
     ("div_ceil(CRAZY_CODES_PER_SUFFIX_REPEAT)", "ZRun", 30),
 ];
 const KEYS_RULES: &[(&str, &str, usize)] = &[
-    ("out.len() > MAX_KEY_LENGTH", "EntryLen", 4),
+    ("out.len() > MAX_KEY_LENGTH", "Truncated", 8),
+    ("out = truncate_entry(&out)", "Truncated", 4),
+    ("out.len() as u32", "EntryLen", 0),
     ("cols.len() as u32", "Composite", 2),
 ];
 
@@ -462,8 +473,12 @@ fn encoder_params_are_reported() {
         ],
     )
     .unwrap_or_else(|e| panic!("encode.rs: {e}"));
-    check_source(KEYS_SRC, KEYS_RULES, &["EntryLen", "Composite"])
-        .unwrap_or_else(|e| panic!("keys.rs: {e}"));
+    check_source(
+        KEYS_SRC,
+        KEYS_RULES,
+        &["EntryLen", "Composite", "Truncated"],
+    )
+    .unwrap_or_else(|e| panic!("keys.rs: {e}"));
 }
 
 /// Teeth: with any one report line removed, the scan fails.
@@ -486,7 +501,11 @@ fn encoder_params_scan_fails_without_a_report() {
                 "Positions",
             ][..],
         ),
-        (KEYS_SRC, KEYS_RULES, &["EntryLen", "Composite"][..]),
+        (
+            KEYS_SRC,
+            KEYS_RULES,
+            &["EntryLen", "Composite", "Truncated"][..],
+        ),
     ] {
         let lines: Vec<&str> = src.lines().collect();
         for (i, l) in lines.iter().enumerate() {
@@ -581,7 +600,7 @@ fn places_after(c: Collation, u: u32) -> Option<Vec<u16>> {
         Some(proven::Limit::Max(m)) => m,
         _ => 0,
     };
-    (1..=16).find_map(|k| {
+    (1..=255).find_map(|k| {
         drift(c, u, k)
             .into_iter()
             .find(|(d, _)| *d > lim)
@@ -804,8 +823,27 @@ fn value_outside_limits_is_unkeyable() {
                     }
                 }
             }
+            // Truncated: an entry over 510 bytes, refused unless the set holds 1.
             let long: Vec<u16> = (0..255).map(|i| 0x4E00 + i).collect();
-            key(&long, asc).expect_err("over 510 in production");
+            let cut_proven = matches!(max_of(c, Param::Truncated),
+                Some(proven::Limit::Set(r)) if r.iter().any(|&(x, y)| (x..=y).contains(&1)));
+            match key(&long, asc) {
+                Err(e) => {
+                    assert!(!cut_proven, "{c:?} {asc}: {e}");
+                    assert!(
+                        e.contains("Truncated") && e.contains("510"),
+                        "{c:?} {asc}: {e}"
+                    );
+                    built += 1;
+                    if asc {
+                        println!("value_outside_limits_is_unkeyable: {c:?} Truncated: {e}");
+                    }
+                }
+                Ok(k) => {
+                    assert!(cut_proven, "{c:?} {asc}: keyed over 510");
+                    assert_eq!(k.len(), 510, "{c:?} {asc}");
+                }
+            }
             let e =
                 proven::all_proven(|| encode(&[text_col(c, asc)], &[Raw::Bytes(&utf16(&long))]))
                     .expect_err("over 510");
@@ -1185,25 +1223,44 @@ fn long_key_truncation_matches_access() {
             .collect();
         let proven_trunc = !rows.is_empty() && rows.iter().all(|r| r.eq_trunc == r.over);
         println!("long_key_truncation_matches_access: {name}: truncation proven: {proven_trunc}");
-        // Whatever the data show, the production encoder refuses entries over
-        // 510 bytes (no truncation hook is wired).
+        // Production cuts an entry over 510 bytes exactly when the proven set
+        // admits `Truncated` 1, and then as `truncate_entry` does.
         let long: Vec<u16> = (0..255).map(|i| 0x4E00 + i).collect();
         let bytes = utf16(&long);
-        proven::production(|| encode(&[text_col(c, true)], &[Raw::Bytes(&bytes)]))
-            .expect_err("over 510 is unkeyable in production");
+        let cut_admitted = proven::production(|| proven::admit(c, Param::Truncated, 1)).is_ok();
+        for asc in [true, false] {
+            let col = text_col(c, asc);
+            match proven::production(|| encode(&[col], &[Raw::Bytes(&bytes)])) {
+                Ok(k) => {
+                    assert!(cut_admitted, "{name}: keyed over 510");
+                    let mut full = Vec::new();
+                    proven::all_proven(|| encode_column(&mut full, col, Raw::Bytes(&bytes)))
+                        .unwrap();
+                    assert!(full.len() > 510);
+                    assert_eq!(k, truncate_entry(&full), "{name} {asc}");
+                }
+                Err(e) => {
+                    assert!(!cut_admitted, "{name}: {e}");
+                    assert!(e.contains("truncation not proven"), "{e}");
+                }
+            }
+        }
         let e = proven::all_proven(|| encode(&[text_col(c, true)], &[Raw::Bytes(&bytes)]))
             .expect_err("over 510 is unkeyable");
         assert!(e.contains("longer than 510 bytes"), "{e}");
         // Measured with the fixtures (T4b): General (ACE14 only) 1771 of 1771
         // truncated; General legacy 892 of 893, the other being the corpus
-        // entry its Positions limit refuses. Wiring truncation is its own bead
-        // (T4c); until then production refuses, and a change in what the data
-        // show fails here.
+        // entry stored whole (685 bytes) by a writer that does not cut. The
+        // proven set admits the cut exactly where the data prove it.
         if have_fixtures {
             assert_eq!(
                 proven_trunc,
                 c == Collation::General,
                 "{name}: truncation proven"
+            );
+            assert_eq!(
+                cut_admitted, proven_trunc,
+                "{name}: proven.rs against the data"
             );
         }
     }

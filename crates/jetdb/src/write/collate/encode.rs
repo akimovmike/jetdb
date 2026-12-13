@@ -70,6 +70,9 @@ pub(crate) enum Param {
     EntryLen,
     /// A13: reported by the caller.
     Composite,
+    /// A9: reported by the caller: 1 when the whole entry is over 510 bytes
+    /// and is cut to 508 bytes and a digest (F21), else 0.
+    Truncated,
     /// A2: reported before each extra or unprintable code: how many places
     /// its position (the fill before an extra code, the unprintable position)
     /// is from the one Jackcess's count gives (one place per unit, one extra

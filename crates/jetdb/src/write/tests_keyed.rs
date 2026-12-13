@@ -1263,11 +1263,20 @@ fn text_key_len(coll: Collation, text: &str) -> Result<usize, String> {
     keys::encode(&[col], &[Raw::Bytes(&units)]).map(|k| k.len())
 }
 
+/// Whether Access's cut of entries over 510 bytes is proven for `coll` (X8).
+fn cut_proven(coll: Collation) -> bool {
+    crate::write::collate::proven::admit(coll, crate::write::collate::Param::Truncated, 1).is_ok()
+}
+
 /// `(unit, count)`: `"dddd" + unit * count` has a key of 450 to 500 bytes
-/// (4 digits and the unit repeated), and 255 of the unit are over 510 (X8).
+/// (4 digits and the unit repeated), and 255 of the unit are over 510 (X8)
+/// before any cut.
 fn long_unit(coll: Collation) -> (char, usize) {
     for c in '!'..='~' {
-        if !text_key_len(coll, &c.to_string().repeat(255)).is_err_and(|e| e.contains("510")) {
+        let whole = crate::write::collate::proven::all_proven(|| {
+            text_key_len(coll, &c.to_string().repeat(255))
+        });
+        if !whole.is_err_and(|e| e.contains("510")) {
             continue;
         }
         for n in (100..=250).rev() {
@@ -1931,14 +1940,23 @@ fn refuses_unproven_unit_at_call() {
         let bad = unproven_text(coll, "x");
         let (c, _) = long_unit(coll);
         let long = c.to_string().repeat(255);
-        assert!(text_key_len(coll, &long).unwrap_err().contains("510"));
+        // Over 510 bytes: refused where the cut is unproven (X8), cut to 510
+        // bytes where it is (T4c).
+        let cut = cut_proven(coll);
+        match text_key_len(coll, &long) {
+            Ok(n) => assert!(cut && n == 510, "{coll:?}: {n}"),
+            Err(e) => assert!(!cut && e.contains("510"), "{coll:?}: {e}"),
+        }
         let id = s.rows("t_text").unwrap()[4].0;
-        for (col, value, index) in [
+        let mut cases = vec![
             ("t", bad.clone(), "ix_t"),
             ("tc", bad.clone(), "ix_tc"),
             ("su", bad.clone(), "ix_su_desc"),
-            ("su", long.clone(), "ix_su_desc"),
-        ] {
+        ];
+        if !cut {
+            cases.push(("su", long.clone(), "ix_su_desc"));
+        }
+        for (col, value, index) in cases {
             let words = ["t_text", index];
             let mut row = t_text_row(70_000, "fresh s", None);
             row.retain(|(c, _)| *c != col);
@@ -1953,6 +1971,18 @@ fn refuses_unproven_unit_at_call() {
             .unwrap();
         s.update("t_text", &[id], &[("tc", Value::Text("proven".into()))])
             .unwrap();
+        // Where the cut is proven, the long value is keyed cut: inserted, set
+        // by key update, saved and checked.
+        if cut {
+            let mut row = t_text_row(70_001, "fresh l", None);
+            row.retain(|(c, _)| *c != "su");
+            row.push(("su", Value::Text(long.clone())));
+            s.insert("t_text", &row).unwrap();
+            s.update("t_text", &[id], &[("su", Value::Text(long.clone()))])
+                .unwrap();
+            let out = save(&mut s);
+            verify_text(&out, &["t_text"]);
+        }
     }
 }
 
