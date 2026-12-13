@@ -5,7 +5,10 @@
 #      (TableDefs(n), QueryDefs(n)); OpenRecordset works on each pre-existing USER table (system and
 #      linked tables are tried too, a failure there is only reported as INFO: Access may refuse
 #      MSys* reads, a linked table needs its source); TableDefs.Count equals the census plus the
-#      new tables, QueryDefs.Count the census.
+#      new tables, QueryDefs.Count the census. A census table TableDefs(n) does not find on the
+#      output is a mismatch unless DAO does not find it on the unmodified base either (<file>.base,
+#      written by the emitter; ACE complex-type tables MSysComplexType_* and f_*_Data are hidden
+#      from TableDefs): those are reported as INFO hidden-on-base and left out of the count.
 #   2. SCHEMA: each new table's Fields (Type, Size, Attributes) and Indexes (Primary, Unique,
 #      IgnoreNulls, Required, fields in order with dbDescending) equal the expectation; the owner of
 #      Containers("Tables").Documents(table) equals that of a pre-existing user table (meta
@@ -271,7 +274,7 @@ function ParseExpect([string] $path) {
 
 # 1. BASELINE. $newNames: the tables Access must list besides the census; $tolerant (after
 # compaction): a census name starting with ~ may be gone, extra MSys* / ~ tables are tolerated.
-function RunBaseline($db, $E, $newNames, [bool] $tolerant) {
+function RunBaseline($db, $E, $newNames, [bool] $tolerant, $hiddenOnBase) {
   $n = @(0, 0)
   $mm = New-Object System.Collections.ArrayList
   $info = New-Object System.Collections.ArrayList
@@ -286,6 +289,7 @@ function RunBaseline($db, $E, $newNames, [bool] $tolerant) {
       $resolved++
     } catch {
       if ($tolerant -and $name.StartsWith('~')) { $n[0]++; [void]$info.Add("INFO census table $name gone after compaction") }
+      elseif ($hiddenOnBase.ContainsKey($name.ToLower())) { $n[0]++; [void]$info.Add("INFO census table $name hidden-on-base: TableDefs does not find it on the unmodified base either") }
       else { [void]$mm.Add("MISMATCH baseline TableDefs($name): " + $_.Exception.Message) }
       continue
     }
@@ -697,8 +701,23 @@ foreach ($src in $files) {
     catch { "OWNER_REF ERROR $refDoc has no Document: " + $_.Exception.Message + ' (owners are not compared)' }
     $gone = @{}; $delta = @{}
 
+    # The census tables DAO does not find on the unmodified base (differential for BASELINE).
+    $hiddenOnBase = @{}
+    $baseSrc = $src.FullName + '.base'
+    if (Test-Path -LiteralPath $baseSrc) {
+      $baseCopy = Join-Path $work ($name + '.base' + $src.Extension)
+      Copy-Item $baseSrc $baseCopy -Force
+      Set-ItemProperty $baseCopy -Name IsReadOnly -Value $false
+      $bdb = $dbe.OpenDatabase($baseCopy, $false, $true)                  # shared, read-only
+      foreach ($t in $E.pre) {
+        try { [void]$bdb.TableDefs.Item($t.name) } catch { $hiddenOnBase[$t.name.ToLower()] = $true }
+      }
+      $bdb.Close()
+      "BASE_HIDDEN $($hiddenOnBase.Count)" + $(if ($hiddenOnBase.Count) { ' ' + (@($hiddenOnBase.Keys | Sort-Object) -join ',') } else { '' })
+    } else { 'BASE_HIDDEN none (no .base file: every census table must resolve)' }
+
     Log "$name baseline"
-    Phase 'BASELINE' { RunBaseline $db $E $newNames $false } ([ref]$ok)
+    Phase 'BASELINE' { RunBaseline $db $E $newNames $false $hiddenOnBase } ([ref]$ok)
     Log "$name schema"
     Phase 'SCHEMA' { RunSchema $db @($E.tabs.Values) $refOwner ($E.meta['created']) } ([ref]$ok)
     Log "$name rows"
@@ -765,7 +784,7 @@ foreach ($src in $files) {
         foreach ($f in $added) { [void]$cSeeks.Add($f) }
         $cAll = @($allNames | Where-Object { $_ -ne 'n_empty' })
         Log "$name baseline after compact"
-        Phase 'BASELINE_COMPACT' { RunBaseline $db $E $cNames $true } ([ref]$ok)
+        Phase 'BASELINE_COMPACT' { RunBaseline $db $E $cNames $true $hiddenOnBase } ([ref]$ok)
         Log "$name schema after compact"
         Phase 'SCHEMA_COMPACT' {
           $res = RunSchema $db @($cTabs) $refOwner ''

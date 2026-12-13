@@ -3807,6 +3807,9 @@ fn emit_p4_vm_outputs() {
         let path = out.join(name);
         std::fs::write(&path, &bytes).unwrap();
         std::fs::write(out.join(format!("{name}.expect.tsv")), tsv).unwrap();
+        // The unmodified base, so verify-p4.ps1 can tell a table DAO hides on
+        // the base too (complex-type tables) from one the output lost.
+        std::fs::copy(&src, out.join(format!("{name}.base"))).unwrap();
         writeln!(sums, "{}  {name}", sha256_hex(&path)).unwrap();
         println!("wrote {}", path.display());
         written += 1;
@@ -3843,7 +3846,15 @@ fn check_p4_vm_returns() {
         );
         return;
     }
-    let key = |f: &super::super::Finding| (format!("{:?}", f.kind), f.object.clone(), f.index);
+    // Compact renumbers real indexes (t_pair 1, 2 -> 0, 1), so a finding is
+    // known by its kind, object and detail without the leading "index N: ".
+    let key = |f: &super::super::Finding| {
+        let detail = match f.detail.split_once(": ") {
+            Some((head, rest)) if head.starts_with("index ") => rest.to_string(),
+            _ => f.detail.clone(),
+        };
+        (format!("{:?}", f.kind), f.object.clone(), detail)
+    };
     let mut errors = 0;
     for (sub, path) in &files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
