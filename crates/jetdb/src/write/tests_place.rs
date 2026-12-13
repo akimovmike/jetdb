@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::super::fsck::gate;
+use super::super::fsck::{gate, FindingKind};
 use super::super::pages::{
     add_row, overwrite_row, parse_data_page, set_flags, Pages, FLAG_DELETED, FLAG_TARGET,
 };
@@ -529,13 +529,10 @@ fn lval_pages_in_column_maps_only() {
         let mut want = owned_before;
         want.extend(&data_pages);
         assert!(map_pages(&mut s, a.owned) == want, "{name}");
-        // Each full chunk page leaves the free map when the next row finds
-        // it full; the page of the short last row stays.
-        let last = *data_pages.last().unwrap();
+        // Chain pages never join the free map, the short last one included
+        // (Access frees them whole when it deletes the value).
         assert!(a.free != 0);
-        let mut want = free_before;
-        want.insert(last);
-        assert!(map_pages(&mut s, a.free) == want, "{name}");
+        assert!(map_pages(&mut s, a.free) == free_before, "{name}");
         // No other map of the table changed (unless it shares a host page row
         // with the grown ones, the rows themselves are the same bytes).
         for (m, before) in others.iter().zip(&others_before) {
@@ -591,9 +588,8 @@ fn lval_multi_page_fault_at_every_step_restores_state() {
             }
         }
         let (steps, desc) = done.expect("the write never succeeded");
-        // Four chunk pages, each: the page, its global bit, owned and free
-        // bits, and the row;
-        assert!(steps >= 4 * 4, "{name}: only {steps} writes");
+        // Four chunk pages, each: the page, its global bit and owned bit;
+        assert!(steps >= 4 * 3, "{name}: only {steps} writes");
         let var = var_data(desc, &data);
         let pages = map_pages(&mut s, l.owned);
         lval::check(&mut Pages::new(&mut s.reader), &var, &pages)
@@ -611,5 +607,80 @@ fn lval_multi_page_fault_at_every_step_restores_state() {
         )
         .is_ok());
         save_passes(&mut s);
+    }
+}
+
+/// Every page that holds a row of a multi-page value holds only that row:
+/// Access frees such a page whole when it deletes the value (D7 VM run,
+/// docs/vm-runs/2026-12-13-p4-verify.md), so a value put next to a chain row
+/// would be lost.
+#[test]
+fn lval_chain_pages_hold_one_row() {
+    for (name, mut s) in fixtures() {
+        let maps = lval_maps(&mut s);
+        let l = maps[0].clone();
+        let mut vars = Vec::new();
+        for (len, seed) in [
+            (4072 + 1478, 1u8),
+            (65, 2),
+            (1210, 3),
+            (3 * 4072 + 7, 4),
+            (80, 5),
+        ] {
+            let data = bytes(len, seed);
+            let desc = lval::write(&mut s, Some(&l), &data).unwrap();
+            vars.push((var_data(desc, &data), data));
+        }
+        let mut chain_pages = BTreeSet::new();
+        for (var, _) in &vars {
+            if var[3] & 0xC0 != 0 {
+                continue;
+            }
+            let mut pg_row = u32_at(var, 4);
+            while pg_row != 0 {
+                chain_pages.insert(pg_row >> 8);
+                pg_row = u32_at(&s.reader.read_pg_row(pg_row).unwrap(), 0);
+            }
+        }
+        assert_eq!(chain_pages.len(), 2 + 4, "{name}");
+        let free = map_pages(&mut s, l.free);
+        for &p in &chain_pages {
+            let page = s.reader.read_page_copy(p).unwrap();
+            let live = parse_data_page(&page)
+                .slots
+                .iter()
+                .filter(|x| x.flags & FLAG_DELETED == 0)
+                .count();
+            assert_eq!(live, 1, "{name}: chain page {p} holds {live} rows");
+            assert!(
+                !free.contains(&p),
+                "{name}: chain page {p} is in the free map"
+            );
+        }
+        let pages = map_pages(&mut s, l.owned);
+        for (var, data) in &vars {
+            lval::check(&mut Pages::new(&mut s.reader), var, &pages)
+                .unwrap_or_else(|d| panic!("{name}: {:?} {}", d.kind, d.detail));
+            assert!(read_lval_data(var, Some(&mut s.reader)).unwrap() == *data);
+        }
+        save_passes(&mut s);
+
+        // fsck's walk refuses a chain page that holds a second row.
+        let (var, _) = &vars[0];
+        let mut pg_row = u32_at(var, 4);
+        pg_row = u32_at(&s.reader.read_pg_row(pg_row).unwrap(), 0);
+        let tail = pg_row >> 8;
+        let mut page = s.reader.read_page_copy(tail).unwrap();
+        add_row(&mut page, &[9; 70], 0).unwrap();
+        s.staged(|s| Ok(s.reader.write_page(tail, page)?)).unwrap();
+        match lval::check(&mut Pages::new(&mut s.reader), var, &pages) {
+            Err(d) => assert_eq!(
+                d.kind,
+                FindingKind::LvalChainPageShared,
+                "{name}: {}",
+                d.detail
+            ),
+            Ok(()) => panic!("{name}: a shared chain page passed"),
+        }
     }
 }

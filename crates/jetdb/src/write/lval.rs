@@ -115,6 +115,29 @@ fn chain(pc: &mut Pages, first: u32, pages: &BTreeSet<u32>) -> Result<usize, Def
         total += row.len() - 4;
         pg_row = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
     }
+    // Checked once the chain is known sound, so a cycle reports as a cycle.
+    for &pg_row in &seen {
+        let live = pc.row(pg_row).ok().and_then(|r| {
+            let d = r.page.data.as_ref()?;
+            Some(
+                d.slots
+                    .iter()
+                    .filter(|s| s.flags & FLAG_DELETED == 0)
+                    .count(),
+            )
+        });
+        if live != Some(1) {
+            return Err(defect(
+                FindingKind::LvalChainPageShared,
+                format!(
+                    "page {} of a multi-page long value holds {} live rows; Access \
+                     frees such a page whole when it deletes the value",
+                    pg_row >> 8,
+                    live.unwrap_or(0)
+                ),
+            ));
+        }
+    }
     Ok(total)
 }
 
@@ -129,8 +152,13 @@ fn descriptor(kind: u32, len: usize, pg_row: u32) -> [u8; HEADER] {
 /// Put one row on a long-value page of the column and give its `pg_row`.
 ///
 /// The page is read again after `place_row`, which may append pages and so
-/// repack page 1; no copy of a page lives across it.
+/// repack page 1; no copy of a page lives across it. With no free-space map
+/// `place_row` would take the last owned page, which may be a chain page, so
+/// the row gets a page of its own instead.
 fn put_row(s: &mut WriteSession, maps: &RawLval, row: &[u8]) -> Result<u32, WriteError> {
+    if maps.free == 0 {
+        return put_alone(s, maps, row);
+    }
     let size = s.reader.format().page_size;
     let page_no = s.place_row(
         maps.owned,
@@ -142,6 +170,18 @@ fn put_row(s: &mut WriteSession, maps: &RawLval, row: &[u8]) -> Result<u32, Writ
     let mut page = s.reader.read_page_copy(page_no)?;
     let slot = add_row(&mut page, row, 0)?;
     s.reader.write_page(page_no, page)?;
+    Ok(page_no << 8 | u32::from(slot))
+}
+
+/// Put `row` alone on a new long-value page that joins the owned map only.
+///
+/// Every row of a multi-page value goes this way: Access keeps such pages out
+/// of the free-space map, puts nothing else on them, and frees each page whole
+/// when it deletes the value, so another value sharing the page would be lost.
+fn put_alone(s: &mut WriteSession, maps: &RawLval, row: &[u8]) -> Result<u32, WriteError> {
+    let mut page = empty_data_page(s.reader.format().page_size, LVAL_TAG);
+    let slot = add_row(&mut page, row, 0)?;
+    let page_no = s.alloc_page(page, &[maps.owned])?;
     Ok(page_no << 8 | u32::from(slot))
 }
 
@@ -172,10 +212,12 @@ fn link(s: &mut WriteSession, prev: u32, next: u32) -> Result<(), WriteError> {
 /// | up to 4076 | single page `0x40` | one row of a long-value page, `data` |
 /// | more | multi-page `0x00` | rows `[next pg_row u32][up to 4072 bytes]`, the last `next` being 0 |
 ///
-/// The rows go on the pages of the column's own maps, by the placement of
-/// rows (`place_row`), with the tag "LVAL" as the owner. A chain is written
+/// A single-page row goes on the pages of the column's own maps, by the
+/// placement of rows (`place_row`), with the tag "LVAL" as the owner. Each row
+/// of a chain gets a new page of its own, in the owned map and never in the
+/// free-space map, as Access writes them (`put_alone`). A chain is written
 /// first row first, each row's `next` patched in once the row after it has a
-/// place; a short last row then lands on a page that stays in the free map.
+/// place.
 /// The whole write is one staged step. A value over 64 bytes in a
 /// column with no maps, or whose owned map is 0, is refused.
 pub(super) fn write(
@@ -208,7 +250,7 @@ pub(super) fn write(
             let mut row = Vec::with_capacity(4 + chunk.len());
             row.extend_from_slice(&[0; 4]);
             row.extend_from_slice(chunk);
-            let pg_row = put_row(s, maps, &row)?;
+            let pg_row = put_alone(s, maps, &row)?;
             if prev == 0 {
                 first = pg_row;
             } else {

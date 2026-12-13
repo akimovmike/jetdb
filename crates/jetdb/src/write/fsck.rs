@@ -73,6 +73,7 @@ pub enum FindingKind {
     LvalCycle,
     LvalMalformed,
     LvalLength,
+    LvalChainPageShared,
     // Indexes.
     IndexRootUnchecked,
     IndexLimit,
