@@ -1925,7 +1925,13 @@ fn refuses_unproven_unit_at_call() {
         t.raw.real_idxs[0].flags &= !(index_flags::UNIQUE | index_flags::REQUIRED);
         let bad = p2_row_bytes(&t, &code_value(&unproven_text(coll, "Q")));
         match t.check_keys(&mut s, &[&bad], &BTreeSet::new()) {
-            Err(WriteError::Unsupported(m)) => assert!(m.contains("proven"), "{name}: {m}"),
+            // X3: the message names the column as well as the reason.
+            Err(WriteError::Unsupported(m)) => {
+                assert!(
+                    m.contains("proven") && m.contains("column code"),
+                    "{name}: {m}"
+                )
+            }
             other => panic!("{name}: expected a refusal, got {other:?}"),
         }
         let good = p2_row_bytes(&t, &code_value("fine"));

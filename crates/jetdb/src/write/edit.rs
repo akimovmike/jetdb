@@ -700,8 +700,18 @@ impl Table {
 
     /// The encoded key of `raw` in `idx`.
     fn encode_key(&self, idx: &CheckedIndex, raw: &[Raw]) -> Result<Vec<u8>, WriteError> {
-        keys::encode(&idx.kcols, raw)
-            .or_else(|why| refuse(&self.name, format!("index {}: {why}", idx.label)))
+        keys::encode(&idx.kcols, raw).or_else(|why| {
+            // X3: name the column whose value alone is unkeyable, if one is.
+            let col = idx
+                .kcols
+                .iter()
+                .zip(raw)
+                .zip(&idx.cols)
+                .find(|((&k, &r), _)| keys::encode(&[k], &[r]).is_err())
+                .map(|(_, c)| format!(", column {}", c.name))
+                .unwrap_or_default();
+            refuse(&self.name, format!("index {}{col}: {why}", idx.label))
+        })
     }
 
     /// The key columns of `row` as text, for a message.
