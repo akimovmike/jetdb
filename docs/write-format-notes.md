@@ -83,7 +83,34 @@ Per column: 1 flag byte, then the value if not null.
 - Numeric (Fixed/LegacyFixedPoint), ExtDateTime: not verified.
 
 ## Index key encoding — text (General collation)
-Start flag, one inline code per character from per-character tables, end-of-text marker, then a trailing section of extra bytes (accents, case, specials). Key limit 510 bytes (truncated with a CRC digest). Jackcess `GeneralLegacyIndexCodes` (Jet4 "General legacy") and `GeneralIndexCodes` (ACE 2010+ "General"); other sort orders have their own tables. To be ported in P3b under `write/collate/` (Apache-2.0).
+Ported in P3b from Jackcess `GeneralLegacyIndexCodes` / `GeneralIndexCodes` (`write/collate/`, Apache-2.0, see its `NOTICE`; the four tables are the Jackcess blobs, the Java is upstream `be0a213`). Plan and evidence: `write-plan-p3b.md` (F1-F22, execution log); VM check: `vm-runs/2026-12-13-p3b-verify.md`.
+
+**Collation is per column.** Column descriptor bytes 11-12 = LCID (u16 LE), byte 13 = collation variant, byte 14 = version. Only an explicit (1033, 0, 0) = **General legacy** and (1033, 0, 1) = **General** have a key; anything else (1041 Japanese, a stored value 0 = "format default", a non-zero variant) has none: the index stays `IndexKeyUnchecked` and writes refuse. Never pick a collation from the file format: ACE14 files hold both (corpus: 832 General, 278 legacy columns). Access 2010 gives new tables (1033,0,0) in a DAO Jet4 file and in a copy of an ACE12 file, (1033,0,1) in an ACE14 copy. Memo keys are out (long-value reads).
+
+**Layout of one Text column in an entry:**
+- Flag `0x7F` ascending / `0x80` descending; null = flag only (`0x00` / `0xFF`); empty string = `7F 01 00` (desc `80 FE FF 00`).
+- The value is cut to 255 UTF-16 units, then trailing U+0020 are dropped (so "abc" and "abc  " are one key).
+- Per unit, its inline code (1-8 bytes) from the first-256 table or the ext table (line *j* = U+0100 + *j*, the surrogate block D800-DFFF skipped). Class letters: S inline only, I inline + extra code, U unprintable, P modifier of the last extra byte, Z inline + 2-bit "crazy" code, X ignored. General weights surrogates by formula; General legacy ignores them.
+- `01` (end of text), then up to three sections: (1) extra codes, each placed at its character position with `02` fill for the gap, trailing bytes 00-02 trimmed, the P modifier added to the last byte with byte wrap-around; (2) if crazy or unprintable codes exist: `01 01`, the crazy codes packed 3 per byte (trailing CODE_2 trimmed), the suffix `FF 02 80ⁿ FF 80ⁿ` with n = ⌈Z chars/7⌉ (counted before the trim), `FF` if unprintables follow; (3) `01` + per unprintable `(7 + 4·pos) | 0x8000` big-endian, `06`, code. Then `00`.
+- Descending: `00`, every byte after the flag inverted, then `00` uninverted.
+- **Positions (not in Jackcess):** Access advances the character position by the number of **sort elements** in a unit's inline code, not by 1. Extra codes are placed by element, unprintable codes by 2-byte word. General: an element is 2 bytes, or 4 when it starts with `FD` (a CJK ideograph: 1 element, 2 words). General legacy: a letter byte (0x38-0x6F) followed by 0x30-0x7F, or any last byte, is a 1-byte element; any other byte starts a 2-byte one. Pinned by `collate_positions_count_sort_elements` (ß, U+4DB5, U+FBEA). The `testUnicodeCompV2003.mdb` entry (Jackcess-written or Jet 4.0) moves by one per unit instead, so General legacy admits only values where both counts agree.
+- Case folds for most letters ("abc" = "ABC", "É" = "é"), not all (U+0186 / U+0254 differ). Access's unique check is key equality: the VM probes "abc"/"ABC", "abc"/"abc  " and ""/" " were refused as duplicates in every format, U+0186/U+0254 accepted.
+- Not modelled (outside the proven set): context marks Access keys as `FF FF` from the previous unit (U+3005, U+309D, U+30FC, U+FF70, …), General expansion letters counted as 2-4 characters, a few units with an extra trailing byte (06D6/06D7, 0EC6-0ECB, 1DCA, …). A value starting with U+FEFF is stored uncompressed and misread by every reader as compressed: refused.
+
+**Entry over 510 bytes:** cut to 508 bytes, bytes 508-509 = a 16-bit digest (Jackcess `KEY_DIGEST_TABLE`, start 0, high byte first) of the discarded bytes 508..len-1 (the very last byte does not feed it). All 1 771 long ACE14 General entries match; General legacy keeps refusing, since the `testUnicodeCompV2003` writer stored a 685-byte entry whole.
+
+**Proven set (`collate/proven.rs`, generated, `PROVEN_BLESS=1`).** The encoder reports each parameter its output depends on; `keys::encode` refuses the value (unkeyable → `IndexKeyUnchecked` in fsck, `Unsupported` in the writer) if any is outside the limits measured on corpus + sweep keys that equal Access's byte for byte:
+
+| Param | General legacy | General |
+|---|---|---|
+| Units | 65 521 (context marks out) | 64 479 (no high surrogate, so no surrogate pair; context marks and the classes above out) |
+| IOffset / ExtraLen | 258 / 258 | 260 / 256 |
+| UPos / UCount / ZRun | 254 / 255 / 255 | 255 / 255 / 255 |
+| Positions (element vs Jackcess count) | 0 | 63 (≤ 63 ideographs before a hyphen or apostrophe) |
+| Truncated | no (over 510 bytes refused) | yes |
+| PCase 3 (P wraps an extra byte to 0x00, makes a proper-prefix key) | refused | refused |
+
+**System tables** (writer guard, both collations): a table with catalog flag `0x80000000` **or** a name starting `MSys` (ASCII case-insensitive) refuses insert, delete and setting an index column; `is_system()` alone misses MSysAccessStorage, MSysNavPane*, MSysNameMap and others (flags `0x2` / `0xA`). P4 lifts this per table.
 
 ## tdef (Jet4) — offsets from the start of the tdef buffer
 | Offset | Field |
