@@ -15,7 +15,7 @@ use crate::file::PageReader;
 use crate::format::{JetVersion, ObjectType};
 use crate::table::{read_table_def, ColumnDef, TableDef};
 
-fn corpus_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(in crate::write) fn corpus_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
     entries.sort_by_key(|e| e.path());
     for e in entries {

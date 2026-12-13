@@ -104,6 +104,8 @@ impl From<std::io::Error> for WriteError {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ddl;
+#[cfg(test)]
 mod tests_gate;
 #[cfg(test)]
 mod tests_index;
