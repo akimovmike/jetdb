@@ -419,6 +419,51 @@ session.save("output.accdb", false)?;
 
 行が使わなくなった古い長い値（メモ、OLE）は、Access で最適化するまでファイルに残ります。
 
+### テーブルとインデックスの作成
+
+`WriteSession::create_table` と `WriteSession::create_index` は、テーブル、または既存のテーブルのインデックスを、Access が DAO の `CREATE TABLE` と `CREATE INDEX` で書くのと同じ形で追加します。定義、インデックスのページ、カタログの行、アクセス権のエントリを書きます。ほかの編集と同じようにメモリ上のコピーを変更し、`save` が検査して書き出します。
+
+```rust,no_run
+# #[cfg(all(feature = "write", any(unix, windows)))]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use jetdb::write::{ColumnSpec, IndexSpec, NewType, Order, TableSpec, WriteSession};
+
+let col = |name: &str, ty| ColumnSpec { name: name.into(), ty };
+let index = |name: &str, cols: &[(&str, Order)], primary: bool| IndexSpec {
+    name: name.into(),
+    cols: cols.iter().map(|(c, o)| (c.to_string(), *o)).collect(),
+    primary,
+    unique: false,
+    ignore_nulls: false,
+    required: false,
+};
+
+let mut session = WriteSession::open("input.accdb")?;
+session.create_table(&TableSpec {
+    name: "Orders".into(),
+    columns: vec![
+        col("id", NewType::AutoLong),
+        col("customer", NewType::Text(50)),
+        col("placed", NewType::DateTime),
+    ],
+    indexes: vec![index("pk_id", &[("id", Order::Asc)], true)],
+    created: 46369.5, // Access の日付（1899-12-30 からの日数）。ライブラリは時計を読みません
+})?;
+// すでにあるテーブルへのインデックス（一意インデックスで値が重複していれば `KeyViolation`）
+session.create_index("Orders", &index("ix_placed", &[("placed", Order::Desc)], false))?;
+session.insert("Orders", &[("customer", jetdb::Value::Text("Ada".into()))])?;
+session.save("output.accdb", false)?;
+# Ok(())
+# }
+# #[cfg(not(all(feature = "write", any(unix, windows))))]
+# fn main() {}
+```
+
+- テーブルには、`NewType` の型（Yes/No、Byte、Integer、Long、Long のオートナンバー、Single、Double、Currency、Date/Time、GUID、1〜255 文字の Text、Memo、OLE）の列を 1〜255 個、インデックスを最大 32 個まで持たせられます。インデックスは 1〜10 列で、各列は昇順か降順です。フラグ `primary`、`unique`、`ignore_nulls`、`required` は Access が書く組み合わせだけを使えます。Memo と OLE の列にはインデックスを付けられません。
+- `created` は作成日時を Access の日付で表したもので、呼び出し側が渡します。テーブルの作成日時と更新日時の両方にこの値を書きます。`create_index` は更新日時を変更しません。
+- 何も変更する前に `WriteError::Unsupported` で拒否するもの: 日本語 (1041) などの 1033 以外のカタログの並べ替え順序、入力の時点で `MSysObjects` や `MSysACEs` にチェッカーの指摘があるデータベース、新しい行の導出元の規則に従っていないデータベース、VM での確認が済んでいないバージョン・並べ替え順序・サイズのファイル、Access が受け付けない名前（列名とインデックス名は 1〜64 文字の ASCII 印字可能文字で、``. ! ` [ ] \`` を含まず、両端に空白がないこと。テーブル名は `MSys`、`USys`、`~` で始められません）、テーブルやクエリですでに使われている名前、4096 バイトの 1 ページに収まらない定義、Decimal・Binary・固定長 Text・ハイパーリンク型・コンプレックスカラム・集計型の列、ページ 512 をまたぐテーブルやインデックスのツリー。テーブルやインデックスの削除と変更は対応していません。
+- 新しいテーブルには列のプロパティがありません。`AllowZeroLength` プロパティがないため、`insert` はその Text 列への `""` を拒否します。DAO の `CREATE TABLE` で作ったテーブルと同じです。列がすべて Yes/No のテーブルへの `insert` も拒否します。
+
 ## パスワード保護されたデータベース
 
 パスワード保護された .accdb ファイル（Agile Encryption、RC4 CryptoAPI、Standard AES・NonStandard AES で暗号化されたもの）は、[`PageReader::open_with_password`] で開きます。
@@ -484,6 +529,6 @@ Jet3 (Access 97) のファイルは、文字列をデータベースのコード
 
 # 制限事項
 
-- `write` フィーチャーなしでは読み取り専用です。有効にすると、インデックスがすべて数値・日付・Yes/No・GUID キーのテーブルへの挿入・削除・キーの更新と、インデックスに含まれない列の更新ができます（「行の書き込み」を参照）
+- `write` フィーチャーなしでは読み取り専用です。有効にすると、インデックスがすべて数値・日付・Yes/No・GUID・Text（「一般」と「一般 - 従来」の並べ替え順序）の列をキーとするテーブルへの挿入・削除・キーの更新、インデックスに含まれない列の更新、テーブルとインデックスの作成ができます（「行の書き込み」を参照）
 - インデックスを使った検索は非対応です（順次スキャンのみ）
 - パスワード保護された .accdb ファイルは [`PageReader::open_with_password`] で開く必要があります（Agile Encryption、RC4 CryptoAPI、Standard AES・NonStandard AES）

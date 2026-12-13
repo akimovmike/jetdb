@@ -419,6 +419,51 @@ session.save("output.accdb", false)?;
 
 Old long values (Memo, OLE) a row no longer uses stay in the file until Access compacts it.
 
+### Creating Tables and Indexes
+
+`WriteSession::create_table` and `WriteSession::create_index` add a table, or an index to an existing table, in the shape Access writes for DAO `CREATE TABLE` and `CREATE INDEX`: the definition, the index pages, the catalog row and its access entries. Like every edit they change the copy in memory; `save` checks and writes it.
+
+```rust,no_run
+# #[cfg(all(feature = "write", any(unix, windows)))]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use jetdb::write::{ColumnSpec, IndexSpec, NewType, Order, TableSpec, WriteSession};
+
+let col = |name: &str, ty| ColumnSpec { name: name.into(), ty };
+let index = |name: &str, cols: &[(&str, Order)], primary: bool| IndexSpec {
+    name: name.into(),
+    cols: cols.iter().map(|(c, o)| (c.to_string(), *o)).collect(),
+    primary,
+    unique: false,
+    ignore_nulls: false,
+    required: false,
+};
+
+let mut session = WriteSession::open("input.accdb")?;
+session.create_table(&TableSpec {
+    name: "Orders".into(),
+    columns: vec![
+        col("id", NewType::AutoLong),
+        col("customer", NewType::Text(50)),
+        col("placed", NewType::DateTime),
+    ],
+    indexes: vec![index("pk_id", &[("id", Order::Asc)], true)],
+    created: 46369.5, // an Access date (days since 1899-12-30): the library reads no clock
+})?;
+// An index on a table that is already there (a duplicate in a unique index is a `KeyViolation`).
+session.create_index("Orders", &index("ix_placed", &[("placed", Order::Desc)], false))?;
+session.insert("Orders", &[("customer", jetdb::Value::Text("Ada".into()))])?;
+session.save("output.accdb", false)?;
+# Ok(())
+# }
+# #[cfg(not(all(feature = "write", any(unix, windows))))]
+# fn main() {}
+```
+
+- A table has 1 to 255 columns of the types of `NewType` (Yes/No, Byte, Integer, Long, Long AutoNumber, Single, Double, Currency, Date/Time, GUID, Text of 1 to 255 characters, Memo, OLE) and at most 32 indexes. An index has 1 to 10 columns, each ascending or descending, and the flags `primary`, `unique`, `ignore_nulls` and `required` in the combinations Access writes. Memo and OLE columns cannot be indexed.
+- `created` is the creation time as an Access date, supplied by the caller. The table gets it as both its creation and its update time; `create_index` leaves the update time alone.
+- Refused with `WriteError::Unsupported`, before anything changes: a Japanese (1041) or any other non-1033 catalog sort order, a database whose `MSysObjects` or `MSysACEs` carries findings from the input, a database that does not follow the rules the new rows are derived from, a file of a version, sort order and size that the VM checks did not cover, names Access does not accept (a column or index name must be 1 to 64 printable ASCII characters without ``. ! ` [ ] \`` and without a space at either end; a table name may not start with `MSys`, `USys` or `~`), a name already used by a table or query, a definition that does not fit one 4096-byte page, Decimal, Binary, fixed-length Text, Hyperlink, complex and calculated columns, and a table or index tree that would span page 512. Dropping and altering tables and indexes are not supported.
+- A new table carries no column properties. Without an `AllowZeroLength` property, `insert` refuses `""` in its Text columns, as on any table made by DAO `CREATE TABLE`. `insert` also refuses a table whose columns are all Yes/No.
+
 ## Password-Protected Databases
 
 Use [`PageReader::open_with_password`] to open password-protected .accdb files, encrypted with Agile Encryption, RC4 CryptoAPI, or Standard or NonStandard AES.
@@ -485,6 +530,6 @@ A Jet3 (Access 97) file stores text in the code page of the database, such as 12
 
 # Limitations
 
-- Read-only without the `write` feature; with it, inserts, deletes and key updates on tables whose indexes are all numeric, date, Yes/No or GUID keyed, and updates of columns in no index (see [Writing Rows](#writing-rows-feature-write))
+- Read-only without the `write` feature; with it, inserts, deletes and key updates on tables whose indexes are all keyed by numeric, date, Yes/No, GUID or Text columns (General and General - Legacy sort orders), updates of columns in no index, and creating tables and indexes (see [Writing Rows](#writing-rows-feature-write))
 - No index-based lookups (full table scan only)
 - Password-protected .accdb files require [`PageReader::open_with_password`] (Agile Encryption, RC4 CryptoAPI, Standard/NonStandard AES)

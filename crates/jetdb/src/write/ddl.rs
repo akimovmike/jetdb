@@ -418,7 +418,7 @@ pub(super) fn preflight(s: &mut WriteSession, spec: &TableSpec) -> Result<Prefli
     let what = format!("create table {}", spec.name);
     let what = what.as_str();
 
-    let (_, sort, collation) = check_collation(s, what)?;
+    let (cohort, sort, collation) = check_collation(s, what)?;
     let enc = s.reader.text_encoding();
     check_insertable(s, what, SysTable::Objects)?;
     check_insertable(s, what, SysTable::Aces)?;
@@ -569,6 +569,8 @@ pub(super) fn preflight(s: &mut WriteSession, spec: &TableSpec) -> Result<Prefli
     // not measured). Each of the maps of a new table holds one root, so it
     // fits its window.
     let last = u64::from(next_page) + 1 + r as u64;
+    caps::ddl(cohort, sort, u64::from(next_page) >= MAP_START_LIMIT)
+        .or_else(|why| fail(what, why))?;
     if (u64::from(next_page) < MAP_START_LIMIT) != (last < MAP_START_LIMIT) {
         return fail(
             what,
@@ -915,7 +917,7 @@ fn plan_index(
 ) -> Result<IndexPlan, WriteError> {
     let what = format!("create index {}", spec.name);
     let what = what.as_str();
-    let (_, _, collation) = check_collation(s, what)?;
+    let (cohort, sort, collation) = check_collation(s, what)?;
     let enc = s.reader.text_encoding();
 
     // The table: a live user table, keyable, one tdef page (Y6).
@@ -1173,6 +1175,7 @@ fn plan_index(
         return fail(what, "the entries cannot be packed into pages");
     }
     let last = u64::from(first) + needed as u64 - 1;
+    caps::ddl(cohort, sort, u64::from(first) >= MAP_START_LIMIT).or_else(|why| fail(what, why))?;
     if (u64::from(first) < MAP_START_LIMIT) != (last < MAP_START_LIMIT) {
         return fail(
             what,

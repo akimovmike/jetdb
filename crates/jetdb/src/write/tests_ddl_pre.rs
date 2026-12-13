@@ -789,6 +789,45 @@ fn ddl_refuses_missing_or_ambiguous_markers() {
 }
 
 #[test]
+fn ddl_refuses_unlisted_caps_row() {
+    // ACE12 is listed for small files only (caps::ddl). Pad past page 512
+    // with blank pages: below it the preflight accepts, from it on the
+    // matrix refuses, for create_table and for create_index.
+    let Some(mut s) = fixture("p3-ace12.accdb") else {
+        return;
+    };
+    let size = s.reader.format().page_size;
+    let pad = |s: &mut WriteSession, count: u32| {
+        while s.reader.page_count() < count {
+            s.staged(|s| Ok(s.reader.append_page(vec![0; size])?))
+                .unwrap();
+        }
+    };
+    assert!(s.reader.page_count() < 500);
+    assert!(preflight(&mut s, &spec("NewTable")).is_ok());
+    pad(&mut s, 512);
+    let m = refused(&mut s, &spec("NewTable"));
+    assert!(
+        m.starts_with("create table NewTable: no DDL row for Ace12, sort order 1033/0/0"),
+        "{m}"
+    );
+    assert!(m.contains("from-512"), "{m}");
+
+    let mut s = fixture("p3-ace12.accdb").unwrap();
+    let ix = index("ix_caps", &[("c1", Order::Asc)]);
+    s.table_def("k_wide")
+        .expect("p3-ace12.accdb has the table k_wide");
+    pad(&mut s, 512);
+    match s.create_index("k_wide", &ix) {
+        Err(WriteError::Unsupported(m)) => {
+            assert!(m.starts_with("create index ix_caps: "), "{m}");
+            assert!(m.contains("no DDL row for Ace12"), "{m}");
+        }
+        other => panic!("expected the matrix refusal, got {other:?}"),
+    }
+}
+
+#[test]
 fn ddl_refuses_two_containers_by_count() {
     let objs = |n: usize| -> Vec<Obj> {
         (0..n)
