@@ -3578,6 +3578,27 @@ fn p4_make(src: &Path, base: &str, out_name: &str, seed: u64) -> (Vec<u8>, Strin
     }
     e.line(&["meta", "owner_ref", &escape(&owner_ref)]);
 
+    // create_index on k_auto first, while the file is still short: on ACE12
+    // the DDL matrix allows only pages below 512 (caps::ddl), and the n_all
+    // rows below push the end of the file past it.
+    let k_auto_ux = p4_idx(
+        "ux_smoke",
+        &[("id", Order::Desc), ("n", Order::Asc)],
+        P4_UNIQUE,
+    );
+    let k_auto_ix = p4_idx(
+        "ix_smoke",
+        &[("f", Order::Desc), ("d", Order::Asc)],
+        P4_PLAIN,
+    );
+    let has_k_auto = s.table_def("k_auto").is_ok();
+    if has_k_auto {
+        s.create_index("k_auto", &k_auto_ux)
+            .unwrap_or_else(|e| panic!("{out_name}: create index ux_smoke: {e}"));
+        s.create_index("k_auto", &k_auto_ix)
+            .unwrap_or_else(|e| panic!("{out_name}: create index ix_smoke: {e}"));
+    }
+
     // Tables.
     let all = p4_all_spec();
     let empty = p4_empty_spec();
@@ -3635,19 +3656,8 @@ fn p4_make(src: &Path, base: &str, out_name: &str, seed: u64) -> (Vec<u8>, Strin
     let mut all_indexes = all.indexes.clone();
     let mut checked: Vec<(&str, Option<usize>)> = vec![("n_empty", Some(1)), ("n_lval", Some(1))];
     let mut k_auto_lines: Vec<String> = Vec::new();
-    if s.table_def("k_auto").is_ok() {
-        let ux = p4_idx(
-            "ux_smoke",
-            &[("id", Order::Desc), ("n", Order::Asc)],
-            P4_UNIQUE,
-        );
-        let ix = p4_idx(
-            "ix_smoke",
-            &[("f", Order::Desc), ("d", Order::Asc)],
-            P4_PLAIN,
-        );
-        s.create_index("k_auto", &ux).unwrap();
-        s.create_index("k_auto", &ix).unwrap();
+    if has_k_auto {
+        let (ux, ix) = (k_auto_ux, k_auto_ix);
         let def = s.table_def("k_auto").unwrap();
         let rows = p4_rows(&mut s, "k_auto");
         let pos = |n: &str| def.columns.iter().position(|c| c.name == n).unwrap();
