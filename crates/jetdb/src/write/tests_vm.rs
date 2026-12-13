@@ -3176,7 +3176,8 @@ fn p4_dao(ty: NewType) -> (&'static str, u32, u32, u32) {
         NewType::Text(n) => ("Text", 10, u32::from(n), 2),
         NewType::Ole => ("OleH", 11, 0, 2),
         NewType::Memo => ("MemoH", 12, 0, 2),
-        NewType::Guid => ("Guid", 15, 16, 1),
+        // DAO-DDL stores GUID as a variable column (format notes, F2).
+        NewType::Guid => ("Guid", 15, 16, 2),
     }
 }
 

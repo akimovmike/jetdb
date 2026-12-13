@@ -538,8 +538,13 @@ function Mutate($db, $E, $gone, $added, $delta) {
     while (-not $rs.EOF) {
       $id = [string]$rs.Fields.Item('id').Value
       [void]$added.Add(@('seek', 'n_all', 'id', $id, 'PrimaryKey', 'Long', "Long:$id"))
-      [void]$added.Add(@('seek', 'n_all', 'id', $id, 'ux_t50', 'Long', 'Text:' + (Esc ([string]$rs.Fields.Item('c_t50').Value))))
-      if ($hasT255) { [void]$added.Add(@('seek', 'n_all', 'id', $id, 'ux_t255', 'Long', 'Text:' + (Esc ([string]$rs.Fields.Item('c_t255').Value)))) }
+      # Values into variables first: in command mode `Esc ([string]$x.Value)` passes `.Value` as a
+      # second argument and Esc sees an empty string.
+      $t50 = [string]$rs.Fields.Item('c_t50').Value
+      $t255 = [string]$rs.Fields.Item('c_t255').Value
+      if ($t50.Length -eq 0) { throw "added row $id read back with an empty c_t50" }
+      [void]$added.Add(@('seek', 'n_all', 'id', $id, 'ux_t50', 'Long', ('Text:' + (Esc $t50))))
+      if ($hasT255) { [void]$added.Add(@('seek', 'n_all', 'id', $id, 'ux_t255', 'Long', ('Text:' + (Esc $t255)))) }
       $rs.MoveNext()
     }
     CloseRs $rs; $rs = $null
@@ -709,6 +714,10 @@ foreach ($src in $files) {
     $m.lines
     if ($m.error -ne 'none') { "MUTATE FAIL error=$($m.error)"; $ok = $false }
     else {
+      # DDL through Execute leaves the cached TableDefs without ix_vm and c_vm.
+      $db.TableDefs.Refresh()
+      $db.TableDefs.Item('n_all').Indexes.Refresh()
+      $db.TableDefs.Item('n_all').Fields.Refresh()
       $mutSeeks = New-Object System.Collections.ArrayList
       foreach ($f in $E.seeklines) { if ($f[1] -eq 'n_all' -and $f[0] -eq 'seek') { [void]$mutSeeks.Add($f) } }
       foreach ($f in $added) { [void]$mutSeeks.Add($f) }
