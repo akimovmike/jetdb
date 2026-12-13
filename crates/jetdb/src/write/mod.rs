@@ -23,6 +23,7 @@ mod umap;
 pub use edit::RowId;
 pub use fsck::{fsck, Finding, FindingKind, FsckReport, FsckStats, IndexScope, Severity};
 pub use session::WriteSession;
+pub use tdef_new::{ColumnSpec, IndexSpec, NewType, Order, TableSpec};
 pub use text::{parse_value, value_text};
 
 use std::fmt;

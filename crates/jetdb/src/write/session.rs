@@ -1,6 +1,6 @@
 //! The write session: the page overlay of a database and its output.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
 #[cfg(any(unix, windows, test))]
 use std::io::{Read, Seek, SeekFrom};
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows, test))]
 use sha2::{Digest, Sha256};
 
+use super::ddl::{self, DdlEntry};
 use super::edit::{self, RowId};
 use super::fsck::{fsck, gate, index_digests, FsckReport};
 use super::ibuild::{build_tree, index_entries, pages_needed};
@@ -50,6 +51,9 @@ pub struct WriteSession {
     #[cfg(any(unix, windows))]
     source: Option<SourceId>,
     pub(super) source_report: FsckReport,
+    /// The tables DDL touched in this session, by name (Y8): changed only
+    /// after the staged step that wrote their pages returned Ok.
+    pub(super) ddl: BTreeMap<String, DdlEntry>,
 }
 
 /// The save scope: opened on creation, rolled back when dropped, on every
@@ -192,6 +196,7 @@ impl WriteSession {
             #[cfg(any(unix, windows))]
             source,
             source_report,
+            ddl: BTreeMap::new(),
         })
     }
 
@@ -230,11 +235,15 @@ impl WriteSession {
             ));
         }
         let mut scope = SaveScope::open(self);
-        let rebuilt = scope.rebuild_indexes()?;
+        let mut rebuilt = scope.rebuild_indexes()?;
+        // Y5: every DDL index is verified, rebuilt or not: the gate refuses
+        // one whose scope is missing or not `checked`.
+        rebuilt.extend(scope.ddl_indexes());
         let touched = scope.reader.dirty_pages();
         let bytes = serialize(&mut scope.reader, 1)?;
         let report = fsck(&mut PageReader::open_reader(Cursor::new(bytes.clone()))?)?;
         gate(&report, &scope.source_report, &touched, &rebuilt).map_err(WriteError::Refused)?;
+        ddl::verify_output(&bytes, &scope.ddl)?;
         Ok(bytes)
     }
 
@@ -475,11 +484,22 @@ impl WriteSession {
         })
     }
 
+    /// The `(table, index)` of every real index of every table DDL touched
+    /// in this session.
+    fn ddl_indexes(&self) -> BTreeSet<(String, u16)> {
+        self.ddl
+            .iter()
+            .flat_map(|(t, e)| (0..e.index_count()).map(move |i| (t.clone(), i as u16)))
+            .collect()
+    }
+
     /// Rebuild, inside the save scope, every index whose rows changed
     /// (docs/write-plan-p3a.md, Semantics 4), and give the `(table, index)` of
     /// each, for the gate.
     ///
-    /// Candidates are the tables with an owned page in the overlay. Each real
+    /// Candidates are the tables with an owned page in the overlay, and every
+    /// table DDL touched in the session (C1): each real index of those is
+    /// rebuilt whether or not its table has a dirty page. Each real
     /// index is digested with the very inputs fsck uses and compared with the
     /// digest of the source: a different one makes the index key-dirty, and a
     /// digest that is missing on either side does so only for a keyable table
@@ -493,20 +513,21 @@ impl WriteSession {
     /// is not written.
     ///
     /// Needs the open save scope; the pages it writes never outlive it.
-    fn rebuild_indexes(&mut self) -> Result<BTreeSet<(String, u16)>, WriteError> {
+    pub(super) fn rebuild_indexes(&mut self) -> Result<BTreeSet<(String, u16)>, WriteError> {
         #[cfg(test)]
         if REBUILD_PANIC.with(std::cell::Cell::get) {
             panic!("injected panic in rebuild_indexes");
         }
         let mut rebuilt = BTreeSet::new();
         let dirty = self.reader.dirty_pages();
-        let names: BTreeSet<String> = self
+        let mut names: BTreeSet<String> = self
             .source_report
             .index_scopes
             .keys()
             .map(|(t, _)| t.clone())
             .collect();
-        if dirty.is_empty() || names.is_empty() {
+        names.extend(self.ddl.keys().cloned());
+        if names.is_empty() || (dirty.is_empty() && self.ddl.is_empty()) {
             return Ok(rebuilt);
         }
         let catalog = read_catalog(&mut self.reader)?;
@@ -526,7 +547,9 @@ impl WriteSession {
             let Ok(owned) = umap::decode(&mut Pages::new(&mut self.reader), raw.owned_map) else {
                 continue;
             };
-            if owned.pages.is_disjoint(&dirty) {
+            // A DDL table is rebuilt whatever its pages say (C1).
+            let is_ddl = self.ddl.contains_key(&name);
+            if !is_ddl && owned.pages.is_disjoint(&dirty) {
                 continue;
             }
             let digests = index_digests(
@@ -543,10 +566,11 @@ impl WriteSession {
                     .index_scopes
                     .get(&(name.clone(), i as u16))
                     .and_then(|s| s.digest);
-                let changed = match (was, now) {
-                    (Some(a), Some(b)) => a != *b,
-                    _ => keyable,
-                };
+                let changed = is_ddl
+                    || match (was, now) {
+                        (Some(a), Some(b)) => a != *b,
+                        _ => keyable,
+                    };
                 if !changed {
                     continue;
                 }
@@ -630,11 +654,14 @@ impl WriteSession {
         }
         for (i, idx) in raw.real_idxs.iter().enumerate() {
             let label = index_label(def, raw, i);
-            let scoped = self
-                .source_report
-                .index_scopes
-                .get(&(table.to_string(), i as u16))
-                .is_some_and(|s| s.digest.is_some());
+            // A table DDL made in this session has no scope in the source
+            // report; its indexes are rebuilt and verified at the save (C2).
+            let scoped = self.ddl.contains_key(table)
+                || self
+                    .source_report
+                    .index_scopes
+                    .get(&(table.to_string(), i as u16))
+                    .is_some_and(|s| s.digest.is_some());
             if !scoped {
                 return Err(format!(
                     "index {label} on {} cannot be fully checked in the file (no digest of \

@@ -6,20 +6,22 @@
 //! only the code of this file can call (Y2): the public insert, delete and
 //! key update still refuse every system table.
 
-// `create_table` (D4b) and `create_index` (D5) are not written yet, so
-// nothing outside the tests calls these items.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::caps::{self, Cohort};
 use super::edit::{insert_internal, Op, Table};
+use super::ibuild::build_tree;
 use super::keys::{self, Collation, KeyColumn, KeyType, Raw};
+use super::pages::{add_row, empty_data_page, Pages};
 use super::session::WriteSession;
-use super::tdef_new::{self, NewType, TableSpec, TdefPages};
+use super::tdef_new::{self, IndexSpec, NewType, Order, TableSpec, TdefPages};
+use super::tdef_raw::{self, u32_at, REAL_IDXS};
 use super::WriteError;
-use crate::data::Value;
+use crate::data::{self, Value};
 use crate::encoding::TextEncoding;
+use crate::file::PageReader;
+use crate::format::{ColumnType, CATALOG_PAGE};
+use crate::table::{read_table_def, IndexColumnOrder, TableDef};
 
 /// The proof that the caller is the DDL code: only this file builds one (the
 /// field is private to this module), and the only thing it opens is
@@ -65,7 +67,6 @@ const MAX_NAME_UNITS: usize = 64;
 /// What the preflight reads from the file and the create paths then use.
 #[derive(Debug, Clone)]
 pub(super) struct Preflight {
-    pub cohort: Cohort,
     /// The page-0 sort order, which every new column carries (Y4).
     pub sort: [u8; 4],
     pub collation: Collation,
@@ -196,10 +197,9 @@ fn int(v: &Value) -> Option<i64> {
     }
 }
 
-/// The position of the column `name` of `table`.
-fn column_at(s: &mut WriteSession, table: &str, name: &str) -> Result<usize, WriteError> {
-    s.table_def(table)?
-        .columns
+/// The position of the column `name` in `def`, a definition of `table`.
+fn column_in(def: &TableDef, table: &str, name: &str) -> Result<usize, WriteError> {
+    def.columns
         .iter()
         .position(|c| c.name == name)
         .ok_or_else(|| WriteError::Unsupported(format!("{table} has no column {name}")))
@@ -208,16 +208,24 @@ fn column_at(s: &mut WriteSession, table: &str, name: &str) -> Result<usize, Wri
 /// The live rows of MSysObjects. A row without an Id, a ParentId, a Name or
 /// a Type cannot be an object a name collides with and is left out.
 fn read_objects(s: &mut WriteSession) -> Result<Vec<Obj>, WriteError> {
+    let def = s.table_def("MSysObjects")?;
+    let rows: Vec<Vec<Value>> = s.rows("MSysObjects")?.into_iter().map(|(_, r)| r).collect();
+    objects_of(&def, &rows)
+}
+
+/// [`read_objects`] over rows already read.
+fn objects_of(def: &TableDef, rows: &[Vec<Value>]) -> Result<Vec<Obj>, WriteError> {
+    let at = |n: &str| column_in(def, "MSysObjects", n);
     let at = [
-        column_at(s, "MSysObjects", "Id")?,
-        column_at(s, "MSysObjects", "ParentId")?,
-        column_at(s, "MSysObjects", "Name")?,
-        column_at(s, "MSysObjects", "Type")?,
-        column_at(s, "MSysObjects", "Flags")?,
-        column_at(s, "MSysObjects", "Owner")?,
+        at("Id")?,
+        at("ParentId")?,
+        at("Name")?,
+        at("Type")?,
+        at("Flags")?,
+        at("Owner")?,
     ];
     let mut out = Vec::new();
-    for (_, row) in s.rows("MSysObjects")? {
+    for row in rows {
         let (Some(id), Some(parent), Value::Text(name), Some(ty)) = (
             int(&row[at[0]]),
             int(&row[at[1]]),
@@ -251,19 +259,22 @@ pub(super) struct Ace {
 }
 
 fn read_aces(s: &mut WriteSession) -> Result<Vec<Ace>, WriteError> {
-    let at = [
-        column_at(s, "MSysACEs", "ACM")?,
-        column_at(s, "MSysACEs", "FInheritable")?,
-        column_at(s, "MSysACEs", "SID")?,
-        column_at(s, "MSysACEs", "ObjectId")?,
-    ];
+    let def = s.table_def("MSysACEs")?;
+    let rows: Vec<Vec<Value>> = s.rows("MSysACEs")?.into_iter().map(|(_, r)| r).collect();
+    aces_of(&def, &rows)
+}
+
+/// [`read_aces`] over rows already read.
+fn aces_of(def: &TableDef, rows: &[Vec<Value>]) -> Result<Vec<Ace>, WriteError> {
+    let at = |n: &str| column_in(def, "MSysACEs", n);
+    let at = [at("ACM")?, at("FInheritable")?, at("SID")?, at("ObjectId")?];
     let mut out = Vec::new();
-    for (id, row) in s.rows("MSysACEs")? {
+    for (n, row) in rows.iter().enumerate() {
         let (Some(acm), Value::Bool(inherit), Value::Binary(sid), Some(object)) =
             (int(&row[at[0]]), &row[at[1]], &row[at[2]], int(&row[at[3]]))
         else {
             return Err(WriteError::Unsupported(format!(
-                "MSysACEs row {id} has a value DDL does not read"
+                "MSysACEs row {n} has a value DDL does not read"
             )));
         };
         out.push(Ace {
@@ -400,7 +411,7 @@ pub(super) fn preflight(s: &mut WriteSession, spec: &TableSpec) -> Result<Prefli
     let what = format!("create table {}", spec.name);
     let what = what.as_str();
 
-    let (cohort, sort, collation) = check_collation(s, what)?;
+    let (_, sort, collation) = check_collation(s, what)?;
     let enc = s.reader.text_encoding();
     check_insertable(s, what, SysTable::Objects)?;
     check_insertable(s, what, SysTable::Aces)?;
@@ -565,7 +576,6 @@ pub(super) fn preflight(s: &mut WriteSession, spec: &TableSpec) -> Result<Prefli
     }
 
     Ok(Preflight {
-        cohort,
         sort,
         collation,
         enc,
@@ -620,6 +630,7 @@ pub(super) fn insert_catalog_rows(
     spec: &TableSpec,
     tdef_page: u32,
 ) -> Result<(), WriteError> {
+    step()?;
     insert_internal(
         s,
         DdlToken(()),
@@ -627,7 +638,562 @@ pub(super) fn insert_catalog_rows(
         &catalog_row(pre, spec, tdef_page),
     )?;
     for row in ace_rows(pre, tdef_page) {
+        step()?;
         insert_internal(s, DdlToken(()), SysTable::Aces, &row)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DDL state (Y8)
+// ---------------------------------------------------------------------------
+
+/// What a table touched by DDL in this session started as.
+#[derive(Debug, Clone)]
+pub(super) enum DdlBase {
+    /// A table `create_table` made: its spec.
+    Spec(TableSpec),
+    /// An existing table, as the raw bytes of its table definition stood
+    /// before its first `create_index` (D5).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "D5 (create_index) builds a Source base")
+    )]
+    Source(Vec<u8>),
+}
+
+/// The DDL state of one table (`WriteSession::ddl`): its base and the
+/// indexes added to it since, in call order.
+#[derive(Debug, Clone)]
+pub(super) struct DdlEntry {
+    pub base: DdlBase,
+    pub added: Vec<IndexSpec>,
+}
+
+impl DdlEntry {
+    /// How many real indexes the table has now: those of the base and the
+    /// added ones (one real index per logical one, G5).
+    pub(super) fn index_count(&self) -> usize {
+        let base = match &self.base {
+            DdlBase::Spec(spec) => spec.indexes.len(),
+            // A table definition too short to hold the count has none the
+            // post-check could name; it refuses there.
+            DdlBase::Source(raw) => raw
+                .get(REAL_IDXS..REAL_IDXS + 4)
+                .map_or(0, |_| u32_at(raw, REAL_IDXS) as usize),
+        };
+        base + self.added.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection (tests)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(k)`: the step with number `k` of the next create fails.
+    pub(super) static FAULT_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Steps taken since the counter was last reset.
+    pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One step of the create path (each alloc, the tdef write, each internal
+/// insert). Tests make step number `FAULT_AT` fail, to see the rollback.
+fn step() -> Result<(), WriteError> {
+    #[cfg(test)]
+    {
+        let n = STEPS.with(|c| {
+            let n = c.get();
+            c.set(n + 1);
+            n
+        });
+        if FAULT_AT.with(std::cell::Cell::get) == Some(n) {
+            return Err(WriteError::Unsupported(format!(
+                "injected fault at step {n}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// create_table
+// ---------------------------------------------------------------------------
+
+/// Bytes of a map row: `[00][start u32][64-byte bitmap]` (F8).
+const MAP_ROW_LEN: usize = 69;
+
+impl WriteSession {
+    /// Create the table `spec` in the session's snapshot: its table
+    /// definition, its map page, one empty root page per index, and its rows
+    /// in MSysObjects and MSysACEs, exactly as DAO `CREATE TABLE` writes
+    /// them. The table then takes inserts, deletes and key updates like any
+    /// other; its indexes are built again at the save and verified by the
+    /// gate, and a post-check compares the output with the spec.
+    ///
+    /// Refuses with [`WriteError::Unsupported`], before anything changes, a
+    /// database whose catalog collation, header sort order, catalog rows or
+    /// ACE rows DDL does not know how to extend, a bad name or spec (see
+    /// docs/write-plan-p4.md, Semantics 2), a table definition over one page
+    /// and a table that would lie at page 512 or above. A failure leaves the
+    /// session as it was. `spec.created` is the creation time as an Access
+    /// date; the library reads no clock.
+    pub fn create_table(&mut self, spec: &TableSpec) -> Result<(), WriteError> {
+        let pre = preflight(self, spec)?;
+        // The DDL state follows the pages (Y8): only after the step that
+        // wrote them returned Ok.
+        let entry = self.staged(|s| build_table(s, &pre, spec))?;
+        self.ddl.insert(spec.name.clone(), entry);
+        Ok(())
+    }
+}
+
+/// Write the pages and the catalog rows of a new table; the caller runs it
+/// as one `staged` step.
+fn build_table(
+    s: &mut WriteSession,
+    pre: &Preflight,
+    spec: &TableSpec,
+) -> Result<DdlEntry, WriteError> {
+    let size = s.reader.format().page_size;
+    let r = spec.indexes.len();
+    let long_values = spec
+        .columns
+        .iter()
+        .filter(|c| matches!(c.ty, NewType::Memo | NewType::Ole))
+        .count();
+    let wrong = |what: &str, got: u32, want: u32| {
+        WriteError::Unsupported(format!(
+            "create table {}: internal error: the {what} page is {got}, expected {want}",
+            spec.name
+        ))
+    };
+
+    // T: a placeholder, written for real once the other pages exist (F8).
+    step()?;
+    let t = s.alloc_page(vec![0u8; size], &[])?;
+    if t != pre.next_page {
+        return Err(wrong("table definition", t, pre.next_page));
+    }
+
+    // H: the map host. Row 0 owned, row 1 free, one row per index, two per
+    // Memo/OLE column, every map empty; the roots join theirs below.
+    let mut host = empty_data_page(size, 0);
+    for _ in 0..2 + r + 2 * long_values {
+        add_row(&mut host, &[0u8; MAP_ROW_LEN], 0)?;
+    }
+    step()?;
+    let h = s.alloc_page(host, &[])?;
+    if h != t + 1 {
+        return Err(wrong("map host", h, t + 1));
+    }
+
+    // One empty root leaf per index, owned by T, in its map row.
+    let mut roots = Vec::with_capacity(r);
+    for i in 0..r {
+        let want = t + 2 + i as u32;
+        let images = build_tree(&[], t, &[want]).map_err(|e| {
+            WriteError::Unsupported(format!("create table {}: empty root: {e}", spec.name))
+        })?;
+        let [(_, image)] = <[_; 1]>::try_from(images).map_err(|_| {
+            WriteError::Unsupported(format!(
+                "create table {}: internal error: an empty tree is not one page",
+                spec.name
+            ))
+        })?;
+        step()?;
+        let root = s.alloc_page(image, &[(h << 8) | (2 + i as u32)])?;
+        if root != want {
+            return Err(wrong("index root", root, want));
+        }
+        roots.push(root);
+    }
+
+    // The final table definition.
+    let key_of = |n: &str| text_key(pre.collation, pre.enc, n).ok();
+    let pages = TdefPages {
+        tdef: t,
+        host: h,
+        roots,
+    };
+    let tdef = tdef_new::encode(spec, pre.sort, &pages, &key_of)?;
+    step()?;
+    s.reader.write_page(t, tdef)?;
+
+    insert_catalog_rows(s, pre, spec, t)?;
+    Ok(DdlEntry {
+        base: DdlBase::Spec(spec.clone()),
+        added: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// verify_output (Semantics 6)
+// ---------------------------------------------------------------------------
+
+/// A mismatch of the post-check.
+fn post<T>(why: impl std::fmt::Display) -> Result<T, WriteError> {
+    Err(WriteError::Unsupported(format!("DDL post-check: {why}")))
+}
+
+/// The column type a spec type reads as.
+fn column_type(t: NewType) -> ColumnType {
+    match t {
+        NewType::Bool => ColumnType::Boolean,
+        NewType::Byte => ColumnType::Byte,
+        NewType::Int => ColumnType::Int,
+        NewType::Long | NewType::AutoLong => ColumnType::Long,
+        NewType::Single => ColumnType::Float,
+        NewType::Double => ColumnType::Double,
+        NewType::Currency => ColumnType::Money,
+        NewType::DateTime => ColumnType::Timestamp,
+        NewType::Guid => ColumnType::Guid,
+        NewType::Text(_) => ColumnType::Text,
+        NewType::Memo => ColumnType::Memo,
+        NewType::Ole => ColumnType::Ole,
+    }
+}
+
+/// The size a column of type `t` has in its descriptor: characters count
+/// twice for Text.
+fn column_size(t: NewType) -> u16 {
+    match t {
+        NewType::Bool | NewType::Byte => 1,
+        NewType::Int => 2,
+        NewType::Long | NewType::AutoLong | NewType::Single => 4,
+        NewType::Double | NewType::Currency | NewType::DateTime => 8,
+        NewType::Guid => 16,
+        NewType::Text(chars) => 2 * u16::from(chars),
+        NewType::Memo | NewType::Ole => 0,
+    }
+}
+
+/// The columns of `def` read as `table`'s rows (every live row, none skipped).
+fn read_rows(
+    reader: &mut PageReader,
+    def: &TableDef,
+    table: &str,
+) -> Result<Vec<Vec<Value>>, WriteError> {
+    let got = data::read_table_rows(reader, def)
+        .or_else(|e| post(format!("{table} cannot be read: {e}")))?;
+    if got.skipped_rows > 0 {
+        return post(format!(
+            "{} row(s) of {table} are unreadable",
+            got.skipped_rows
+        ));
+    }
+    Ok(got.rows)
+}
+
+/// The post-check of the DDL state on the serialized output (the prod
+/// guard of Semantics 6): the catalog rows, the ACE rows and the table
+/// definition of every table the session made are exactly what the spec
+/// says. Any mismatch is `Unsupported("DDL post-check: …")`.
+///
+/// That every DDL index scope is `checked` is not asked here: the save adds
+/// every DDL index to the gate's `rebuilt` set, and the gate then refuses an
+/// index whose scope is missing or not `checked` (`IndexNotVerified`).
+pub(super) fn verify_output(
+    bytes: &[u8],
+    ddl: &BTreeMap<String, DdlEntry>,
+) -> Result<(), WriteError> {
+    if ddl.is_empty() {
+        return Ok(());
+    }
+    let mut reader = PageReader::open_reader(std::io::Cursor::new(bytes.to_vec()))
+        .or_else(|e| post(format!("the output cannot be opened: {e}")))?;
+    let header_sort = {
+        let page0 = reader
+            .read_page(0)
+            .or_else(|e| post(format!("page 0: {e}")))?;
+        <[u8; 4]>::try_from(&page0[HEADER_SORT]).unwrap_or([0; 4])
+    };
+    let objects_def = read_table_def(&mut reader, "MSysObjects", CATALOG_PAGE)
+        .or_else(|e| post(format!("MSysObjects cannot be read: {e}")))?;
+    let object_rows = read_rows(&mut reader, &objects_def, "MSysObjects")?;
+    let objs = objects_of(&objects_def, &object_rows)?;
+    let Some(aces_page) = objs
+        .iter()
+        .find(|o| o.name == "MSysACEs" && o.ty == TYPE_TABLE)
+        .map(|o| (o.id & 0x00FF_FFFF) as u32)
+    else {
+        return post("the output has no MSysACEs table");
+    };
+    let aces_def = read_table_def(&mut reader, "MSysACEs", aces_page)
+        .or_else(|e| post(format!("MSysACEs cannot be read: {e}")))?;
+    let ace_rows = read_rows(&mut reader, &aces_def, "MSysACEs")?;
+    let aces = aces_of(&aces_def, &ace_rows)?;
+    let container = match only(&objs, "Tables", TYPE_CONTAINER, Some(CONTAINERS)) {
+        Ok(o) => o,
+        Err(n) => return post(format!("the output has {n} Tables containers")),
+    };
+    let msysdb = match only(&objs, "MSysDb", TYPE_DATABASE, None) {
+        Ok(o) => o,
+        Err(n) => return post(format!("the output has {n} MSysDb rows")),
+    };
+    let found = placeholders(&aces, container.id, msysdb.id);
+    let placeholder = match found.iter().next() {
+        Some(p) if found.len() == 1 => p.clone(),
+        _ => {
+            return post(format!(
+                "{} placeholder SIDs among the ACEs of the Tables container",
+                found.len()
+            ))
+        }
+    };
+
+    let ctx = Output {
+        objects_def: &objects_def,
+        object_rows: &object_rows,
+        aces: &aces,
+        container: container.id,
+        owner: &msysdb.owner,
+        placeholder: &placeholder,
+        header_sort,
+    };
+    for (name, entry) in ddl {
+        match &entry.base {
+            DdlBase::Spec(spec) => verify_spec_table(&mut reader, &ctx, spec, &entry.added)?,
+            DdlBase::Source(_) => {
+                return post(format!(
+                    "table {name}: the table definition of an existing table with a new index \
+                     is not verified until create_index exists"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the post-check read of the output once, for every table.
+struct Output<'a> {
+    objects_def: &'a TableDef,
+    object_rows: &'a [Vec<Value>],
+    aces: &'a [Ace],
+    container: i64,
+    owner: &'a [u8],
+    placeholder: &'a [u8],
+    header_sort: [u8; 4],
+}
+
+/// One table of `Spec` base: the catalog row, the ACE rows, the table
+/// definition.
+fn verify_spec_table(
+    reader: &mut PageReader,
+    out: &Output,
+    spec: &TableSpec,
+    added: &[IndexSpec],
+) -> Result<(), WriteError> {
+    let name = &spec.name;
+    let col = |n: &str| column_in(out.objects_def, "MSysObjects", n);
+
+    // The one live MSysObjects row of the name, every F9 field.
+    let at_name = col("Name")?;
+    let rows: Vec<&Vec<Value>> = out
+        .object_rows
+        .iter()
+        .filter(|r| r[at_name] == Value::Text(name.clone()))
+        .collect();
+    let [row] = rows[..] else {
+        return post(format!(
+            "table {name}: {} MSysObjects rows have that name, expected one",
+            rows.len()
+        ));
+    };
+    let want = |n: &str, want: Value| -> Result<(), WriteError> {
+        let got = &row[col(n)?];
+        if *got == want {
+            Ok(())
+        } else {
+            post(format!(
+                "table {name}: MSysObjects {n} is {got:?}, expected {want:?}"
+            ))
+        }
+    };
+    let id = int(&row[col("Id")?]);
+    let Some(id) = id.filter(|&i| i > 0 && i <= i64::from(i32::MAX)) else {
+        return post(format!("table {name}: MSysObjects Id is not a page number"));
+    };
+    want("Type", Value::Int(TYPE_TABLE as i16))?;
+    want("Flags", Value::Long(0))?;
+    want("ParentId", Value::Long(out.container as i32))?;
+    want("Owner", Value::Binary(out.owner.to_vec()))?;
+    want("DateCreate", Value::Timestamp(spec.created))?;
+    want("DateUpdate", Value::Timestamp(spec.created))?;
+    let named = [
+        "Id",
+        "ParentId",
+        "Name",
+        "Type",
+        "Flags",
+        "Owner",
+        "DateCreate",
+        "DateUpdate",
+    ];
+    for (c, v) in out.objects_def.columns.iter().zip(row.iter()) {
+        if !named.contains(&c.name.as_str()) && *v != Value::Null {
+            return post(format!(
+                "table {name}: MSysObjects {} is {v:?}, expected NULL",
+                c.name
+            ));
+        }
+    }
+    let page = id as u32;
+    if i64::from(page) != id {
+        return post(format!("table {name}: MSysObjects Id {id} is not a page"));
+    }
+
+    // The ACE rows: the derivation from the container, nothing else.
+    let mut want_aces: Vec<(Vec<u8>, i64, bool)> =
+        derive(out.aces, out.container, out.placeholder, out.owner)
+            .into_iter()
+            .map(|(sid, acm)| (sid, acm, false))
+            .collect();
+    let mut got_aces: Vec<(Vec<u8>, i64, bool)> = out
+        .aces
+        .iter()
+        .filter(|a| a.object == id)
+        .map(|a| (a.sid.clone(), a.acm, a.inherit))
+        .collect();
+    want_aces.sort();
+    got_aces.sort();
+    if want_aces != got_aces {
+        return post(format!(
+            "table {name}: its MSysACEs rows differ from the rows the Tables container derives \
+             ({} stored, {} derived)",
+            got_aces.len(),
+            want_aces.len()
+        ));
+    }
+
+    // The table definition, by both parsers.
+    let raw = tdef_raw::parse(&mut Pages::new(reader), page).or_else(|e| {
+        post(format!(
+            "table {name}: tdef_raw cannot read its definition: {e}"
+        ))
+    })?;
+    let def = read_table_def(reader, name, page)
+        .or_else(|e| post(format!("table {name}: its definition cannot be read: {e}")))?;
+    if raw.chain != [page] {
+        return post(format!(
+            "table {name}: its definition is on pages {:?}, expected [{page}]",
+            raw.chain
+        ));
+    }
+    if def.columns.len() != spec.columns.len() || raw.columns.len() != spec.columns.len() {
+        return post(format!(
+            "table {name}: {} columns ({} raw), expected {}",
+            def.columns.len(),
+            raw.columns.len(),
+            spec.columns.len()
+        ));
+    }
+    for (k, ((c, rc), s)) in def
+        .columns
+        .iter()
+        .zip(&raw.columns)
+        .zip(&spec.columns)
+        .enumerate()
+    {
+        let auto = c.flags & 0x04 != 0;
+        let ok = c.name == s.name
+            && c.col_type == column_type(s.ty)
+            && c.col_size == column_size(s.ty)
+            && usize::from(c.col_num) == k
+            && rc.col_num == c.col_num
+            && rc.sort == out.header_sort
+            && auto == (s.ty == NewType::AutoLong);
+        if !ok {
+            return post(format!(
+                "table {name}: column {k} reads as {:?} {:?} size {} (spec {:?} {:?})",
+                c.name, c.col_type, c.col_size, s.name, s.ty
+            ));
+        }
+    }
+
+    // Indexes: the spec's, then the added ones, in creation order = real
+    // number.
+    let all: Vec<&IndexSpec> = spec.indexes.iter().chain(added).collect();
+    if def.indexes.len() != all.len()
+        || raw.real_idxs.len() != all.len()
+        || raw.logical.len() != all.len()
+        || raw.num_real_idxs as usize != all.len()
+    {
+        return post(format!(
+            "table {name}: {} indexes ({} real, {} logical), expected {}",
+            def.indexes.len(),
+            raw.real_idxs.len(),
+            raw.logical.len(),
+            all.len()
+        ));
+    }
+    let host = raw.owned_map >> 8;
+    for (k, idx) in all.iter().enumerate() {
+        let Some((j, d)) = def
+            .indexes
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == idx.name)
+        else {
+            return post(format!("table {name}: index {:?} is missing", idx.name));
+        };
+        let real = &raw.real_idxs[k];
+        let mut cols = Vec::new();
+        for (cn, order) in &idx.cols {
+            let Some(c) = spec
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(cn))
+            else {
+                return post(format!(
+                    "table {name}: index {:?} names no column {cn:?}",
+                    idx.name
+                ));
+            };
+            cols.push((c as u16, *order == Order::Asc));
+        }
+        let got_def: Vec<(u16, bool)> = d
+            .columns
+            .iter()
+            .map(|c| (c.col_num, c.order == IndexColumnOrder::Ascending))
+            .collect();
+        let got_raw: Vec<(u16, bool)> = real.cols.iter().map(|&(c, o)| (c, o == 1)).collect();
+        let flags = 0x80
+            | u8::from(idx.unique || idx.primary)
+            | (u8::from(idx.ignore_nulls) << 1)
+            | (u8::from(idx.required || idx.primary) << 3);
+        let ok = got_def == cols
+            && got_raw == cols
+            && real.flags == flags
+            && d.flags & 0x0B == flags & 0x0B
+            && d.index_type == u8::from(idx.primary)
+            && raw.logical[j].real as usize == k
+            && raw.logical[j].index_type == u8::from(idx.primary)
+            && real.root != 0
+            && d.first_data_page == real.root
+            // The map rows of the spec's own indexes sit after the owned and
+            // free maps in the host (F8).
+            && (k >= spec.indexes.len() || real.usage_map == (host << 8) | (2 + k as u32));
+        if !ok {
+            return post(format!(
+                "table {name}: index {:?} reads as columns {got_def:?}/{got_raw:?} flags {:#04x} \
+                 (spec {cols:?}, {flags:#04x})",
+                idx.name, real.flags
+            ));
+        }
+    }
+    let lval: Vec<u16> = spec
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c.ty, NewType::Memo | NewType::Ole))
+        .map(|(n, _)| n as u16)
+        .collect();
+    if raw.lval.iter().map(|l| l.col_num).collect::<Vec<_>>() != lval {
+        return post(format!(
+            "table {name}: its long-value maps differ from the spec"
+        ));
     }
     Ok(())
 }

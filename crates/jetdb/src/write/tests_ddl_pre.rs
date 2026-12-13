@@ -116,11 +116,12 @@ fn ddl_preflight_accepts_bases() {
         assert!(!pre.owner.is_empty(), "{name}");
         assert_eq!(pre.collation, Collation::of(pre.sort).unwrap(), "{name}");
         // F11: two ACE rows in Jet4, three in ACE12/14.
-        let want = if pre.cohort == Cohort::Jet4 { 2 } else { 3 };
+        let cohort = caps::cohort(s.reader.header().version).unwrap();
+        let want = if cohort == Cohort::Jet4 { 2 } else { 3 };
         assert_eq!(pre.aces.len(), want, "{name}");
         println!(
             "{name}: {:?} sort {} T {} container {} aces {:?}",
-            pre.cohort,
+            cohort,
             sort_text(pre.sort),
             pre.next_page,
             pre.tables_container_id,
@@ -1011,3 +1012,6 @@ fn ddl_eligible_files() {
         }
     }
 }
+
+#[path = "tests_ddl_create.rs"]
+mod create;
