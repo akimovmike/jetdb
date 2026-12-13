@@ -543,32 +543,49 @@ fn unit_ok(c: Collation, u: u32) -> bool {
     }
 }
 
-/// Whether an extra code (é) and an unprintable code (U+0001) placed after
-/// `u` stay inside the `Positions` limit.
-fn places_ok(c: Collation, u: u32) -> bool {
-    places_after(c, u).is_none()
+/// The most places a code (é's extra, U+0001's unprintable) placed after `k`
+/// copies of `u` sits from Jackcess's place, with the value.
+fn drift(c: Collation, u: u32, k: usize) -> Vec<(u32, Vec<u16>)> {
+    [0xE9u16, 0x01]
+        .into_iter()
+        .map(|next| {
+            let mut v = vec![u as u16; k];
+            v.push(next);
+            let mut most = 0;
+            let _ = collate::encode_text(
+                &v,
+                c,
+                true,
+                &mut |p, x| {
+                    if p == Param::Positions {
+                        most = most.max(x);
+                    }
+                    Ok(())
+                },
+                &mut Vec::new(),
+            );
+            (most, v)
+        })
+        .collect()
 }
 
-/// A value of `u` then a code it moves past the `Positions` limit, if any.
+/// Whether codes placed after `u` sit where Jackcess puts them, so values
+/// built from it stay clear of the `Positions` limit.
+fn places_ok(c: Collation, u: u32) -> bool {
+    drift(c, u, 1).iter().all(|(d, _)| *d == 0)
+}
+
+/// A run of `u` then a code it moves past the `Positions` limit, if any.
 fn places_after(c: Collation, u: u32) -> Option<Vec<u16>> {
     let lim = match max_of(c, Param::Positions) {
         Some(proven::Limit::Max(m)) => m,
         _ => 0,
     };
-    [0xE9u16, 0x01].into_iter().find_map(|next| {
-        let v = vec![u as u16, next];
-        let mut ok = true;
-        let _ = collate::encode_text(
-            &v,
-            c,
-            true,
-            &mut |p, x| {
-                ok &= p != Param::Positions || x <= lim;
-                Ok(())
-            },
-            &mut Vec::new(),
-        );
-        (!ok).then_some(v)
+    (1..=16).find_map(|k| {
+        drift(c, u, k)
+            .into_iter()
+            .find(|(d, _)| *d > lim)
+            .map(|(_, v)| v)
     })
 }
 
