@@ -603,4 +603,4 @@ T-1 ─┬─ T-0 (system guard) ───────────────�
   - **Finding of the drive:** the first value tried on Jet4, `qa Straße Ünïcode 9101`, was refused (`GenLegacy … Positions is 1, more than the proven 0`); `Straße`, `Straße x` and `Strasse-x` are accepted, `Straße-x`, `Straße's`, `Straße é` and `Æsop é` refused. This is the T4b General-legacy ceiling, working as designed (fail-closed), but the CLI and library docs described it as "a character not checked against Access"; they now name it.
   - After the doc edits, the four test suites and `cargo doc` with `-D warnings` (workspace, and `jetdb --features write`) ran again on the final tree: RC 0.
   - VM: T8 report. UI steps: N/A (library + CLI).
-  - Not verified: CI on Windows, macOS and wasip1 (P3b not pushed).
+  - CI: after the push, run 49085176344 at `79a483a` passed all 13 jobs (Test on ubuntu, windows and macos, MSRV 1.87, Clippy, Doc, Audit, Coverage, Golden master, Wasm wasip1, unknown-unknown and package).
