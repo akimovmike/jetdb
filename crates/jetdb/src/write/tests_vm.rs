@@ -4,7 +4,7 @@
 //! `target/vm-p2/`, with a `.values.tsv` of what Access must find in each).
 //! Run with `--ignored`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -433,6 +433,7 @@ fn check_tsv(file: &Path, tsv: &str) {
     let mut reader = PageReader::open(file).unwrap();
     let catalog = read_catalog(&mut reader).unwrap();
     let mut tables: BTreeMap<String, (TableDefLite, Vec<Vec<Value>>)> = BTreeMap::new();
+    let mut by_key: BTreeMap<(String, usize), HashMap<String, Vec<usize>>> = BTreeMap::new();
     let mut lines = tsv.lines();
     assert_eq!(lines.next(), Some(TSV_HEADER), "{name}");
     let (mut values, mut counts, mut absents, mut others) = (0, 0, 0, 0);
@@ -443,7 +444,10 @@ fn check_tsv(file: &Path, tsv: &str) {
         if !matches!(kind, "value" | "count" | "absent") {
             others += 1;
             assert!(
-                matches!(kind, "seek" | "touch" | "order" | "autonext"),
+                matches!(
+                    kind,
+                    "seek" | "touch" | "order" | "autonext" | "textorder" | "mutins"
+                ),
                 "{name}: {line:?}"
             );
             continue;
@@ -462,7 +466,16 @@ fn check_tsv(file: &Path, tsv: &str) {
             continue;
         }
         let ki = def.index(f[2]);
-        let hits: Vec<&Vec<Value>> = rows.iter().filter(|r| render(&r[ki]) == f[3]).collect();
+        let by_key = by_key.entry((table.to_string(), ki)).or_insert_with(|| {
+            let mut m: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, r) in rows.iter().enumerate() {
+                m.entry(render(&r[ki])).or_default().push(i);
+            }
+            m
+        });
+        let hits: Vec<&Vec<Value>> = by_key
+            .get(f[3])
+            .map_or(Vec::new(), |v| v.iter().map(|&i| &rows[i]).collect());
         if kind == "absent" {
             absents += 1;
             assert!(hits.is_empty(), "{name}: {line:?} is there");
@@ -865,6 +878,10 @@ fn emit_p2_vm_outputs() {
 //       Access `AddNew` on the table gets exactly this AutoNumber; the script
 //       deletes the probe row. It is the last AutoNumber we assigned + 1.
 //
+// P3b (`emit_p3b_vm_outputs`, below) adds Text key parts to `seek`, and the
+// kinds `textorder` (instead of `order` for an index with a Text column) and
+// `mutins`; their format is described there.
+//
 // `ace14-cli-keys.accdb` is made by the `jetdb edit` binary (not available to
 // this test): the orchestrator runs, from the repo root,
 //
@@ -1061,30 +1078,43 @@ struct P3Out {
     absent: BTreeMap<String, Vec<String>>,
     /// The last AutoNumber assigned to each table by us.
     last_auto: BTreeMap<String, i32>,
+    /// `(table, identity column)` of the tables that get lines.
+    tables: Vec<(&'static str, &'static str)>,
+    /// Every changed row gets `value` lines (else a table of 1 000 rows or
+    /// more gets `VALUE_CAP`).
+    uncapped: bool,
+    /// `(table, column, value)` of the `mutins` lines.
+    mutins: Vec<(String, String, String)>,
 }
 
 impl P3Out {
     fn open(fixture: &str, name: &str) -> Self {
         let s = WriteSession::open(fixture_path(fixture)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Self::over(s, name, K_TABLES.to_vec())
+    }
+
+    /// An output made from `s`, with lines for `tables`.
+    fn over(s: WriteSession, name: &str, tables: Vec<(&'static str, &'static str)>) -> Self {
         Self {
             name: name.into(),
             s,
             changed: BTreeMap::new(),
             absent: BTreeMap::new(),
             last_auto: BTreeMap::new(),
+            tables,
+            uncapped: false,
+            mutins: Vec::new(),
         }
     }
 
-    fn id_col(table: &str) -> &'static str {
-        K_TABLES.iter().find(|t| t.0 == table).unwrap().1
+    fn id_col(&self, table: &str) -> &'static str {
+        self.tables.iter().find(|t| t.0 == table).unwrap().1
     }
 
     fn id_pos(&mut self, table: &str) -> usize {
         let def = self.s.table_def(table).unwrap();
-        def.columns
-            .iter()
-            .position(|c| c.name == Self::id_col(table))
-            .unwrap()
+        let id = self.id_col(table);
+        def.columns.iter().position(|c| c.name == id).unwrap()
     }
 
     fn insert(&mut self, table: &str, vals: &[(&str, Value)]) -> RowId {
@@ -1133,10 +1163,15 @@ impl P3Out {
 
     fn update(&mut self, table: &str, key: &str, set: &[(&str, Value)]) {
         let id = self.find(table, key);
+        self.update_row(table, id, set);
+    }
+
+    /// Update the row `id` (which the caller found in one pass over the rows).
+    fn update_row(&mut self, table: &str, id: RowId, set: &[(&str, Value)]) {
         let n = self
             .s
             .update(table, &[id], set)
-            .unwrap_or_else(|e| panic!("{}: update {table} {key}: {e}", self.name));
+            .unwrap_or_else(|e| panic!("{}: update {table} {id:?}: {e}", self.name));
         assert_eq!(n, 1);
         self.changed.entry(table.into()).or_default().push(id);
     }
@@ -1179,11 +1214,59 @@ impl P3Out {
         self.changed.entry(table.into()).or_default().extend(ids);
     }
 
+    /// The `seek` lines of `idx`, if it is unique: one per row without a NULL
+    /// key part (`seek_stride`).
+    fn push_seeks(
+        &self,
+        tail: &mut Vec<String>,
+        def: &crate::table::TableDef,
+        idx: &crate::table::IndexDef,
+        rows: &[(RowId, Vec<Value>)],
+        idp: usize,
+    ) {
+        let unique = idx.flags & crate::format::index_flags::UNIQUE != 0
+            || idx.index_type == crate::format::index_type::PRIMARY;
+        if !unique {
+            return;
+        }
+        let cols = index_cols(def, idx);
+        let idty = type_name(def.columns[idp].col_type);
+        let (table, id_name) = (&def.name, &def.columns[idp].name);
+        let stride = seek_stride(def, &cols, rows.len());
+        let sought = rows
+            .iter()
+            .map(|(_, r)| r)
+            .filter(|r| !cols.iter().any(|&(c, _)| matches!(r[c], Value::Null)))
+            .enumerate()
+            .filter(|(i, _)| i % stride == 0);
+        for (_, r) in sought {
+            let key: Vec<String> = cols
+                .iter()
+                .map(|&(c, _)| {
+                    let part = format!("{}:{}", type_name(def.columns[c].col_type), render(&r[c]));
+                    // The script splits the parts at `|`.
+                    assert!(
+                        def.columns[c].col_type != ColumnType::Text || !part.contains('|'),
+                        "{}: '|' in a seek key {part:?}",
+                        self.name
+                    );
+                    part
+                })
+                .collect();
+            tail.push(format!(
+                "seek\t{table}\t{id_name}\t{}\t{}\t{idty}\t{}",
+                render(&r[idp]),
+                idx.name,
+                key.join("|")
+            ));
+        }
+    }
+
     /// The lines of the values file, from the rows as they are now.
     fn lines(&mut self) -> Vec<String> {
         let mut out = vec![TSV_HEADER.to_string()];
         let mut tail = Vec::new();
-        for (table, id_name) in K_TABLES {
+        for (table, id_name) in self.tables.clone() {
             let def = self.s.table_def(table).unwrap();
             let rows = self.s.rows(table).unwrap();
             let idp = self.id_pos(table);
@@ -1193,7 +1276,7 @@ impl P3Out {
             live.sort();
             live.dedup();
             live.retain(|i| by_ptr.contains_key(i));
-            if rows.len() >= 1000 {
+            if rows.len() >= 1000 && !self.uncapped {
                 live.truncate(VALUE_CAP);
             }
             for id in live {
@@ -1216,6 +1299,41 @@ impl P3Out {
             }
             for idx in def.indexes.iter().filter(|i| i.index_type != 2) {
                 let cols = index_cols(&def, idx);
+                if cols
+                    .iter()
+                    .any(|&(c, _)| def.columns[c].col_type == ColumnType::Text)
+                {
+                    // Our own order of a Text index would be circular (the
+                    // script asks Access's ORDER BY), so no `order` line.
+                    let ignore_nulls = idx.flags & crate::format::index_flags::IGNORE_NULLS != 0;
+                    for (_, r) in &rows {
+                        let null = cols.iter().any(|&(c, _)| matches!(r[c], Value::Null));
+                        assert!(
+                            ignore_nulls || !null,
+                            "{}: NULL in the key of {table} {}",
+                            self.name,
+                            idx.name
+                        );
+                    }
+                    let list: Vec<String> = cols
+                        .iter()
+                        .map(|&(c, asc)| {
+                            let n = &def.columns[c].name;
+                            if asc {
+                                n.clone()
+                            } else {
+                                format!("{n} DESC")
+                            }
+                        })
+                        .collect();
+                    tail.push(format!(
+                        "textorder\t{table}\t{id_name}\t-\t{}\t-\t{}",
+                        idx.name,
+                        list.join(",")
+                    ));
+                    self.push_seeks(&mut tail, &def, idx, &rows, idp);
+                    continue;
+                }
                 let groups = expected_order(&def, idx, &rows, idp);
                 let list = if groups.is_empty() {
                     "-".to_string()
@@ -1230,28 +1348,7 @@ impl P3Out {
                     "order\t{table}\t{id_name}\t-\t{}\t{idty}\t{list}",
                     idx.name
                 ));
-                let unique = idx.flags & crate::format::index_flags::UNIQUE != 0
-                    || idx.index_type == crate::format::index_type::PRIMARY;
-                if !unique {
-                    continue;
-                }
-                for (_, r) in &rows {
-                    if cols.iter().any(|&(c, _)| matches!(r[c], Value::Null)) {
-                        continue;
-                    }
-                    let key: Vec<String> = cols
-                        .iter()
-                        .map(|&(c, _)| {
-                            format!("{}:{}", type_name(def.columns[c].col_type), render(&r[c]))
-                        })
-                        .collect();
-                    tail.push(format!(
-                        "seek\t{table}\t{id_name}\t{}\t{}\t{idty}\t{}",
-                        render(&r[idp]),
-                        idx.name,
-                        key.join("|")
-                    ));
-                }
+                self.push_seeks(&mut tail, &def, idx, &rows, idp);
             }
             if let Some(last) = self.last_auto.get(table) {
                 tail.push(format!(
@@ -1259,6 +1356,12 @@ impl P3Out {
                     last + 1
                 ));
             }
+        }
+        for (table, col, value) in &self.mutins {
+            tail.push(format!(
+                "mutins\t{table}\t{col}\t-\t-\t-\t{}",
+                escape(value)
+            ));
         }
         out.extend(tail);
         out
@@ -1303,6 +1406,21 @@ impl P3Out {
     }
 }
 
+/// Every row without a NULL key part is sought, except in a unique index with
+/// no Text part on a table of more than 10 000 rows (the 72 000-row sweep
+/// tables' Long key), where every 8th such row is: a Seek there costs the VM as
+/// much as one of the Text keys and proves less.
+fn seek_stride(def: &crate::table::TableDef, cols: &[(usize, bool)], nrows: usize) -> usize {
+    let text = cols
+        .iter()
+        .any(|&(c, _)| def.columns[c].col_type == ColumnType::Text);
+    if nrows > 10_000 && !text {
+        8
+    } else {
+        1
+    }
+}
+
 /// The `order`, `seek` and `autonext` lines of `tsv` against what the plain
 /// reader finds in `file` (which reads the rows, never an index): every
 /// order lists exactly the rows its index holds, every seek line names a row
@@ -1313,16 +1431,33 @@ fn check_p3_lines(file: &Path, tsv: &str) {
     let mut reader = PageReader::open(file).unwrap();
     let catalog = read_catalog(&mut reader).unwrap();
     let mut seeks: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    // The definition and rows of each table, read once, and the rows by id.
+    type ById = HashMap<String, Vec<usize>>;
+    type Cached = (
+        crate::table::TableDef,
+        Vec<Vec<Value>>,
+        BTreeMap<usize, ById>,
+    );
+    let mut cache: BTreeMap<String, Cached> = BTreeMap::new();
     let mut orders = 0;
     for line in tsv.lines().skip(1) {
         let f: Vec<&str> = line.split('\t').collect();
-        if !matches!(f[0], "order" | "seek" | "autonext") {
+        if !matches!(f[0], "order" | "seek" | "autonext" | "textorder" | "mutins") {
             continue;
         }
         let table = f[1];
-        let entry = find_table(&catalog, table).unwrap();
-        let def = read_table_def(&mut reader, table, entry.table_page).unwrap();
-        let rows = read_table_rows(&mut reader, &def).unwrap().rows;
+        let (def, rows, by_id) = cache.entry(table.to_string()).or_insert_with(|| {
+            let entry = find_table(&catalog, table).unwrap();
+            let def = read_table_def(&mut reader, table, entry.table_page).unwrap();
+            let rows = read_table_rows(&mut reader, &def).unwrap().rows;
+            (def, rows, BTreeMap::new())
+        });
+        let def = &*def;
+        if f[0] == "mutins" {
+            let col = def.columns.iter().find(|c| c.name == f[2]).unwrap();
+            assert_eq!(col.col_type, ColumnType::Text, "{name}: {line}");
+            continue;
+        }
         let idp = def.columns.iter().position(|c| c.name == f[2]).unwrap();
         if f[0] == "autonext" {
             let want: i32 = f[6].parse().unwrap();
@@ -1334,7 +1469,28 @@ fn check_p3_lines(file: &Path, tsv: &str) {
             continue;
         }
         let idx = def.indexes.iter().find(|i| i.name == f[4]).unwrap();
-        let cols = index_cols(&def, idx);
+        let cols = index_cols(def, idx);
+        if f[0] == "textorder" {
+            orders += 1;
+            let want: Vec<String> = cols
+                .iter()
+                .map(|&(c, asc)| {
+                    let n = &def.columns[c].name;
+                    if asc {
+                        n.clone()
+                    } else {
+                        format!("{n} DESC")
+                    }
+                })
+                .collect();
+            assert_eq!(f[6], want.join(","), "{name}: {line}");
+            assert!(
+                cols.iter()
+                    .any(|&(c, _)| def.columns[c].col_type == ColumnType::Text),
+                "{name}: {line}"
+            );
+            continue;
+        }
         if f[0] == "order" {
             orders += 1;
             let ignore = idx.flags & crate::format::index_flags::IGNORE_NULLS != 0;
@@ -1353,7 +1509,16 @@ fn check_p3_lines(file: &Path, tsv: &str) {
             assert!(got == want, "{name}: {table} {}: rows differ", f[4]);
             continue;
         }
-        let hits: Vec<&Vec<Value>> = rows.iter().filter(|r| render(&r[idp]) == f[3]).collect();
+        let ids = by_id.entry(idp).or_insert_with(|| {
+            let mut m: ById = HashMap::new();
+            for (i, r) in rows.iter().enumerate() {
+                m.entry(render(&r[idp])).or_default().push(i);
+            }
+            m
+        });
+        let hits: Vec<&Vec<Value>> = ids
+            .get(f[3])
+            .map_or(Vec::new(), |v| v.iter().map(|&i| &rows[i]).collect());
         assert_eq!(hits.len(), 1, "{name}: {line}");
         let parts: Vec<&str> = f[6].split('|').collect();
         assert_eq!(parts.len(), cols.len(), "{name}: {line}");
@@ -1372,16 +1537,19 @@ fn check_p3_lines(file: &Path, tsv: &str) {
     }
     // Every row without a NULL key part is sought, in each unique index.
     for ((table, index), ids) in &seeks {
-        let entry = find_table(&catalog, table).unwrap();
-        let def = read_table_def(&mut reader, table, entry.table_page).unwrap();
-        let rows = read_table_rows(&mut reader, &def).unwrap().rows;
+        let (def, rows, _) = &cache[table];
         let idx = def.indexes.iter().find(|i| &i.name == index).unwrap();
-        let cols = index_cols(&def, idx);
+        let cols = index_cols(def, idx);
         let n = rows
             .iter()
             .filter(|r| cols.iter().all(|&(c, _)| !matches!(r[c], Value::Null)))
             .count();
-        assert_eq!(ids.len(), n, "{name}: seeks of {table} {index}");
+        let stride = seek_stride(def, &cols, rows.len());
+        assert_eq!(
+            ids.len(),
+            n.div_ceil(stride),
+            "{name}: seeks of {table} {index}"
+        );
     }
     assert!(orders > 0, "{name}: no order line");
 }
@@ -1765,4 +1933,1064 @@ fn emit_p3_vm_outputs() {
         writeln!(sums, "{}  {name}", sha256_hex(f)).unwrap();
     }
     std::fs::write(out.join("sha256.txt"), sums).unwrap();
+}
+
+// -- P3b ---------------------------------------------------------------------
+//
+// `emit_p3b_vm_outputs` writes `target/vm-p3b/` for `scripts/vm/verify-p3b.ps1`
+// from the Access-built fixtures `p3b-{jet4.mdb,ace12.accdb,ace14.accdb}`
+// (local only, gitignored). The `.values.tsv` format is that of P3 (above)
+// with these changes for Text:
+//
+//   value / count / absent   as before; a Text value is `escape`d (backslash,
+//       tab, LF, CR), so a value with a trailing space ends in a space.
+//   seek   <table> <id col> <id> <index> <id type> <Type:value|...>
+//       now also for a unique index with a Text part, `Text:<escaped value>`.
+//       A Text key value never contains `|` (asserted). A row with a NULL
+//       key part has no line. Every other row has one, except in a unique
+//       index with no Text part on a table of more than 10 000 rows (`pk_sweep`):
+//       there every 8th row (`seek_stride`).
+//   textorder <table> <id col> - <index> - <cols>
+//       replaces `order` for an index with a Text column (our own order of
+//       such an index would be circular). `cols` are the index columns in
+//       order, `name` or `name DESC`, separated by `,`. The script checks
+//       that the `.Index` scan of the index lists the rows in the order
+//       Access's ORDER BY of the same columns lists them: ties as sets, where
+//       "equal" is decided by Access (a GROUP BY of the same expressions).
+//       Rows with a NULL key part are in the index only if it is not
+//       IGNORE_NULLS (the script reads that from DAO); no line is written for
+//       an index in whose columns a row has NULL, unless it is IGNORE_NULLS.
+//   mutins <table> <col> - - - <escaped value>
+//       a row Access inserts in the MUTATE phase, in file order. Ids are
+//       `max(id column) + 1 + position among this table's mutins lines`, and
+//       the other columns follow `mutins_row` (the script does the same):
+//         t_text   s    s = su = t = tc = value
+//                  tc   s = su = "mut<id>", t NULL, tc = value
+//                  su   s = tc = "mut<id>", t NULL, su = value
+//                  t    s = su = tc = "mut<id>", t = value
+//                  (n = position mod 40 in every row)
+//         t_sweep  s    fam = "mut", s = value
+//       Case twins and trailing-space variants of existing values come only in
+//       columns of non-unique indexes (tc, su, t of t_text; s of t_sweep).
+//
+// Outputs (all through `save` except the CLI one):
+//   jet4-text.mdb, ace12-text.accdb (t_text only: no sweep tables),
+//   ace14-text.accdb          inserts, deletes, key updates on t_text and
+//                             t_sweep (see `p3b_edits`)
+//   ace14-shrink.accdb        90% of t_sweep deleted
+//   ace14-cli-text.accdb      the `jetdb edit` binary (not available to this
+//                             test): the orchestrator runs, from the repo root,
+//
+//   cargo test -p jetdb --features write --lib -- --ignored emit_p3b_vm_outputs
+//   cargo build -p jetdb-cli --features write
+//   cd target/vm-p3b
+//   jetdb edit ../../crates/jetdb/tests/write-fixtures/p3b-ace14.accdb -o 1.accdb \
+//       insert -t t_text --set id=9001 --set s="cli café 日本 9001" --set n=7 \
+//       --set su="CLI CAFÉ 日本 9001" --set t="t cli 9001" --set tc="CASE TWIN 17"
+//   jetdb edit 1.accdb -o 2.accdb update -t t_text --where id=5 --set tc="case twin 18"
+//   jetdb edit 2.accdb -o 3.accdb update -t t_text --where id=3 --set s="cli üpdate 3"
+//   jetdb edit 3.accdb -o ace14-cli-text.accdb delete -t t_text --where id=8
+//   rm 1.accdb 2.accdb 3.accdb
+//   shasum -a 256 ace14-cli-text.accdb >> sha256.txt
+//
+// The test writes that file's `.values.tsv` from a session that makes the same
+// four edits (its own output is a scratch copy, not listed in sha256.txt).
+// Every output holds only values our encoder keys (production proven set).
+
+use super::super::collate::{handler_for, proven, Handler, Param};
+use super::super::edit::{walk, Table};
+use super::super::keys::{self, Collation, KeyColumn, KeyType, Raw};
+use super::super::WriteError;
+use super::tests_rebuild::raw_delete;
+use crate::encoding::TextEncoding;
+use std::io::Cursor;
+
+/// Tracked tables of the P3b outputs: `(table, identity column)`.
+const P3B_TABLES: [(&str, &str); 2] = [("t_text", "id"), ("t_sweep", "seq")];
+
+/// A small deterministic generator (the outputs must be byte-identical from
+/// run to run).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn shuffle<T>(&mut self, v: &mut [T]) {
+        for i in (1..v.len()).rev() {
+            let j = self.below(i + 1);
+            v.swap(i, j);
+        }
+    }
+}
+
+/// Whether our encoder keys `v` as a Text key of `coll`, ascending and
+/// descending, in the production proven set.
+fn key_ok(coll: Collation, v: &str) -> bool {
+    let units: Vec<u8> = v.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [true, false].into_iter().all(|ascending| {
+        let col = KeyColumn {
+            ty: KeyType::Text {
+                coll,
+                enc: TextEncoding::Unicode,
+            },
+            ascending,
+        };
+        keys::encode(&[col], &[Raw::Bytes(&units)]).is_ok()
+    })
+}
+
+fn units_len(v: &str) -> usize {
+    v.encode_utf16().count()
+}
+
+/// The characters the proven set admits for one collation, by handler class.
+struct Pools {
+    coll: Collation,
+    /// `(class letter, characters)`, non-empty classes only.
+    classes: Vec<(&'static str, Vec<char>)>,
+    /// CJK ideographs (U+4E00..U+9FFF), which are `FD` sort elements in General.
+    cjk: Vec<char>,
+    /// Whether the proven set admits a surrogate pair (both units) in `coll`.
+    /// In General it does not: the set stops at U+D7FF and resumes at U+DC00,
+    /// so no high surrogate is proven and no pair can be emitted.
+    pairs: bool,
+}
+
+impl Pools {
+    fn new(coll: Collation) -> Self {
+        let tags = ["S", "I", "U", "P", "Z"];
+        let mut classes: Vec<(&'static str, Vec<char>)> =
+            tags.iter().map(|&t| (t, Vec::new())).collect();
+        let mut cjk = Vec::new();
+        for u in 1u32..=0xFFFF {
+            // Surrogates are no `char`. Tab, LF and CR are escaped in a
+            // values line, which is more than a test value needs; `|` is the
+            // separator of a seek key; U+FEFF is read as a marker; the
+            // non-characters are left out of what Access is to store.
+            let Some(c) = char::from_u32(u) else { continue };
+            if matches!(u, 0x09 | 0x0A | 0x0D | 0x7C | 0xFEFF | 0xFFFE | 0xFFFF)
+                || (0xFDD0..=0xFDEF).contains(&u)
+            {
+                continue;
+            }
+            if proven::admit(coll, Param::Unit, u).is_err() || !key_ok(coll, &c.to_string()) {
+                continue;
+            }
+            let tag = match handler_for(coll, u as u16).unwrap().handler() {
+                Handler::Simple => "S",
+                Handler::Intl => "I",
+                Handler::Unprint => "U",
+                Handler::UnprintExt => "P",
+                Handler::IntlExt => "Z",
+                Handler::Ignored => continue,
+            };
+            classes
+                .iter_mut()
+                .find(|(t, _)| *t == tag)
+                .unwrap()
+                .1
+                .push(c);
+            if (0x4E00..=0x9FFF).contains(&u) {
+                cjk.push(c);
+            }
+        }
+        classes.retain(|(_, v)| !v.is_empty());
+        let pairs = key_ok(coll, "\u{1F600}") || key_ok(coll, "\u{20000}");
+        Self {
+            coll,
+            classes,
+            cjk,
+            pairs,
+        }
+    }
+
+    fn general(&self) -> bool {
+        self.coll == Collation::General
+    }
+}
+
+/// `swap_case` of the characters that have a one-character other case.
+fn swap_case(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut other = if c.is_lowercase() {
+                c.to_uppercase().collect::<Vec<_>>()
+            } else if c.is_uppercase() {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if other.len() == 1 {
+                other.remove(0)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Test values: every handler class, mixed in the shapes a key encoder can
+/// get wrong (a code at the start, after a run of letters, a run of one
+/// unit, accents, a surrogate pair).
+struct Gen {
+    pools: Pools,
+    rng: Lcg,
+    /// Candidates our encoder refused.
+    rejected: usize,
+}
+
+impl Gen {
+    fn new(coll: Collation, seed: u64) -> Self {
+        Self {
+            pools: Pools::new(coll),
+            rng: Lcg(seed),
+            rejected: 0,
+        }
+    }
+
+    fn pick(&mut self, class: usize) -> char {
+        let pool = &self.pools.classes[class].1;
+        // Half of the picks come from the first 48 characters (ASCII and
+        // Latin-1: the hyphen, the apostrophe, the accents).
+        let n = if self.rng.below(2) == 0 {
+            pool.len().min(48)
+        } else {
+            pool.len()
+        };
+        pool[self.rng.below(n)]
+    }
+
+    /// A value ending in the digits of `k` (so values with different `k` are
+    /// different keys), keyable in `coll`.
+    fn value(&mut self, k: usize) -> String {
+        for _ in 0..2000 {
+            let v = self.candidate(k);
+            if key_ok(self.pools.coll, &v) {
+                return v;
+            }
+            self.rejected += 1;
+        }
+        panic!("no keyable candidate for k = {k}");
+    }
+
+    fn candidate(&mut self, k: usize) -> String {
+        let nc = self.pools.classes.len();
+        let (c1, c2) = (k % nc, (k / nc + k % nc + 1) % nc);
+        let mut s = String::new();
+        match (k / nc) % 7 {
+            0 => {
+                for _ in 0..3 + self.rng.below(6) {
+                    s.push(self.pick(c1));
+                }
+            }
+            1 => {
+                s += "ab";
+                s.push(self.pick(c1));
+                s += "cd";
+                s.push(self.pick(c2));
+                s += "ef";
+            }
+            2 => {
+                s.push(self.pick(c1));
+                s.push(self.pick(c2));
+                s += "tail ";
+            }
+            3 => {
+                for i in 0..12 + self.rng.below(28) {
+                    s.push(char::from(b'a' + ((i + k) % 26) as u8));
+                }
+                s.push(self.pick(c1));
+                s.push('x');
+            }
+            4 => {
+                let c = self.pick(c1);
+                for _ in 0..2 + self.rng.below(10) {
+                    s.push(c);
+                }
+            }
+            5 => {
+                s += "caf\u{e9} ";
+                s.push(self.pick(c1));
+                s += " na\u{ef}ve";
+            }
+            _ => {
+                if self.pools.general() && self.pools.pairs && k.is_multiple_of(2) {
+                    s += "sp ";
+                    s.push(char::from_u32(0x1_0000 + self.rng.below(0x10_0000) as u32).unwrap());
+                    s += " end";
+                } else {
+                    s.push(self.pick(c1));
+                    s.push(self.pick(c1));
+                    s.push(self.pick(c2));
+                }
+            }
+        }
+        write!(s, "{k:05}").unwrap();
+        s
+    }
+
+    /// A value of `len` ideographs for a key over 510 bytes (cut), General
+    /// only. `shape`: 0 all random, 1 an apostrophe after 20, 2 letters first,
+    /// 3 one ideograph repeated.
+    fn long_value(&mut self, len: usize, shape: usize) -> String {
+        let cjk = &self.pools.cjk;
+        let mut s = String::new();
+        if shape == 2 {
+            s += "abcde";
+        }
+        let one = cjk[self.rng.below(cjk.len())];
+        while units_len(&s) < len {
+            if shape == 1 && units_len(&s) == 20 {
+                s.push('\'');
+            } else if shape == 3 {
+                s.push(one);
+            } else {
+                s.push(cjk[self.rng.below(cjk.len())]);
+            }
+        }
+        s
+    }
+
+    /// A case twin or trailing-space variant of `v` (kind from `k`), or `v`
+    /// itself when the variant is not keyable or too long for `max` units.
+    fn twin(&self, v: &str, k: usize, max: usize) -> String {
+        let t = match k % 4 {
+            0 => swap_case(v),
+            1 => format!("{v} "),
+            2 => format!("{v}   "),
+            _ => v.to_uppercase(),
+        };
+        if units_len(&t) <= max && key_ok(self.pools.coll, &t) {
+            t
+        } else {
+            v.to_string()
+        }
+    }
+}
+
+fn text_of(v: &Value) -> Option<&str> {
+    match v {
+        Value::Text(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// The collation of the Text key columns of `t_text` in `s`.
+fn p3b_collation(s: &mut WriteSession) -> Collation {
+    let t = Table::load(s, "t_text").unwrap();
+    let n = t.raw.real_idxs[0].cols[0].0;
+    Collation::of(keys::raw_column(&t.raw, n).unwrap().sort).unwrap()
+}
+
+/// `fsck` of `bytes`: no finding about any of `tables`, every real index of
+/// each compared with its rows.
+fn assert_text_checked(bytes: &[u8], tables: &[&str], what: &str) {
+    let mut reader = PageReader::open_reader(Cursor::new(bytes.to_vec())).unwrap();
+    let rep = super::super::fsck(&mut reader).unwrap();
+    assert!(rep.save_eligible, "{what}");
+    let bad: Vec<_> = rep
+        .findings
+        .iter()
+        .filter(|f| f.object.as_deref().is_some_and(|o| tables.contains(&o)))
+        .collect();
+    assert!(bad.is_empty(), "{what}: {bad:#?}");
+    for table in tables {
+        let scopes: Vec<_> = rep
+            .index_scopes
+            .iter()
+            .filter(|((t, _), _)| t == table)
+            .collect();
+        assert!(!scopes.is_empty(), "{what}: {table} has no index");
+        for ((t, i), scope) in scopes {
+            assert!(scope.checked, "{what}: {t} index {i} is not checked");
+        }
+    }
+}
+
+/// The session of `fixture` with the rows of `tables` that our encoder cannot
+/// key deleted (Access built the sweep tables with every character, and a
+/// table with an unkeyable row refuses edits), saved and reopened so that its
+/// indexes are rebuilt. Returns the bytes and `(table, rows removed)`.
+fn scrubbed(fixture: &str, tables: &[&str]) -> (Vec<u8>, Vec<(String, usize)>) {
+    let mut s = WriteSession::open(fixture_path(fixture)).unwrap();
+    let mut removed = Vec::new();
+    for &table in tables {
+        if s.table_def(table).is_err() {
+            continue;
+        }
+        let mut t = Table::load(&mut s, table).unwrap();
+        // Every index as a plain one: the pass asks only whether a row keys.
+        for idx in &mut t.raw.real_idxs {
+            idx.flags &=
+                !(crate::format::index_flags::UNIQUE | crate::format::index_flags::REQUIRED);
+        }
+        t.raw.logical.clear();
+        let mut bad = Vec::new();
+        for e in walk(&mut s, &t).unwrap() {
+            assert!(e.target.is_none(), "{fixture}: a moved row in {table}");
+            match t.check_keys(&mut s, &[&e.bytes], &BTreeSet::new()) {
+                Ok(()) => {}
+                Err(WriteError::Unsupported(_)) => bad.push(e.id),
+                Err(e) => panic!("{fixture}: {table}: {e}"),
+            }
+        }
+        let findings = s
+            .source_report
+            .findings
+            .iter()
+            .filter(|f| f.object.as_deref() == Some(table))
+            .count();
+        assert!(
+            findings == 0 || !bad.is_empty(),
+            "{fixture}: {table} has {findings} findings and no unkeyable row"
+        );
+        if !bad.is_empty() {
+            raw_delete(&mut s, table, &bad);
+            s.source_report
+                .findings
+                .retain(|f| f.object.as_deref() != Some(table));
+        }
+        removed.push((table.to_string(), bad.len()));
+    }
+    let mut bytes = Vec::new();
+    s.save_to(&mut bytes).unwrap();
+    let present: Vec<&str> = removed.iter().map(|(t, _)| t.as_str()).collect();
+    assert_text_checked(&bytes, &present, fixture);
+    (bytes, removed)
+}
+
+/// The row `mutins` makes in the script (see the format comment).
+fn mutins_row(table: &str, col: &str, v: &str, id: i32, pos: usize) -> Vec<(&'static str, Value)> {
+    let own = format!("mut{id}");
+    match table {
+        "t_text" => {
+            let s = if col == "s" { v } else { &own };
+            let su = if col == "su" { v } else { s };
+            let t = match col {
+                "s" | "t" => text(v),
+                _ => Value::Null,
+            };
+            let tc = if col == "tc" { v } else { s };
+            vec![
+                ("id", Value::Long(id)),
+                ("s", text(s)),
+                ("n", Value::Long((pos % 40) as i32)),
+                ("su", text(su)),
+                ("t", t),
+                ("tc", text(tc)),
+            ]
+        }
+        "t_sweep" => vec![
+            ("seq", Value::Long(id)),
+            ("fam", text("mut")),
+            ("s", text(v)),
+        ],
+        other => panic!("no mutins row for {other}"),
+    }
+}
+
+impl P3Out {
+    fn table_rows(&mut self, table: &str) -> Vec<(RowId, Vec<Value>)> {
+        self.s.rows(table).unwrap()
+    }
+
+    fn col_pos(&mut self, table: &str, col: &str) -> usize {
+        let def = self.s.table_def(table).unwrap();
+        def.columns.iter().position(|c| c.name == col).unwrap()
+    }
+
+    /// Delete the rows `ids`.
+    fn delete_ids(&mut self, table: &str, ids: &[RowId]) {
+        let pos = self.id_pos(table);
+        let rows = self.s.rows(table).unwrap();
+        let keys: Vec<String> = ids
+            .iter()
+            .map(|id| render(&rows.iter().find(|r| r.0 == *id).unwrap().1[pos]))
+            .collect();
+        assert_eq!(self.s.delete(table, ids).unwrap(), ids.len());
+        if let Some(ch) = self.changed.get_mut(table) {
+            ch.retain(|c| !ids.contains(c));
+        }
+        self.absent.entry(table.into()).or_default().extend(keys);
+    }
+
+    /// The first id above every live row's.
+    fn next_id(&mut self, table: &str) -> i32 {
+        let pos = self.id_pos(table);
+        self.s
+            .rows(table)
+            .unwrap()
+            .iter()
+            .map(|r| match r.1[pos] {
+                Value::Long(n) => n,
+                ref v => panic!("{table}: id {v:?}"),
+            })
+            .max()
+            .unwrap()
+            + 1
+    }
+
+    /// Add `n` `mutins` lines of `col` of `table`, values from `vals`.
+    fn add_mutins(&mut self, table: &str, col: &str, vals: Vec<String>) {
+        for v in vals {
+            self.mutins.push((table.into(), col.into(), v));
+        }
+    }
+
+    /// Insert the `mutins` rows into a copy, as Access will, and check that
+    /// the copy saves with every Text index key-compared (so each value is
+    /// keyable in every index it lands in, and no unique key repeats).
+    fn simulate_mutins(&mut self) {
+        let mut bytes = Vec::new();
+        self.s.save_to(&mut bytes).unwrap();
+        let mut sim = WriteSession::from_bytes(bytes).unwrap();
+        let mut bases: BTreeMap<String, (i32, usize)> = BTreeMap::new();
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        for (table, col, v) in self.mutins.clone() {
+            let idc = self.id_col(&table);
+            let entry = bases.entry(table.clone()).or_insert_with(|| {
+                let def = sim.table_def(&table).unwrap();
+                let pos = def.columns.iter().position(|c| c.name == idc).unwrap();
+                let max = sim
+                    .rows(&table)
+                    .unwrap()
+                    .iter()
+                    .map(|r| match r.1[pos] {
+                        Value::Long(n) => n,
+                        _ => panic!("id"),
+                    })
+                    .max()
+                    .unwrap();
+                (max + 1, 0)
+            });
+            let (id, pos) = (entry.0 + entry.1 as i32, entry.1);
+            entry.1 += 1;
+            sim.insert(&table, &mutins_row(&table, &col, &v, id, pos))
+                .unwrap_or_else(|e| panic!("{}: mutins {table}.{col} {v:?}: {e}", self.name));
+            touched.insert(table);
+        }
+        let mut out = Vec::new();
+        sim.save_to(&mut out).unwrap();
+        let names: Vec<&str> = touched.iter().map(String::as_str).collect();
+        assert_text_checked(&out, &names, &format!("{} with the mutins rows", self.name));
+    }
+}
+
+/// `n` fresh values for `mutins` and twins of `n_twin` existing values of
+/// column `col`, as `(fresh, twins)`.
+#[allow(clippy::too_many_arguments)]
+fn mutins_values(
+    g: &mut Gen,
+    o: &mut P3Out,
+    table: &str,
+    col: &str,
+    base: usize,
+    n_fresh: usize,
+    n_twin: usize,
+    max: usize,
+) -> (Vec<String>, Vec<String>) {
+    let fresh: Vec<String> = (0..n_fresh).map(|i| g.value(base + i)).collect();
+    let pos = o.col_pos(table, col);
+    let rows = o.table_rows(table);
+    let existing: Vec<&str> = rows.iter().filter_map(|r| text_of(&r.1[pos])).collect();
+    let twins = (0..n_twin)
+        .map(|i| {
+            let from = existing[g.rng.below(existing.len())];
+            g.twin(from, i, max)
+        })
+        .collect();
+    (fresh, twins)
+}
+
+/// The `mutins` lines of an output: t_text (`s` fresh values, `tc`, `su` and
+/// `t` twins of existing values) and, when it has the table, t_sweep.
+fn add_all_mutins(o: &mut P3Out, g: &mut Gen, text_s: usize, sweep_s: usize) {
+    let (f, _) = mutins_values(g, o, "t_text", "s", 40_000, text_s, 0, 255);
+    o.add_mutins("t_text", "s", f);
+    for (col, n, max, base) in [
+        ("tc", 20, 100, 50_000),
+        ("su", 10, 255, 60_000),
+        ("t", 10, 100, 70_000),
+    ] {
+        let (_, twins) = mutins_values(g, o, "t_text", col, base, 0, n, max);
+        o.add_mutins("t_text", col, twins);
+    }
+    if sweep_s > 0 {
+        let (f, twins) = mutins_values(g, o, "t_sweep", "s", 80_000, sweep_s, 20, 255);
+        o.add_mutins("t_sweep", "s", f);
+        o.add_mutins("t_sweep", "s", twins);
+    }
+}
+
+/// A fixture row of `t_text`: its id, as the keys decide.
+struct PickRows {
+    rows: Vec<(RowId, Vec<Value>)>,
+    taken: BTreeSet<usize>,
+}
+
+impl PickRows {
+    fn new(rows: Vec<(RowId, Vec<Value>)>, rng: &mut Lcg) -> (Self, Vec<usize>) {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        rng.shuffle(&mut order);
+        (
+            Self {
+                rows,
+                taken: BTreeSet::new(),
+            },
+            order,
+        )
+    }
+
+    /// The next not yet taken row (in `order`) for which `pred` holds.
+    fn take(&mut self, order: &[usize], pred: impl Fn(&[Value]) -> bool) -> (RowId, Vec<Value>) {
+        let i = *order
+            .iter()
+            .find(|i| !self.taken.contains(i) && pred(&self.rows[**i].1))
+            .expect("no row to pick");
+        self.taken.insert(i);
+        self.rows[i].clone()
+    }
+}
+
+/// The edits of an `*-text` output: `ins` inserts, 50 deletes (35 rows the
+/// fixture had, the rest inserted here) and 50 key updates in `t_text` (10
+/// each of s, n, su, t, tc) and, when the file has it, in `t_sweep` (50 of s).
+fn p3b_edits(o: &mut P3Out, g: &mut Gen, ins: usize, sweep: bool) {
+    let general = g.pools.general();
+    // -- t_text
+    let rows0 = o.table_rows("t_text");
+    let tcs: Vec<String> = rows0
+        .iter()
+        .filter_map(|r| text_of(&r.1[5]).map(str::to_string))
+        .collect();
+    let first_id = o.next_id("t_text");
+    let mut longs = 0;
+    let mut tc_base = String::new();
+    let mut own_ids = Vec::new();
+    for k in 0..ins {
+        let id = first_id + k as i32;
+        // General: six values over 510 bytes cut (the unique key, so the
+        // script's Seek proves the cut), as the first rows.
+        let long = general && k < 6;
+        let s = if long {
+            longs += 1;
+            let len = [255, 255, 240, 200, 255, 160][k];
+            g.long_value(len, k % 4)
+        } else {
+            g.value(k)
+        };
+        let su = if k % 4 == 0 || long {
+            s.clone()
+        } else {
+            g.twin(&s, k, 255)
+        };
+        let t = if k % 5 == 0 || long || units_len(&s) > 100 {
+            Value::Null
+        } else {
+            text(&g.twin(&s, k + 1, 100))
+        };
+        // tc: a family of twins of a new base, or a twin of an existing value.
+        if k % 3 == 1 {
+            tc_base = g.value(10_000 + k);
+        }
+        let tc = match k % 3 {
+            0 => g.twin(&tcs[k % tcs.len()], k, 100),
+            _ => g.twin(&tc_base, k, 100),
+        };
+        o.insert(
+            "t_text",
+            &[
+                ("id", Value::Long(id)),
+                ("s", text(&s)),
+                ("n", Value::Long((k % 40) as i32)),
+                ("su", text(&su)),
+                ("t", t),
+                ("tc", text(&tc)),
+            ],
+        );
+        own_ids.push(id);
+    }
+    if general {
+        assert_eq!(longs, 6);
+    }
+    // Updates and deletes of the rows the fixture had.
+    let fixture_rows: Vec<(RowId, Vec<Value>)> = rows0;
+    let (mut pick, order) = PickRows::new(fixture_rows, &mut g.rng);
+    for i in 0..10 {
+        let (rid, _) = pick.take(&order, |_| true);
+        let v = g.value(30_000 + i);
+        o.update_row("t_text", rid, &[("s", text(&v))]);
+    }
+    for i in 0..10 {
+        let (rid, row) = pick.take(&order, |_| true);
+        let Value::Long(n) = row[2] else { panic!() };
+        o.update_row("t_text", rid, &[("n", Value::Long((n + 1 + i) % 40))]);
+    }
+    for i in 0..10 {
+        let (rid, row) = pick.take(&order, |r| text_of(&r[3]).is_some());
+        let old = text_of(&row[3]).unwrap();
+        let v = if i % 2 == 0 {
+            g.twin(old, i as usize, 255)
+        } else {
+            g.value(31_000 + i as usize)
+        };
+        o.update_row("t_text", rid, &[("su", text(&v))]);
+    }
+    for i in 0..10 {
+        // Five rows leave the IGNORE_NULLS index, five enter it.
+        let (rid, row) = pick.take(&order, |r| (i < 5) == !matches!(r[4], Value::Null));
+        let v = if i < 5 {
+            Value::Null
+        } else {
+            text(&g.value(32_000 + i as usize))
+        };
+        let _ = row;
+        o.update_row("t_text", rid, &[("t", v)]);
+    }
+    for i in 0..10 {
+        let (rid, _) = pick.take(&order, |_| true);
+        let other = &tcs[g.rng.below(tcs.len())];
+        let v = g.twin(other, i as usize, 100);
+        o.update_row("t_text", rid, &[("tc", text(&v))]);
+    }
+    let mut dels: Vec<RowId> = (0..35).map(|_| pick.take(&order, |_| true).0).collect();
+    let own: BTreeMap<i32, RowId> = {
+        let pos = o.id_pos("t_text");
+        o.table_rows("t_text")
+            .into_iter()
+            .filter_map(|(rid, r)| match r[pos] {
+                Value::Long(n) if own_ids.contains(&n) => Some((n, rid)),
+                _ => None,
+            })
+            .collect()
+    };
+    // Own rows: not the long ones (their keys stay for the Seek), a spread of the rest.
+    dels.extend(own_ids.iter().skip(8).step_by(7).take(15).map(|n| own[n]));
+    assert_eq!(dels.len(), 50);
+    o.delete_ids("t_text", &dels);
+
+    if !sweep {
+        return;
+    }
+    // -- t_sweep: inserts (a third twins of existing values), 50 deletes, 50 s updates.
+    let rows0 = o.table_rows("t_sweep");
+    let existing: Vec<String> = rows0
+        .iter()
+        .filter_map(|r| text_of(&r.1[2]).map(str::to_string))
+        .collect();
+    let first = o.next_id("t_sweep");
+    let mut own_ids = Vec::new();
+    for k in 0..ins {
+        let id = first + k as i32;
+        let s = if general && k < 6 {
+            let len = [255, 255, 240, 200, 255, 160][k];
+            g.long_value(len, (k + 1) % 4)
+        } else if k % 3 == 0 {
+            let from = &existing[g.rng.below(existing.len())];
+            g.twin(from, k, 255)
+        } else {
+            g.value(20_000 + k)
+        };
+        o.insert(
+            "t_sweep",
+            &[
+                ("seq", Value::Long(id)),
+                ("fam", text("p3b")),
+                ("s", text(&s)),
+            ],
+        );
+        own_ids.push(id);
+    }
+    let (mut pick, order) = PickRows::new(rows0, &mut g.rng);
+    for i in 0..50 {
+        let (rid, _) = pick.take(&order, |_| true);
+        let v = if i % 2 == 0 {
+            g.value(33_000 + i)
+        } else {
+            let from = &existing[g.rng.below(existing.len())];
+            g.twin(from, i, 255)
+        };
+        o.update_row("t_sweep", rid, &[("s", text(&v))]);
+    }
+    let mut dels: Vec<RowId> = (0..35).map(|_| pick.take(&order, |_| true).0).collect();
+    let own: BTreeMap<i32, RowId> = {
+        let pos = o.id_pos("t_sweep");
+        o.table_rows("t_sweep")
+            .into_iter()
+            .filter_map(|(rid, r)| match r[pos] {
+                Value::Long(n) if own_ids.contains(&n) => Some((n, rid)),
+                _ => None,
+            })
+            .collect()
+    };
+    dels.extend(own_ids.iter().skip(8).step_by(7).take(15).map(|n| own[n]));
+    assert_eq!(dels.len(), 50);
+    o.delete_ids("t_sweep", &dels);
+}
+
+/// The edits `jetdb edit` makes for `ace14-cli-text.accdb` (see the comment).
+fn p3b_cli_cases(o: &mut P3Out) {
+    let parsed = |o: &mut P3Out, c: &str, t: &str| {
+        let def = o.s.table_def("t_text").unwrap();
+        let col = def.columns.iter().find(|d| d.name == c).unwrap();
+        parse_value(col, t).unwrap()
+    };
+    let mut vals: Vec<(&str, Value)> = Vec::new();
+    for (c, t) in [
+        ("id", "9001"),
+        ("s", "cli caf\u{e9} \u{65e5}\u{672c} 9001"),
+        ("n", "7"),
+        ("su", "CLI CAF\u{c9} \u{65e5}\u{672c} 9001"),
+        ("t", "t cli 9001"),
+        ("tc", "CASE TWIN 17"),
+    ] {
+        let v = parsed(o, c, t);
+        vals.push((c, v));
+    }
+    o.insert("t_text", &vals);
+    let tc = parsed(o, "tc", "case twin 18");
+    o.update("t_text", "5", &[("tc", tc)]);
+    let s = parsed(o, "s", "cli \u{fc}pdate 3");
+    o.update("t_text", "3", &[("s", s)]);
+    o.delete_keys("t_text", &["8"]);
+}
+
+fn p3b_session(bytes: &[u8], name: &str, sweep: bool) -> P3Out {
+    let s = WriteSession::from_bytes(bytes.to_vec()).unwrap();
+    let tables: Vec<_> = P3B_TABLES
+        .iter()
+        .copied()
+        .filter(|(t, _)| sweep || *t == "t_text")
+        .collect();
+    let mut o = P3Out::over(s, name, tables);
+    o.uncapped = true;
+    o
+}
+
+#[test]
+#[ignore = "writes target/vm-p3b/ for the VM check"]
+fn emit_p3b_vm_outputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = root.join("../../target/vm-p3b");
+    if out.exists() {
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    let mut files = Vec::new();
+
+    for (fixture, name, seed) in [
+        ("p3b-jet4.mdb", "jet4-text.mdb", 11),
+        ("p3b-ace12.accdb", "ace12-text.accdb", 12),
+        ("p3b-ace14.accdb", "ace14-text.accdb", 14),
+    ] {
+        if !fixture_path(fixture).exists() {
+            println!("skipping {name}: {fixture} not found");
+            continue;
+        }
+        let (bytes, removed) = scrubbed(fixture, &["t_text", "t_sweep"]);
+        let sweep = removed.iter().any(|(t, _)| t == "t_sweep");
+        let mut o = p3b_session(&bytes, name, sweep);
+        let coll = p3b_collation(&mut o.s);
+        let mut g = Gen::new(coll, seed);
+        let classes: Vec<String> = g
+            .pools
+            .classes
+            .iter()
+            .map(|(t, v)| format!("{t} {}", v.len()))
+            .collect();
+        println!(
+            "{name}: {coll:?}, scrubbed (unkeyable rows removed) {removed:?}, units by class: \
+             {classes:?}, ideographs {}, surrogate pairs keyable: {}",
+            g.pools.cjk.len(),
+            g.pools.pairs
+        );
+        // ace12 has no sweep table: all the inserts go to t_text.
+        p3b_edits(&mut o, &mut g, if sweep { 150 } else { 220 }, sweep);
+        add_all_mutins(
+            &mut o,
+            &mut g,
+            if sweep { 140 } else { 240 },
+            if sweep { 100 } else { 0 },
+        );
+        o.simulate_mutins();
+        let dest = o.finish(&out, false).unwrap();
+        println!("{name}: {} candidates refused by the encoder", g.rejected);
+        files.push(dest);
+    }
+
+    if fixture_path("p3b-ace14.accdb").exists() {
+        let name = "ace14-shrink.accdb";
+        let (bytes, _) = scrubbed("p3b-ace14.accdb", &["t_text", "t_sweep"]);
+        let mut o = p3b_session(&bytes, name, true);
+        let coll = p3b_collation(&mut o.s);
+        let mut g = Gen::new(coll, 99);
+        let n = o.delete_where("t_sweep", |i, _| i % 10 != 0);
+        let left = o.table_rows("t_sweep").len();
+        println!(
+            "{name}: {n} of {} t_sweep rows deleted, {left} left",
+            n + left
+        );
+        assert!(left * 10 >= (n + left) - 10 && left * 10 <= (n + left) + 10);
+        o.watch("t_sweep", 20);
+        add_all_mutins(&mut o, &mut g, 60, 100);
+        o.simulate_mutins();
+        files.push(o.finish(&out, false).unwrap());
+
+        let name = "ace14-cli-text.accdb";
+        let s = WriteSession::open(fixture_path("p3b-ace14.accdb")).unwrap();
+        let mut o = P3Out::over(s, name, vec![("t_text", "id")]);
+        o.uncapped = true;
+        let mut g = Gen::new(Collation::General, 7);
+        p3b_cli_cases(&mut o);
+        let (f, _) = mutins_values(&mut g, &mut o, "t_text", "s", 40_000, 80, 0, 255);
+        o.add_mutins("t_text", "s", f);
+        let (_, twins) = mutins_values(&mut g, &mut o, "t_text", "tc", 50_000, 0, 20, 100);
+        o.add_mutins("t_text", "tc", twins);
+        o.simulate_mutins();
+        assert!(o.finish(&out, true).is_none());
+    }
+
+    let mut sums = String::new();
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy();
+        writeln!(sums, "{}  {name}", sha256_hex(f)).unwrap();
+    }
+    std::fs::write(out.join("sha256.txt"), sums).unwrap();
+}
+
+#[test]
+#[ignore = "reads target/vm-p3b/ back from the VM"]
+fn check_p3b_vm_returns() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vm-p3b");
+    let mut files = Vec::new();
+    for sub in ["mutated", "compacted"] {
+        let Ok(rd) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("mdb" | "accdb")
+            ) {
+                files.push((sub, p));
+            }
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        println!(
+            "skipped: no files under {}/mutated or {}/compacted (run scripts/vm/verify-p3b.ps1 first)",
+            dir.display(),
+            dir.display()
+        );
+        return;
+    }
+    let (mut errors, mut text_idx, mut checked, mut stale) = (0, 0, 0, 0);
+    for (sub, path) in &files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let label = format!("{sub}/{name}");
+        let mut reader = PageReader::open(path).unwrap();
+        let rep = super::super::fsck(&mut reader).unwrap();
+        let errs: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == super::super::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "{label}: {errs:#?}");
+        // The tables the output's values file has text orders for.
+        let tsv =
+            std::fs::read_to_string(dir.join(format!("{name}.values.tsv"))).unwrap_or_default();
+        let mut tables: BTreeSet<String> = tsv
+            .lines()
+            .filter(|l| l.starts_with("textorder\t"))
+            .map(|l| l.split('\t').nth(1).unwrap().to_string())
+            .collect();
+        if tables.is_empty() {
+            tables.insert("t_text".into());
+        }
+        let catalog = read_catalog(&mut reader).unwrap();
+        let (mut mine, mut mine_checked, mut mine_stale) = (0, 0, 0);
+        let mut others = 0;
+        for entry in catalog
+            .iter()
+            .filter(|e| e.object_type == crate::format::ObjectType::Table)
+        {
+            let def = read_table_def(&mut reader, &entry.name, entry.table_page).unwrap();
+            let Ok(raw) = super::super::tdef_raw::parse(
+                &mut super::super::pages::Pages::new(&mut reader),
+                entry.table_page,
+            ) else {
+                continue;
+            };
+            for (i, idx) in raw.real_idxs.iter().enumerate() {
+                let mut has_text = false;
+                let mut all_known = true;
+                for &(n, _) in &idx.cols {
+                    let is_text = def
+                        .columns
+                        .iter()
+                        .any(|c| c.col_num == n && c.col_type == ColumnType::Text);
+                    if is_text {
+                        has_text = true;
+                        all_known &= keys::raw_column(&raw, n)
+                            .is_ok_and(|r| Collation::of(r.sort).is_some());
+                    }
+                }
+                if !has_text || !all_known {
+                    continue;
+                }
+                let unchecked = rep.findings.iter().any(|f| {
+                    f.kind == super::super::FindingKind::IndexKeyUnchecked
+                        && f.object.as_deref() == Some(entry.name.as_str())
+                        && f.index == Some(i as u16)
+                });
+                if !tables.contains(&entry.name) {
+                    others += usize::from(unchecked);
+                    continue;
+                }
+                assert!(
+                    !unchecked,
+                    "{label}: {} index {} (a Text index with a collation) is IndexKeyUnchecked",
+                    entry.name,
+                    super::index_label(&def, &raw, i)
+                );
+                mine += 1;
+                if rep
+                    .index_scopes
+                    .get(&(entry.name.clone(), i as u16))
+                    .is_some_and(|s| s.checked)
+                {
+                    mine_checked += 1;
+                } else {
+                    mine_stale += 1;
+                }
+            }
+        }
+        println!(
+            "{label}: errors 0, save_eligible {}, text indexes of {tables:?}: {mine} key-checked \
+             ({mine_checked} checked, {mine_stale} with a stale node entry), unchecked text \
+             indexes of other tables: {others}",
+            rep.save_eligible
+        );
+        errors += errs.len();
+        text_idx += mine;
+        checked += mine_checked;
+        stale += mine_stale;
+    }
+    println!(
+        "{} files, {errors} Error findings, {text_idx} text indexes key-checked ({checked} checked, \
+         {stale} stale)",
+        files.len()
+    );
 }
