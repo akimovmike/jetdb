@@ -558,7 +558,14 @@ impl WriteSession {
                 Some(&def),
                 &raw.real_idxs,
             );
-            let keyable = self.keyable(&name, &def, &raw).is_ok();
+            // A DDL table's rows never change by DDL, so its relationships
+            // do not stop the rebuild of its indexes (a row change refused
+            // them at the call).
+            let keyable = if is_ddl {
+                self.indexes_rebuildable(&name, &def, &raw).is_ok()
+            } else {
+                self.keyable(&name, &def, &raw).is_ok()
+            };
             let mut key_dirty = Vec::new();
             for (i, now) in digests.iter().enumerate() {
                 let was = self
@@ -634,6 +641,33 @@ impl WriteSession {
         def: &TableDef,
         raw: &RawTdef,
     ) -> Result<(), String> {
+        self.keyable_with(table, def, raw, true)
+    }
+
+    /// [`keyable`](Self::keyable) without its two relationship refusals (a
+    /// foreign-key logical index, a relationship that enforces referential
+    /// integrity): whether the indexes of the table can be built and
+    /// rebuilt from its rows. Those refusals are about the rules an insert,
+    /// a delete or a key update would break; `create_index` and the save of
+    /// a table DDL touched change no row, so a table in a relationship may
+    /// take a new index (D5, probe 6.2: tb_child). A row change still goes
+    /// through `keyable`.
+    pub(super) fn indexes_rebuildable(
+        &mut self,
+        table: &str,
+        def: &TableDef,
+        raw: &RawTdef,
+    ) -> Result<(), String> {
+        self.keyable_with(table, def, raw, false)
+    }
+
+    fn keyable_with(
+        &mut self,
+        table: &str,
+        def: &TableDef,
+        raw: &RawTdef,
+        relationship_rules: bool,
+    ) -> Result<(), String> {
         if let Some(f) = self
             .source_report
             .findings
@@ -702,6 +736,9 @@ impl WriteSession {
                     ));
                 }
             }
+        }
+        if !relationship_rules {
+            return Ok(());
         }
         for l in &raw.logical {
             if l.index_type == format::index_type::FOREIGN_KEY {

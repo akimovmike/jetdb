@@ -8,9 +8,6 @@
 //! existing part verbatim and only inserts the new count block, real-index
 //! section, logical entry and name.
 
-// The callers (`ddl.rs`, D4/D5) are not written yet.
-#![allow(dead_code)]
-
 use super::pages::PAGE_SIZE;
 use super::tdef_raw::{
     u16_at, u32_at, COLS, COLUMN_LEN, COUNT_BLOCKS, COUNT_BLOCK_LEN, IDX_SLOTS, LOGICAL_IDXS,

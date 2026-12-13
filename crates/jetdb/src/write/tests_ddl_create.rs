@@ -770,7 +770,7 @@ fn verify_output_refuses_tampered_row() {
 }
 
 #[test]
-fn verify_output_refuses_source_base_until_create_index() {
+fn verify_output_source_base_needs_the_added_index() {
     let Some(mut s) = fixture("p3-ace14.accdb") else {
         return;
     };
@@ -788,12 +788,14 @@ fn verify_output_refuses_source_base_until_create_index() {
     let mut more = entry.clone();
     more.added.push(index("ix_v", &[("v", Order::Asc)]));
     assert_eq!(more.index_count(), 2);
+    // D5: a base of raw bytes with nothing added is the table as it is.
     s.ddl.insert("k_empty".to_string(), entry);
-    let m = save_refusal(&mut s);
-    assert!(
-        m.starts_with("DDL post-check: ") && m.contains("create_index"),
-        "{m}"
-    );
+    let mut v = Vec::new();
+    s.save_to(&mut v).unwrap();
+    // An index that `create_index` never built is refused.
+    s.ddl.insert("k_empty".to_string(), more);
+    let e = format!("{:?}", s.save_to(&mut Vec::new()).unwrap_err());
+    assert!(e.contains("ix_v") || e.contains("index 1"), "{e}");
 }
 
 // ---------------------------------------------------------------------------
@@ -972,3 +974,6 @@ fn emit_p4_smoke() {
     }
     println!("{written} files written");
 }
+
+#[path = "tests_ddl_index.rs"]
+mod index_tests;

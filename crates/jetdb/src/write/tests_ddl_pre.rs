@@ -752,7 +752,8 @@ fn ddl_refuses_missing_or_ambiguous_markers() {
         "the header sort order 1033/0/0 differs from the sort order of the catalog Name column 1033/0/1",
     );
 
-    // G7: T + 1 + R must stay below 512 (one index here): 511 passes.
+    // G7: the new pages (T, H and one root here) must not straddle page 512:
+    // 509..=511 passes, 510..=512 and 511..=513 refuse, 512..=514 passes.
     let size = base.reader.format().page_size;
     let mut s = fresh();
     let append = |s: &mut WriteSession| {
@@ -764,17 +765,26 @@ fn ddl_refuses_missing_or_ambiguous_markers() {
     }
     assert_eq!(s.reader.page_count(), 509);
     assert!(preflight(&mut s, &spec("NewTable")).is_ok());
-    append(&mut s);
-    want(
-        refused(&mut s, &spec("NewTable")),
-        "the table would take pages 510..=512; a table at page 512 or above needs the map-start rule",
-    );
-    // The same for a big base of the fixtures.
-    if let Some(mut big) = fixture("p3b-ace14.accdb") {
+    for count in [510, 511] {
+        append(&mut s);
+        assert_eq!(s.reader.page_count(), count);
         want(
-            refused(&mut big, &spec("NewTable")),
-            "needs the map-start rule for pages >= 512, not measured yet",
+            refused(&mut s, &spec("NewTable")),
+            &format!(
+                "the table would take pages {count}..={}, on both sides of page 512",
+                count + 2
+            ),
         );
+    }
+    append(&mut s);
+    assert_eq!(s.reader.page_count(), 512);
+    assert!(
+        preflight(&mut s, &spec("NewTable")).is_ok(),
+        "all pages from 512 on: the measured rule applies"
+    );
+    // A big base of the fixtures is accepted now (G7 lifted).
+    if let Some(mut big) = fixture("p3b-ace14.accdb") {
+        assert!(preflight(&mut big, &spec("NewTable")).is_ok());
     }
 }
 
