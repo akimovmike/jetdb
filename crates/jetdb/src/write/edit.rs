@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::ddl::{DdlToken, SysTable};
 use super::encode::encode;
 use super::fsck::Finding;
 use super::keys::{self, KeyColumn, KeyType, Raw};
@@ -1096,9 +1097,38 @@ pub(super) fn insert(
     table: &str,
     values: &[(&str, Value)],
 ) -> Result<RowId, WriteError> {
+    insert_row(s, table, values, false)
+}
+
+/// The insert of the DDL code into MSysObjects or MSysACEs (Y2): the path of
+/// [`insert`] with only the system-table refusal skipped. Every other check
+/// stays: `refuse_table`, `keyable`, the key checks (uniqueness of `Id` and
+/// of `ParentIdName`), the placement and the row count.
+pub(super) fn insert_internal(
+    s: &mut WriteSession,
+    _: DdlToken,
+    table: SysTable,
+    values: &[(&str, Value)],
+) -> Result<RowId, WriteError> {
+    insert_row(s, table.name(), values, true)
+}
+
+/// `insert`'s body. `internal` skips the refusal of a system table, which
+/// only [`insert_internal`] asks for.
+fn insert_row(
+    s: &mut WriteSession,
+    table: &str,
+    values: &[(&str, Value)],
+    internal: bool,
+) -> Result<RowId, WriteError> {
     let mut t = Table::load(s, table)?;
     t.refuse_table(Op::Insert)?;
-    t.require_keyable(s)?;
+    if internal {
+        s.keyable(&t.name, &t.def, &t.raw)
+            .or_else(|why| refuse(&t.name, why))?;
+    } else {
+        t.require_keyable(s)?;
+    }
     t.assign_auto(s)?;
     let plan = t.plan_insert(values)?;
     t.check_keys(s, &[&plan.row.to_bytes()], &BTreeSet::new())?;

@@ -5,6 +5,7 @@
 mod btree;
 mod caps;
 mod collate;
+mod ddl;
 mod edit;
 mod encode;
 mod fsck;

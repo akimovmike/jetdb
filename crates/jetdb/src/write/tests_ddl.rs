@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use super::ddl::{Ace, Obj};
 use super::keys::{self, Collation, KeyColumn, KeyType, Raw};
 use super::pages::Pages;
 use super::rows::tests_rows::corpus_files;
@@ -135,24 +136,6 @@ fn col(def: &TableDef, name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("no column {name}"))
 }
 
-/// A MSysObjects row, the columns the census reads.
-#[derive(Debug, Clone)]
-struct Obj {
-    id: i64,
-    parent: i64,
-    name: String,
-    ty: i64,
-    flags: i64,
-    owner: Vec<u8>,
-}
-
-impl Obj {
-    /// A user table: Type 1, Flags 0, not an `MSys*` name.
-    fn is_user_table(&self) -> bool {
-        self.ty == 1 && self.flags == 0 && !self.name.to_ascii_lowercase().starts_with("msys")
-    }
-}
-
 fn read_objects(reader: &mut PageReader) -> Result<Vec<Obj>, String> {
     let def = read_table_def(reader, "MSysObjects", CATALOG_PAGE).map_err(|e| e.to_string())?;
     let rows = read_table_rows(reader, &def)
@@ -186,15 +169,6 @@ fn read_objects(reader: &mut PageReader) -> Result<Vec<Obj>, String> {
         });
     }
     Ok(out)
-}
-
-/// A MSysACEs row.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Ace {
-    object: i64,
-    sid: Vec<u8>,
-    acm: i64,
-    inherit: bool,
 }
 
 fn read_aces(reader: &mut PageReader) -> Result<Vec<Ace>, String> {
@@ -249,6 +223,9 @@ fn full_corpus() -> bool {
 }
 
 mod census {
+    use super::super::ddl::{
+        derive, only, placeholders, stored, AceKey, CONTAINERS, TYPE_CONTAINER, TYPE_DATABASE,
+    };
     use super::*;
 
     #[test]
@@ -286,31 +263,6 @@ mod census {
             "header sort != catalog sort: {unequal:#?}"
         );
     }
-
-    /// The single object with `name` and `ty` (and `parent` when given); an error
-    /// naming the count when there is not exactly one.
-    fn only<'a>(
-        objs: &'a [Obj],
-        name: &str,
-        ty: i64,
-        parent: Option<i64>,
-    ) -> Result<&'a Obj, usize> {
-        let found: Vec<_> = objs
-            .iter()
-            .filter(|o| o.name == name && o.ty == ty && parent.is_none_or(|p| o.parent == p))
-            .collect();
-        match found[..] {
-            [one] => Ok(one),
-            _ => Err(found.len()),
-        }
-    }
-
-    /// Type of the `MSysDb` row.
-    const TYPE_DATABASE: i64 = 2;
-    /// Type of the `Tables` container.
-    const TYPE_CONTAINER: i64 = 3;
-    /// `ParentId` of the `Tables` container.
-    const CONTAINERS: i64 = 0x0F00_0000;
 
     #[test]
     fn user_table_owner_is_msysdb_owner() {
@@ -360,40 +312,18 @@ mod census {
         }
     }
 
-    /// An ACE as the rule compares it: `(SID, ACM, FInheritable)`.
-    type AceKey = (Vec<u8>, i64, bool);
-
-    /// The ACEs stored for object `id`, as a set.
-    fn stored(aces: &[Ace], id: i64) -> BTreeSet<AceKey> {
-        aces.iter()
-            .filter(|a| a.object == id)
-            .map(|a| (a.sid.clone(), a.acm, a.inherit))
+    /// F11 through the production derivation, as the set the stored rows are
+    /// compared with (derived ACEs are not inheritable).
+    fn derived_set(
+        aces: &[Ace],
+        container: i64,
+        placeholder: &[u8],
+        owner: &[u8],
+    ) -> BTreeSet<AceKey> {
+        derive(aces, container, placeholder, owner)
+            .into_iter()
+            .map(|(sid, acm)| (sid, acm, false))
             .collect()
-    }
-
-    /// The placeholder SIDs: the SIDs of the inheritable ACEs of the `Tables`
-    /// container that MSysDb's ACEs do not carry.
-    fn placeholders(aces: &[Ace], container: i64, msysdb: i64) -> BTreeSet<Vec<u8>> {
-        let db_sids: BTreeSet<_> = aces
-            .iter()
-            .filter(|a| a.object == msysdb)
-            .map(|a| &a.sid)
-            .collect();
-        aces.iter()
-            .filter(|a| a.object == container && a.inherit && !db_sids.contains(&a.sid))
-            .map(|a| a.sid.clone())
-            .collect()
-    }
-
-    /// F11: the ACEs of a new table. The container's inheritable ACEs with the
-    /// placeholder SID replaced by `owner`, ACMs OR-merged per SID, not inheritable.
-    fn derive(aces: &[Ace], container: i64, placeholder: &[u8], owner: &[u8]) -> BTreeSet<AceKey> {
-        let mut merged: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
-        for a in aces.iter().filter(|a| a.object == container && a.inherit) {
-            let sid = if a.sid == placeholder { owner } else { &a.sid };
-            *merged.entry(sid.to_vec()).or_default() |= a.acm;
-        }
-        merged.into_iter().map(|(s, m)| (s, m, false)).collect()
     }
 
     #[test]
@@ -414,6 +344,7 @@ mod census {
                 return;
             };
             let aces = read_aces(&mut db.reader).unwrap();
+            let by_object = stored(&aces);
             let ph = placeholders(&aces, container.id, msysdb.id);
             placeholder_counts
                 .entry(ph.len())
@@ -423,8 +354,8 @@ mod census {
                 return;
             };
             for t in objs.iter().filter(|o| o.is_user_table()) {
-                let derived = derive(&aces, container.id, placeholder, &t.owner);
-                let ok = derived == stored(&aces, t.id);
+                let derived = derived_set(&aces, container.id, placeholder, &t.owner);
+                let ok = derived == by_object.get(&t.id).cloned().unwrap_or_default();
                 // The DAO-written fixtures of P2, P3 and P3b.
                 let dao = db.fixture
                     && ["p2-", "p3-", "p3b-"]
