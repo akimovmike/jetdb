@@ -37,7 +37,7 @@ Each fact is pinned by a named test, and where a test and this table disagree th
 | F5 | **Logical index (28 B):** `1625, num (creation order), real num, 00, ff ff ff ff, 00000000, 04, 04, type (01 = PK, else 00), 00000000`. The `04 04` appears on every DAO logical index in 3 cohorts. **Logical entries and their names are stored sorted by name** (`ix_b, ix_d, ix_m, ix_n, ix_nd, ix_si, pk_auto`), while `num` keeps creation order. The order is **not** ASCII-uppercase: the corpus has `Users2_9_idx` < `Users2CID_0` (`fixedTextTest*`, 4 cohorts) and `I_MSP_PROJECTS` < `I_PROJ_NAME`, i.e. `_` before letters, as in the General / General legacy text key. Working rule: **sort by the catalog collation's text key of the name** (P3b `keys::encode`), D2 checks it on every corpus single-page tdef, D1 (a) on mixed-case + `_` + digit names. | `k_auto` jet4 + ace14 |
 | F6 | **Count blocks** (12 B per real index) are 0 on a new empty table. Access raises `+4` as it inserts. Loose statistics; P3a never writes them. | `k_empty`, `k_auto` |
 | F7 | **Tail** = the LVAL list, `u16 col, owned pg_row, free pg_row` per Memo/OLE column, then `ff ff`. The LVAL maps take rows 2+R… of the host page (indexes first, then LVAL), e.g. `p2_keyed`: index map row 2, `note` rows 3, 4. tdef length = 63 + 12R + 25C + Σ(2+2·|col name|) + 52R + 28L + Σ(2+2·|idx name|) + 10M + 2 (checked: `k_empty` = 235). | `p2_types`, `p2_keyed` |
-| F8 | **Pages Access allocates for a new table:**<br>T = tdef.<br>T+1 = **map host**: data page, owner 0, bytes 8..11 zero, rows of **69 B** each = inline map `[00][start 0 u32][64 B bitmap]`, one row per map (owned, free, each index, 2 per LVAL column).<br>T+2… = one **empty root leaf** per real index (type 4, free 3616, owner T, all pointers 0), each root's bit set in its index map row.<br>**No data page** for an empty table (owned map empty). The tdef page sits in no usage map.<br>Shown only for T < 512. For T ≥ 512 the corpus has only post-growth tables (`p3b-ace14` T=4589: index maps start 4584 = `T & !7`, owned map start 4600, free map 6168, row lengths 229-265 B; `p3b-jet4` T=3513: start 3512), so the start of a **new** table's maps on a big file is unmeasured → D1 base (e) measures it. | `p3-*` pages 34-35 / 115-116 / 125-126 |
+| F8 | **Pages Access allocates for a new table:**<br>T = tdef.<br>T+1 = **map host**: data page, owner 0, bytes 8..11 zero, rows of **69 B** each = inline map `[00][start 0 u32][64 B bitmap]`, one row per map (owned, free, each index, 2 per LVAL column).<br>T+2… = one **empty root leaf** per real index (type 4, free 3616, owner T, all pointers 0), each root's bit set in its index map row.<br>**No data page** for an empty table (owned map empty). The tdef page sits in no usage map.<br>Shown only for T < 512. For T ≥ 512 the corpus has only post-growth tables (`p3b-ace14` T=4589: index maps start 4584 = `T & !7`, owned map start 4600, free map 6168, row lengths 229-265 B; `p3b-jet4` T=3513: start 3512), so the start of a **new** table's maps on a big file is unmeasured → D1 base (e) measures it.<br>**Measured (D1 (e), D5 big-index probe):** Access starts each map of a new table, and the map of a new index on an existing table, at the lowest page it marks rounded down to a multiple of 8, with the whole tree inside one 512-page window. P4 writes `map_start` = 0 below page 512, otherwise the first page rounded down to a multiple of 8, and refuses a tree that straddles page 512 (`p4_probe_census`, `p4_bigindex_census`). | `p3-*` pages 34-35 / 115-116 / 125-126 |
 | F9 | **MSysObjects row of a DAO-DDL table, all cohorts:**<br>`Id` = **tdef page** (fsck derives the page as `Id & 0xFFFFFF`, `fsck.rs:259`); `ParentId` = 251658241 (the `Tables` container, Type 3); `Type` 1; `Flags` 0; `DateCreate` = `DateUpdate`; **`LvProp` NULL** (only `k_guidauto` / `k_random`, which have column properties, carry one); Database/Connect/ForeignName/RmtInfo*/Lv/LvModule/LvExtra NULL.<br>Non-table objects get Ids `0x8000_0000 + n`, so they never collide with tdef pages. | `export MSysObjects` of p2/p3 fixtures, `queryTestV2003`, `testV2010` |
 | F10 | **Owner = the Owner of the `MSysDb` row** on 296 of 297 user tables (Flags 0, not MSys) over `testdata` (exception: `binIdxTestV2010` `Test`). LvProp is NULL on 28 of them. | planner census |
 | F11 | **MSysACEs of a new table = the inheritable ACEs (`FInheritable`=1) of the `Tables` container, with the placeholder SID replaced by the owner, ACMs OR-merged per SID, FInheritable 0.** This matches 365 of 375 user tables. The other 10 (`compIndexTest*`, `test2V*` `MSP_PROJECTS`, `binIdxTestV2010`, `testEmoticonsV2010`; Sonnet counts 12 outside Jet3) are **not** provably foreign-written (e.g. `compIndexTestV2007` stores owner ACE 983294 with no OR-merge), so the rule is a per-file positive marker, not a global law: Y3 requires it to hold on that file's own existing tables. The placeholder is a 2-byte SID: Jet4 `db50`, ACE12 `271e`, ACE14 `fc95`, in each fixture the only inheritable SID absent from MSysDb's ACEs (**inferred rule**, D2 pins it). Shape: Jet4 2 rows (owner 983294, `db55` 1048319), ACE12/14 3 rows (all 1048319). SIDs look scrambled per DB, so they are copied, never built. | planner census; p3 fixtures |
@@ -340,7 +340,7 @@ D-1 ─┬─ D1 (VM probe, kill gate) ─┬─ D3 ─ D4 ─ D5* ─ D6 ─ re
 ## Open questions (defaults)
 1. Logical index order: **catalog-collation key** (F5), checked by D2 on the corpus and D1 on mixed case, `_` and digits; a contradiction from either → replan.
 2. create_index map-row host: **D1 (b)**; no fallback host page (G9), refuse when full.
-8. Map start for T ≥ 512: **D1 (e)**; refuse until measured (G7).
+8. Map start for T ≥ 512: **D1 (e)**; refuse until measured (G7). **Closed:** measured by D1 (e) for create table and by the D5 big-index probe for create index (5/5); see F8. G7 is lifted; a tree straddling page 512 still refuses.
 3. Count blocks on create_index over existing rows: **zeros** (P3a never writes them; Access fixes them at Compact). D1 records Access's values.
 4. Container `DateUpdate` touched by DAO: **D1**; default untouched.
 5. Decimal in create: **deferred** (F2 bytes known; add on request).
@@ -391,5 +391,98 @@ D-1 ─┬─ D1 (VM probe, kill gate) ─┬─ D3 ─ D4 ─ D5* ─ D6 ─ re
 - comprehension-probe: 7 gaps fixed (trial to 2027-01-15)
 - open P2 backlog: see below (R12)
 
+## Execution log
+
+- D-1 `8f3aee6`: plan + P3b CI closure; golden-0j on nocct empty (default + write).
+- D2 `e029763` (claude-run build, $1.14): census tests in tests_ddl.rs. F12 113/113; F10 356/357 (binIdxTestV2010 Test);
+  F11 one placeholder in 113/113 files, derived == stored 425/435 (10 named exceptions), fixtures 64/64; layout census
+  59 single-page DAO tables; F5 collation-key order 896/896, ASCII-upper fails 51, lowercase-ordinal also fits 896 (D1 must
+  separate). Corrections pinned: F5 tail not for type-2 relationship entries; 69 B map rows only on ungrown tables
+  (P3b sweep tables 105-581 B). tests_rows::corpus_files made pub(in crate::write) (disclosed lane deviation).
+- D3 `285195a` (claude-run build, $2.02): tdef_new.rs encode/Segments/rewrite_add_index. Byte-equal on 10 oracle tables;
+  split/join identity 2172 tdefs; rewrite census 242 tables. Mask widened by +16..23 and count-block +4..7 (oracle tables
+  hold rows). `\` refused in names. primary+ignore_nulls refused. `#![allow(dead_code)]` until D4 wires it — D4 MUST remove.
+  Finding: read_table_def drops a real section appended after a relationship-owned real section (7 corpus tables).
+  **Decision (orchestrator): D5 create_index refuses tables that have type-2 (relationship) logical entries** until D1 (b)
+  or a later probe shows Access's placement — fail-closed, positive scope. Also for D5: refuse when the new name's
+  collation key equals an existing name's key (order would be ambiguous).
+- VM: 12:48-13:40 exec/ssh hung; host disk hit 99% (disk-cleanup session freed target/, 11 GB→58 GB free). User OK'd
+  restart 13:20; graceful restart hung → `prlctl reset` 13:27. After reset, cmd echo works but PowerShell/dir hang (13:45).
+- 14:02 nocct gate at 285195a: all 12 steps RC 0 (lib 929, lib+write 1368/5 ignored, cli-write all ok, golden-0j default+write match).
+- 14:40 D4a committed ($1.71): ddl 142 pass; eligibility 66/130. census tdef_new: rewrite_add_index_corpus_census FAILS on probe output jet4-b1.mdb tb_child 'index ix_rel changed' (corpus scan picks up p4-probe/) -> D1/D5 finding.
+- 14:45 reader fix committed: table.rs truncate removed (Access appends real section after FK-owned one). Teeth: census fails on old reader (indexTestV20xx, p3 k_rel_child, probe b0/b1). Golden-0j expected unchanged (no corpus out-of-range warnings); confirm in next nocct gate.
+- 15:10 probe done (EXITCODE 0): a/b/c ok on all 5 small bases, rq_ig via SQL, big bases a ok. (d): OK on jet4x/ace12/ace14leg -a; timeouts on controls and -a alike (slow VM) -> rerun jet4/ace14 with open-access.ps1 900s. Committed 58d3e73 (probe + open scripts). Dispatched D4b (create_table) and D1c (probe census) in parallel, lanes disjoint.
+- 15:40 D4b committed ($2.06): create_table + C1/C2/Y5/Y8 + verify_output; 152 ddl tests; full lib+write 1390 ok; corpus 92 accepted 0 save failures; p4-smoke 4 files emitted. Note for D5: C2 marks ALL indexes of a DDL table scoped; safe because C1 rebuilds all of them.
+- 15:40 kill gate (ii) does not fire: open-access rerun jet4-0/-a, ace14-0/-a all OK (780/508/291/42 s).
+- 15:44 D4 VM smoke PASS (open-access.ps1 on p4-smoke): n_all OpenTable + 20 rows on smoke-p3-jet4/ace12/ace14 + calcFieldTestV2010; n_empty 0 rows on ace14. 20-97 s per open.
+- 16:10 D1c committed ($3.53). Kill gates i/ii/iii do not fire. Decisions: keep index-first map rows (pointers consistent; Access opened smoke), keep DateCreate==DateUpdate (valid), lift G7 with per-map first_page&!7 (refuse straddling 512), D5: map row on tdef+55 page at row count, count block [rows][distinct][0], DateUpdate untouched (no clock, harmless).
+- 16:10 nocct gate at 9cf05a5 (reader fix + D4a + D4b + D1): 12/12 RC 0, golden-0j matches both ways (reader fix = no corpus delta, as predicted).
+
+## D5 (create_index + G7 lift), 2026-12-13
+- Builder (claude-run build, Sonnet high) hit the 1 h timeout (rc 124) in its last step; its own done-check had passed: `-- create_index ddl create_table` ok, full lib+write 1414 passed / 7 ignored, clippy both ways and fmt clean; `ddl_corpus_census` 112 accepted / 54 refused / 0 save failures (92 → 112: big files now accepted).
+- One failure: `emit_p4_smoke_index` panicked "calcFieldTestV2010: no table takes a unique index". Cause: the file's only table (Table1) has calculated columns, which create_index refuses (refuse_table). Not a library bug. Orchestrator fixed the emitter: for that file it creates n_smoke (5 Text rows, General legacy keys) and indexes it (ux on t, ix on id DESC).
+- Review: plan computed before any page write; DDL state after staged Ok (Y8); Source post-check = header outside mask, columns, old real sections, tail, logical entries kept + re-sorted by key, added indexes match spec, map row on owned-map page marks root. Relationship tables allowed through `indexes_rebuildable` (keyable minus the two FK rules); row changes still go through keyable.
+- Lane check vs pre-d5.sha: only ddl.rs, session.rs, tdef_new.rs, tests_ddl_create.rs, tests_ddl_pre.rs changed + new tests_ddl_index.rs.
+- Commit 0d2ab33.
+- D5 VM smoke (open-access.ps1, ForceDisable=3, p4-smoke/open-report-index.txt): index-p3-jet4 k_auto OK 50 rows 90 s, k_rel_child OK 10 rows 28 s; index-p3-ace12 k_auto OK 27 s; index-p3-ace14 k_auto OK 24 s, k_rel_child OK 16 s; index-calcFieldTestV2010 n_smoke OK 5 rows 68 s. PASS (opens only; DAO index checks are D7).
+- nocct gate at 0d2ab33: 12/12 RC 0 (lib 929, lib+write 1414 passed / 7 ignored, fsck baseline ok, cli-write ok, golden-0j matches manifest both ways).
+- D7 Mac side dispatched in separate worktree /Users/mikhail/Documents/code/jetdb-write-d7 (branch feat/write-d7 at 0d2ab33; ignored fixtures symlinked) so its builds do not collide with D6's edits; brief scratchpad/p4/brief-d7.md. Merge by cherry-pick after D6.
+
+## D6 (caps matrix + docs), 2026-12-13
+- Builder rc 0, $0.77. caps::ddl(cohort, header_sort, big) rows: Jet4 1033/0/0 small+big, ACE12 1033/0/0 small, ACE14 1033/0/1 and 1033/0/0 small+big; called in preflight and plan_index (big keyed on first page; straddle refusal unchanged). Test ddl_refuses_unlisted_caps_row (ACE12 padded past 512) fails without the call (shown). Format notes section, lib.md/lib.ja.md "Creating Tables and Indexes" (doc-tested), Limitations line fixed; lib_doc.md synced (docs_lib_md_is_the_crate_documentation requires equality; out of brief lane, necessary).
+- Builder note: Boolean-only tables are refused by rows.rs ("layout not understood"), not by AllowZeroLength; docs state both refusals separately.
+- Orchestrator fix: stray spaces inside the refusal message literal. Commit f75f760.
+- Code review launched: codex terra (--base 79a483a) + Opus claude-run review, brief scratchpad/p4/review-p4-brief.md.
+
+## Code review of 79a483a..f75f760 (terra + Opus claude-run, batch 20261213-172239-87666, Opus $2.62)
+- terra P1 = Opus #3: create_index from page 512 on uses the map-start rule measured for create table only (probe "not measured: CREATE INDEX on a big file"). ACCEPTED. Action: VM probe scripts/vm/probe-p4-bigindex.ps1 (DAO CREATE INDEX on p3b-jet4 t_text/t_sweep, p3b-ace14 same, Sports Points-House-Cumulative) + Mac census; lift only if Access's start == first page of map & !7, else refuse create_index when big.
+- Opus #1 (Medium): verify_spec_table finds the new table's MSysObjects row by Name only → a form/report/macro/module of the same name makes every save fail. ACCEPTED: filter Type 1 + ParentId = Tables.
+- Opus #2 (Medium): plan_index does not refuse a calculated column; save then refuses forever. ACCEPTED: refuse in plan_index.
+- Opus #4 (Low): Source post-check does not check len/free consistency nor old count blocks unchanged. ACCEPTED (cheap). Spec-arm extra fields: backlog (encoder pinned by byte tests).
+- Opus #5 (Low): logical num max+1 overflow on malformed tdef → checked_add + refuse. ACCEPTED.
+- Opus note: table.rs fix changes schema output for tables with non-FK logical index past the old truncation; golden-0j matched on the corpus (no corpus delta); the plan's "read path untouched" is amended by the reader bug fix 1de3a98.
+- Big-file CREATE INDEX probe: 5/5 OK (jet4-text, jet4-sweep, ace14-text, ace14-sweep, sports) → p4-probe/bigidx/. Review-fix builder dispatched (brief scratchpad/p4/brief-rv.md), includes p4_bigindex_census deciding the 512 rule for create_index.
+- Review-fix builder rc 0 ($1.58): fixes 1, 3, 4 each with a test that fails without it; fix 2 = premise wrong (key_column already refused calculated columns), explicit refusal added anyway, test sets the calculated flag on k_auto.f; fix 3 len/free identity checked on 1906 corpus tdefs first. p4_bigindex_census: Access start == lowest marked page & !7 on 5/5 pairs, tree inside the 512 window, map row last on the owned-map page; ours matches host page + row on the 3 files create_index accepts (sweep files refused on an existing IndexKeyUnchecked finding); create_index stays allowed from 512 on. Lane check clean. Commit 3574706.
+
+## D7 (VM verify), 2026-12-13
+- Mac side (claude-run build, $2.19) in worktree feat/write-d7 → ab4dfd6; cherry-picked as bcaacfb.
+- Shakedown 1 (VM, jet4-p3 only, pre-fix outputs): our file passed baseline 15/15, rows 4004/4004, seek 965/965, order 10/10, Access open OK. Three faults, all in the harness: (a) GUID expected attr 1, DAO says 2 (variable; matches F2 and Access's own DDL); (b) seek lines of Access-inserted rows had an empty key: PowerShell command-mode `Esc ([string]$x.Value)` passes `.Value` as a 2nd arg (repro in VM: old expr gave an 8-field array with key ''); direct Seek of 'vmrow0001' in a fresh process: found, index scan holds all 372 rows → not an index fault; (c) stale DAO collections after Execute DDL → ix_vm "Item not found". Fixed → e9fbf9e.
+- Shakedown 2 (fixed script, old TSV): SEEK_MUT 1600/1600, ORDER_MUT 7/7, SEEK_COMPACT 1695/1695, ORDER_COMPACT 10/10, only the stale GUID line left.
+- Re-emit from feat/write refused create_index ux_smoke on ace12-p3 (n_all rows push the file past 512; ACE12 big not in caps) = gate correct; emitter now indexes k_auto before the new tables → 071ab60.
+- nocct gate at 071ab60: 12/12 RC 0 (lib 929; lib+write 1420 passed / 9 ignored; fsck corpus ok; cli-write ok; golden-0j matches manifest both ways).
+
+## D7 run 1 findings → fixes (2026-12-13 ~19:00)
+- Full VM run 1 at 071ab60 (`d7-full.out`, run-1 tree saved to `vm-p4-run1/`): jet4-p3 and jet4-big PASS. Two failure classes:
+  - **A (harness):** BASELINE `TableDefs(MSysComplexType_*)` + `f_*_Data` "Item not found" on every ACE file. TableDefs.Count passed. Fix 85d6737: the emitter writes `<out>.base`, and the script counts a miss as INFO only if it also misses on the base (differential).
+  - **B (REAL, pre-existing P2 bug):** ROWS_COMPACT memo = `#…` on ace14-p3 ids 28-31 and jet4x-fresh 7 ids. Mechanism, proven on 3 chains (ids 25, 250, 275, each deleted by the mutate phase):
+    - P2 `lval::write` put a chain's short tail row on a fresh page that stayed in the free map, so later single-page values shared it (page 332: tail 1482 B + 6 short memos).
+    - Access frees chain pages whole on delete and drops them from the owned map (fsck: LvalPageNotInMap on 332/410/420), then reused 330-332 for z_vm.
+    - Oracle: in the Access-mutated file, 150/150 Access-written chain pages hold exactly one live row, and none is in the free map.
+    - Fix bdc9798: `put_alone` per chain row (owned map only; for free==0 single values too), plus a new fsck `LvalChainPageShared`. TEETH OK: with the old placement, `lval_chain_pages_hold_one_row` fails at the chain-page assert. The check also flags the mutated run-1 ace14-p3.
+- `check_p4_vm_returns`: Compact renumbers real indexes (t_pair 1,2 → 0,1), so the key is detail without "index N: " (85d6737). With that, all 8 compacted run-1 files pass ("all in the input").
+- nocct gate at bdc9798 tree: 12/12 RC 0. lib 929; lib+write 1421 passed / 9 ignored; fsck_corpus 1 passed (no corpus file trips LvalChainPageShared); golden-0j matches default + write.
+- Review of 071ab60..85d6737 (batch 20261213-191531-71590, terra + Opus; Opus rc 3 tree-changed `target/` = the concurrent VM run writing target/vm-p4, not the reviewer; output used):
+  - Opus #1 accepted: a non-inheritable Error would make older writers' files unsavable → Warning (`lval_chain_page_shared_is_an_inheritable_warning`, TEETH OK).
+  - Opus #3 + terra P2 accepted: returns are compared by per-(kind, object) counts.
+  - Opus #5: DAO Release.
+  - Opus #2 → backlog. A source chain page in the free map can still take a single value; the gate refuses that save, so no data is lost.
+  - Opus #4 accepted as is: free==0 does not occur in Access files.
+  - Committed 6d04223.
+
+## D7 run 2 (2026-12-13 ~19:50): PASS
+- Re-emitted at 85d6737. Full VM run on all 8 files: RESULT PASS everywhere, before and after Compact. ACCESS_OPEN OK (ForceDisable=3, 12-37 s). BASE_HIDDEN = 9-10 complex-type tables on each ACE base, 0 on Jet4. Report: docs/vm-runs/2026-12-13-p4-verify.md.
+- check_p4_vm_returns on the 16 returned copies: 0 Error findings; no (kind, object) count grew.
+- Emit determinism: a second emit at 6d04223 gave identical sha256.txt and identical .expect.tsv files.
+- Every caps::ddl row has a D7 PASS:
+  - Jet4 small: jet4-p3, jet4x-fresh.
+  - Jet4 big: jet4-big.
+  - ACE12 small: ace12-p3.
+  - ACE14 1033/0/1 small: ace14-p3.
+  - ACE14 1033/0/1 big: ace14-big.
+  - ACE14 1033/0/0 small: ace14-calc.
+  - ACE14 1033/0/0 big: ace14-sports.
+
 ## Backlog (P2)
 - R12: document in D6 that a Boolean-only table and `""` in new Text columns are refused by P2 insert (no LvProp).
+- Opus review #2 of the long-value fix: `place_row` may still put a single-page value on a chain page that a source written by an older writer (P2 jetdb, Jackcess) keeps in the free map. The gate refuses that save (`LvalChainPageShared` is not inherited), so no data is lost; a fix needs the column's chain pages known at placement.
+- `put_row` with `free == 0` (Opus review #4 of the long-value fix): every chain row goes on its own page; Access files always carry a free map, so this path is untested against Access.
