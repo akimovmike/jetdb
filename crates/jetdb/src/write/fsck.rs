@@ -1200,8 +1200,16 @@ impl Checker<'_> {
         match rows::decode(&mut self.pc, def, &t.lval_pages, bytes) {
             Ok(cells) if collect => out.push((page, row, cells)),
             Ok(_) => {}
+            // A shared chain page reads fine today; it is data-loss exposure
+            // (Access frees the page whole when it deletes the chain), so it
+            // is a Warning: the gate refuses a new one and a save touching
+            // the table, and lets a save elsewhere inherit it.
             Err(d) => self.add(
-                Severity::Error,
+                if d.kind == FindingKind::LvalChainPageShared {
+                    Severity::Warning
+                } else {
+                    Severity::Error
+                },
                 d.kind,
                 Some(&t.name),
                 Some(page),

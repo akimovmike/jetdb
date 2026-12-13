@@ -359,6 +359,47 @@ fn lval_chain_cycle() {
     );
 }
 
+/// A chain row on a page with other live rows is a Warning, not an Error:
+/// the source may carry it (an older writer packed chain tails), a save
+/// that leaves its table alone inherits it, and the gate still refuses a
+/// new one.
+#[test]
+fn lval_chain_page_shared_is_an_inheritable_warning() {
+    let b = load(OVERFLOW);
+    assert_clean(&b);
+    // Turn a single-page value into a one-row chain on its (shared) page.
+    let rep = corrupt_a_long_value(&b, FindingKind::LvalChainPageShared, |b, o, target| {
+        let len = u32_at(b, o) & 0x00FF_FFFF;
+        put_u32(b, o, len.saturating_sub(4));
+        let (s, _) = row_range(b, target >> 8, (target & 0xFF) as u16);
+        put_u32(b, s, 0);
+    });
+    let shared: Vec<_> = rep
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::LvalChainPageShared)
+        .collect();
+    assert!(
+        shared.iter().all(|f| f.severity == Severity::Warning),
+        "{shared:#?}"
+    );
+    assert!(
+        rep.findings.iter().all(|f| f.severity != E),
+        "{:#?}",
+        rep.findings
+    );
+    let none = BTreeSet::new();
+    assert!(
+        gate(&rep, &rep, &none, &BTreeSet::new()).is_ok(),
+        "inherited"
+    );
+    let clean = run(&b);
+    assert!(
+        gate(&rep, &clean, &none, &BTreeSet::new()).is_err(),
+        "a new one is refused"
+    );
+}
+
 #[test]
 fn page_with_two_owners() {
     let mut b = load(DELETED);

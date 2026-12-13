@@ -3846,14 +3846,16 @@ fn check_p4_vm_returns() {
         );
         return;
     }
-    // Compact renumbers real indexes (t_pair 1, 2 -> 0, 1), so a finding is
-    // known by its kind, object and detail without the leading "index N: ".
-    let key = |f: &super::super::Finding| {
-        let detail = match f.detail.split_once(": ") {
-            Some((head, rest)) if head.starts_with("index ") => rest.to_string(),
-            _ => f.detail.clone(),
-        };
-        (format!("{:?}", f.kind), f.object.clone(), detail)
+    // Compact renumbers real indexes, pages and rows, so findings are
+    // compared as counts per (kind, object): a return may not have more of
+    // one than the input had.
+    let key = |f: &super::super::Finding| (format!("{:?}", f.kind), f.object.clone());
+    let count = |fs: &mut dyn Iterator<Item = &super::super::Finding>| {
+        let mut m = std::collections::BTreeMap::new();
+        for f in fs {
+            *m.entry(key(f)).or_insert(0usize) += 1;
+        }
+        m
     };
     let mut errors = 0;
     for (sub, path) in &files {
@@ -3869,21 +3871,21 @@ fn check_p4_vm_returns() {
         assert!(errs.is_empty(), "{label}: {errs:#?}");
         // Findings the input (our output) did not have.
         let input = dir.join(&name);
-        let known: BTreeSet<_> = match std::fs::read(&input) {
-            Ok(b) => p4_fsck(&b).iter().map(key).collect(),
+        let known = match std::fs::read(&input) {
+            Ok(b) => count(&mut p4_fsck(&b).iter()),
             Err(_) => {
                 println!("{label}: no input {name} beside the returns, findings not compared");
-                rep.findings.iter().map(key).collect()
+                count(&mut rep.findings.iter())
             }
         };
-        let new: Vec<_> = rep
-            .findings
-            .iter()
-            .filter(|f| !known.contains(&key(f)))
+        let new: Vec<_> = count(&mut rep.findings.iter())
+            .into_iter()
+            .filter(|(k, n)| known.get(k).copied().unwrap_or(0) < *n)
             .collect();
         assert!(
             new.is_empty(),
-            "{label}: findings the input lacked: {new:#?}"
+            "{label}: more findings than the input had ((kind, object), count): {new:?}\n{:#?}",
+            rep.findings
         );
         println!(
             "{label}: errors 0, {} findings (all in the input), save_eligible {}",

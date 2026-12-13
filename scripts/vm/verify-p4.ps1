@@ -712,7 +712,7 @@ foreach ($src in $files) {
       foreach ($t in $E.pre) {
         try { [void]$bdb.TableDefs.Item($t.name) } catch { $hiddenOnBase[$t.name.ToLower()] = $true }
       }
-      $bdb.Close()
+      $bdb.Close(); Release $bdb
       "BASE_HIDDEN $($hiddenOnBase.Count)" + $(if ($hiddenOnBase.Count) { ' ' + (@($hiddenOnBase.Keys | Sort-Object) -join ',') } else { '' })
     } else { 'BASE_HIDDEN none (no .base file: every census table must resolve)' }
 
