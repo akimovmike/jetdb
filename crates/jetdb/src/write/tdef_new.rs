@@ -818,14 +818,12 @@ pub(super) fn rewrite_add_index(
     };
     let mut section = Vec::with_capacity(REAL_IDX_LEN);
     put_u32(&mut section, MAGIC_REAL);
-    for slot in 0..IDX_SLOTS {
-        match col_nums.get(slot) {
-            Some(&col) => {
-                put_u16(&mut section, col);
-                section.push(u8::from(idx.cols[slot].1 == Order::Asc));
-            }
-            None => section.extend_from_slice(&[0xFF, 0xFF, 0]),
-        }
+    for (&col, (_, order)) in col_nums.iter().zip(&idx.cols) {
+        put_u16(&mut section, col);
+        section.push(u8::from(*order == Order::Asc));
+    }
+    for _ in col_nums.len()..IDX_SLOTS {
+        section.extend_from_slice(&[0xFF, 0xFF, 0]);
     }
     put_u32(&mut section, pg_row(map_row.0, u32::from(map_row.1)));
     put_u32(&mut section, root);
