@@ -482,6 +482,14 @@ D-1 ─┬─ D1 (VM probe, kill gate) ─┬─ D3 ─ D4 ─ D5* ─ D6 ─ re
   - ACE14 1033/0/0 small: ace14-calc.
   - ACE14 1033/0/0 big: ace14-sports.
 
+## qa-gate bundle (D8, 2026-12-13, HEAD 344e1cb)
+- 0r front gate: `## Review verdict` above (3 rounds, contract 4, approved by the user at ExitPlanMode).
+- 0j golden master: `golden-0j: matches manifest` with and without `write` (nocct gate at 344e1cb); 1de3a98 changed the read path and left the manifest unchanged.
+- Gate (nocct, claude-rust 1.97): fmt, clippy with and without `write` (`-D warnings`), `cargo test -p jetdb` (lib 929), `-p jetdb --features write` (1422 passed, 9 ignored; `fsck_matches_baseline` ok), `-p jetdb-cli --features write`: all RC 0. `scripts/quality-check.sh`: Test (2848), Clippy, Doc, Golden PASS; Wasm, Audit, Coverage and Complexity SKIP (tools not installed on nocct; CI runs them on push).
+- Run and observe (public API): `emit_p4_vm_outputs` wrote 8 outputs, byte-identical across two runs; `jetdb tables`, `schema -T n_all` and `export` on them show the new tables, the intended columns and index flags, and 300 rows; the VM run (Access 2010 DAO + `Access.Application`, mutation, Compact) passed on all 8 (`docs/vm-runs/2026-12-13-p4-verify.md`); `check_p4_vm_returns` on the 16 returned copies: 0 Error findings, no finding count grew.
+- Refusals observed (unit tests): 1041 catalog, dirty MSysACEs, duplicate name (case, trailing space, query name), bad names, every schema constraint, missing or doubled markers, unlisted capability rows.
+- CLI drive, UI, visual judges: N/A (no CLI or UI in P4).
+
 ## Backlog (P2)
 - R12: document in D6 that a Boolean-only table and `""` in new Text columns are refused by P2 insert (no LvProp).
 - Opus review #2 of the long-value fix: `place_row` may still put a single-page value on a chain page that a source written by an older writer (P2 jetdb, Jackcess) keeps in the free map. The gate refuses that save (`LvalChainPageShared` is not inherited), so no data is lost; a fix needs the column's chain pages known at placement.
