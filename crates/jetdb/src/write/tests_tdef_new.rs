@@ -865,20 +865,14 @@ fn rewrite_add_index_corpus_census() {
                 other => bad(format!("index {} changed: {other:?}", old.name)),
             }
         }
-        // `read_table_def` keeps only as many real sections as there are
-        // non-relationship logical entries (it assumes a relationship's real
-        // section, if any, comes last), so on a table whose old real sections
-        // outnumber them it cannot see an appended one: the raw parser is the
-        // check there (counted below).
+        // Also on a table whose relationship-owned real sections come before
+        // the appended one (where Access puts a later CREATE INDEX too).
         let non_fk = def.indexes.iter().filter(|i| i.index_type != 2).count();
-        let model_blind = n_old > non_fk;
+        if n_old > non_fk {
+            bump("  (real sections owned by relationships before the appended one)");
+        }
         let new_idx = def2.indexes.iter().find(|i| i.name == name);
         match new_idx {
-            Some(i) if model_blind => {
-                if !i.columns.is_empty() {
-                    bad(format!("the blind read model reads the new index as {i:?}"));
-                }
-            }
             Some(i) => {
                 let want_num = def
                     .indexes
@@ -905,9 +899,6 @@ fn rewrite_add_index_corpus_census() {
             .find(|l| l.real == n_old as u32 && l.index_type == 0);
         if raw_new.is_none() {
             bad("the raw parser finds no logical entry for the new real index".into());
-        }
-        if model_blind {
-            bump("  (read_table_def blind to the appended real section: relationship real sections first)");
         }
         // Raw logical real numbers: the old multiset plus the new real number.
         let mut reals: Vec<u32> = raw.logical.iter().map(|l| l.real).collect();

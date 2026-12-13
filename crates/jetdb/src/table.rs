@@ -318,19 +318,13 @@ fn read_indexes(
     text_encoding: TextEncoding,
 ) -> Result<Vec<IndexDef>, FileError> {
     // 3f. Index column definitions
-    let mut idx_col_defs = parse_index_column_defs(cursor, header.num_real_idxs, format)?;
+    // A logical entry names its real index by number, and Access appends the
+    // real index of a later CREATE INDEX after one a relationship owns, so
+    // every real section stays addressable.
+    let idx_col_defs = parse_index_column_defs(cursor, header.num_real_idxs, format)?;
 
     // 3g. Logical index definitions
     let logical_indexes = parse_logical_indexes(cursor, header.num_idxs, format)?;
-
-    // Adjust idx_col_defs length based on actual non-FK count in section [6].
-    let non_fk_count = logical_indexes
-        .iter()
-        .filter(|li| li.index_type != crate::format::index_type::FOREIGN_KEY)
-        .count();
-    if non_fk_count != idx_col_defs.len() {
-        idx_col_defs.truncate(non_fk_count);
-    }
 
     // 3h. Index names
     let idx_names = read_names(cursor, header.num_idxs as usize, text_encoding)?;
