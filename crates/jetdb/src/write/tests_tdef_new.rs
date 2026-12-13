@@ -1480,3 +1480,495 @@ fn refuses_unlisted_types() {
     assert_eq!(by("uir"), None);
     assert_eq!(by("pi"), None);
 }
+
+// ---------------------------------------------------------------------------
+// D1: Access's own tdefs of the P4 probe (scripts/vm/probe-p4.ps1; the files
+// are local and gitignored, so these tests skip without them)
+// ---------------------------------------------------------------------------
+
+const PROBE_BASES: [(&str, &str); 5] = [
+    ("jet4", "mdb"),
+    ("jet4x", "mdb"),
+    ("ace12", "accdb"),
+    ("ace14", "accdb"),
+    ("ace14leg", "accdb"),
+];
+
+fn probe_file(base: &str, step: &str, ext: &str) -> Option<Vec<u8>> {
+    fixture(&format!("p4-probe/{base}-{step}.{ext}"))
+}
+
+/// `p_all` of probe-p4.ps1, in creation order.
+fn p_all() -> TableSpec {
+    table(
+        "p_all",
+        vec![
+            col("id", NewType::AutoLong),
+            col("cb", NewType::Bool),
+            col("cy", NewType::Byte),
+            col("ci", NewType::Int),
+            col("cl", NewType::Long),
+            col("cs", NewType::Single),
+            col("cd", NewType::Double),
+            col("cc", NewType::Currency),
+            col("ct", NewType::DateTime),
+            col("cg", NewType::Guid),
+            col("s", NewType::Text(50)),
+            col("m", NewType::Memo),
+            col("o", NewType::Ole),
+        ],
+        vec![
+            idx("pk", &[("id", Asc)], "p"),
+            idx("b_idx", &[("cl", Asc)], "u"),
+            idx("A_idx", &[("ct", Desc)], ""),
+            idx("_x", &[("cs", Asc)], "i"),
+            idx("a1", &[("ci", Asc)], "r"),
+            idx("Z", &[("cy", Asc), ("ct", Desc)], ""),
+            idx("Users2_9", &[("s", Asc)], ""),
+            idx("Users2C", &[("cd", Asc)], ""),
+            idx("ux_ig", &[("cc", Asc)], "ui"),
+            idx("ux_rq", &[("cg", Asc)], "ur"),
+            idx("a-c", &[("s", Desc)], ""),
+            idx("ab", &[("cd", Desc)], ""),
+            idx("rq_ig", &[("cb", Asc), ("cl", Asc)], "ri"),
+        ],
+    )
+}
+
+/// The offsets of a tdef page that are junk on top of [`masked`]: the
+/// fixed-offset word (+21..22) of a variable column, which Access leaves
+/// holding whatever was in memory.
+fn var_column_junk(page: &[u8]) -> Vec<usize> {
+    let seg = Segments::split(page).unwrap();
+    let mut at = COUNT_BLOCKS + 12 * seg.count_blocks.len();
+    let mut out = Vec::new();
+    for c in &seg.columns {
+        if c[15] & 1 == 0 {
+            out.extend([at + 21, at + 22]);
+        }
+        at += 25;
+    }
+    out
+}
+
+/// The offsets of the row-number byte of every usage-map pointer a tdef
+/// holds outside the header: the real-index map rows (+34 of a section) and
+/// the long-value map rows (tail): `(offset, what)`.
+fn map_row_offsets(page: &[u8]) -> Vec<(usize, String)> {
+    let seg = Segments::split(page).unwrap();
+    let mut at = COUNT_BLOCKS
+        + 12 * seg.count_blocks.len()
+        + 25 * seg.columns.len()
+        + seg.col_names.iter().map(Vec::len).sum::<usize>();
+    let mut out = Vec::new();
+    for i in 0..seg.real.len() {
+        out.push((at + 34, format!("real {i} map row")));
+        at += 52;
+    }
+    at += 28 * seg.logical.len() + seg.idx_names.iter().map(Vec::len).sum::<usize>();
+    let mut k = 0;
+    while u16_at(page, at) != 0xFFFF {
+        out.push((at + 2, format!("LVAL {k} owned row")));
+        out.push((at + 6, format!("LVAL {k} free row")));
+        at += 10;
+        k += 1;
+    }
+    out
+}
+
+/// Every offset where two pages differ, as `(offset, ours, theirs)`.
+fn all_diffs(ours: &[u8], theirs: &[u8]) -> Vec<(usize, u8, u8)> {
+    (0..ours.len().min(theirs.len()))
+        .filter(|&i| ours[i] != theirs[i])
+        .map(|i| (i, ours[i], theirs[i]))
+        .collect()
+}
+
+fn diff_text(d: &[(usize, u8, u8)]) -> String {
+    d.iter()
+        .map(|(i, a, b)| format!("{i}:{a:02x}/{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The rows of a data page as `(slot flags, bytes)`, for a compare that
+/// ignores the unused space of the page.
+fn page_rows(page: &[u8]) -> (u16, u32, Vec<(u16, Vec<u8>)>) {
+    let dp = super::super::pages::parse_data_page(page);
+    let rows = dp
+        .slots
+        .iter()
+        .map(|s| (s.flags, page[s.start..s.end].to_vec()))
+        .collect();
+    (dp.free, dp.owner, rows)
+}
+
+#[test]
+fn p_all_tdef_matches_access() {
+    use super::super::ibuild::build_tree;
+    use super::super::pages::{add_row, empty_data_page};
+    let spec = p_all();
+    let mut by_base: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    let mut compared = 0;
+    for (base, ext) in PROBE_BASES {
+        let Some(bytes) = probe_file(base, "a", ext) else {
+            continue;
+        };
+        let mut reader = reader_of(bytes.clone());
+        let catalog = read_catalog(&mut reader).unwrap();
+        let t = find_table(&catalog, "p_all").unwrap().table_page;
+        let o = oracle(bytes.clone(), "p_all", false);
+        let mut spec = spec.clone();
+        // The row's DateCreate: the tdef has no byte for it.
+        spec.created = 0.0;
+        let ours = encode_for(&spec, &o, &[]);
+        let mask = masked(&o.page);
+        let var_junk = var_column_junk(&o.page);
+        // FINDING (contradicts F7): Access gives the map rows of p_all in the
+        // order of its history: CREATE TABLE made owned (0), free (1), the
+        // primary key's map (2) and the Memo and OLE maps (3-6); every later
+        // CREATE INDEX appended its map after them (row 6 + i for real index
+        // i). `encode` puts all index maps first (row 2 + i) and the LVAL
+        // maps last. Assert what Access does, mask those bytes from the
+        // compare and print the contradiction.
+        let rows = map_row_offsets(&o.page);
+        let seg = Segments::split(&o.page).unwrap();
+        let n_lval = spec.columns.iter().filter(|c| c.ty.is_long_value()).count();
+        let mut access_rows = Vec::new();
+        for (at, what) in &rows {
+            let row = u32::from(o.page[*at]);
+            let want = if let Some(i) = what.strip_prefix("real ") {
+                let i: u32 = i.split(' ').next().unwrap().parse().unwrap();
+                if i == 0 {
+                    2
+                } else {
+                    2 + 2 * n_lval as u32 + i
+                }
+            } else {
+                let k: u32 = what.split(' ').nth(1).unwrap().parse().unwrap();
+                3 + 2 * k + u32::from(what.ends_with("free row"))
+            };
+            assert_eq!(
+                row, want,
+                "{base}: {what} is row {row}, Access's history layout says {want}"
+            );
+            access_rows.push(format!("{what}={row}"));
+        }
+        assert_eq!(seg.real.len(), 13);
+        let map_rows: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        let all = all_diffs(&ours, &o.page);
+        let outside: Vec<_> = all
+            .iter()
+            .filter(|d| {
+                !mask.contains(&d.0) && !var_junk.contains(&d.0) && !map_rows.contains(&d.0)
+            })
+            .copied()
+            .collect();
+        let in_rows: Vec<_> = all
+            .iter()
+            .filter(|d| map_rows.contains(&d.0))
+            .copied()
+            .collect();
+        let in_junk: Vec<_> = all
+            .iter()
+            .filter(|d| mask.contains(&d.0))
+            .copied()
+            .collect();
+        let in_var: Vec<_> = all
+            .iter()
+            .filter(|d| var_junk.contains(&d.0))
+            .copied()
+            .collect();
+        println!("\n=== {base}: p_all tdef (T={t}) vs tdef_new::encode ===");
+        println!(
+            "  columns carry the header sort {:02x?}; host (+55) page {} (T+1 = {}), roots {:?}",
+            o.sort,
+            o.host,
+            t + 1,
+            o.roots
+        );
+        println!(
+            "  differing offsets: {} inside the D3 junk mask [offset:ours/access] {}",
+            in_junk.len(),
+            diff_text(&in_junk)
+        );
+        println!(
+            "  differing offsets in the +21..22 word of variable columns: {}",
+            diff_text(&in_var)
+        );
+        println!(
+            "  map-row bytes (F7 contradiction, Access: {access_rows:?}); differing [offset:ours/access] {}",
+            diff_text(&in_rows)
+        );
+        println!(
+            "  differing offsets OUTSIDE every mask: {}",
+            diff_text(&outside)
+        );
+        // Our junk is zero.
+        assert!(
+            outside.is_empty(),
+            "{base}: tdef_new::encode differs from Access outside the junk mask: {}",
+            diff_text(&outside)
+        );
+
+        // F8: the host page (rows of 69 B, every map empty except the roots)
+        // and each root page, against what create_table writes.
+        let size = PS;
+        let mut host = empty_data_page(size, 0);
+        let r = spec.indexes.len();
+        for _ in 0..2 + r + 4 {
+            add_row(&mut host, &[0u8; 69], 0).unwrap();
+        }
+        let host_page = o.host;
+        let access_host = reader_of(bytes.clone()).read_page_copy(host_page).unwrap();
+        // Roots go into their map rows (start 0 when everything is below 512).
+        let (their_free, their_owner, their_rows) = page_rows(&access_host);
+        let mut want = host.clone();
+        let dp = super::super::pages::parse_data_page(&want);
+        for (i, root) in o.roots.iter().enumerate() {
+            let row = u32_at(&seg.real[i], 34) as usize & 0xFF;
+            let s = dp.slots[row];
+            assert!(super::super::umap::inline_set(
+                &mut want[s.start..s.end],
+                *root,
+                true
+            ));
+        }
+        let (our_free, our_owner, our_rows) = page_rows(&want);
+        println!(
+            "  host page {host_page}: Access has {} rows (owner {their_owner}, free {their_free}), ours {} (owner {our_owner}, free {our_free})",
+            their_rows.len(),
+            our_rows.len()
+        );
+        let row_diffs: Vec<String> = (0..their_rows.len().max(our_rows.len()))
+            .filter(|&k| their_rows.get(k) != our_rows.get(k))
+            .map(|k| {
+                let (a, b) = (our_rows.get(k), their_rows.get(k));
+                match (a, b) {
+                    (Some(a), Some(b)) => format!(
+                        "row {k}: flags {}/{} len {}/{} bytes differ at {:?}",
+                        a.0,
+                        b.0,
+                        a.1.len(),
+                        b.1.len(),
+                        all_diffs(&a.1, &b.1)
+                    ),
+                    _ => format!("row {k}: ours {} Access {}", a.is_some(), b.is_some()),
+                }
+            })
+            .collect();
+        println!(
+            "  host rows equal: {}; row lengths {:?}; differing rows: {row_diffs:?}",
+            row_diffs.is_empty(),
+            their_rows
+                .iter()
+                .map(|r| r.1.len())
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        let raw_host = all_diffs(&want, &access_host);
+        println!(
+            "  host page raw byte differences (unused space and offset table included): {} {}",
+            raw_host.len(),
+            if raw_host.len() < 40 {
+                diff_text(&raw_host)
+            } else {
+                String::new()
+            }
+        );
+        assert_eq!(
+            (their_owner, their_free),
+            (our_owner, our_free),
+            "{base}: host"
+        );
+        assert!(row_diffs.is_empty(), "{base}: host rows: {row_diffs:?}");
+        // Roots.
+        let mut root_notes = Vec::new();
+        for (i, root) in o.roots.iter().enumerate() {
+            let theirs = reader_of(bytes.clone()).read_page_copy(*root).unwrap();
+            let images = build_tree(&[], t, &[*root]).unwrap();
+            let ours_root = &images[0].1;
+            let d = all_diffs(ours_root, &theirs);
+            root_notes.push(format!(
+                "root {root} ({}): {} differing bytes {}",
+                spec.indexes[i].name,
+                d.len(),
+                if d.len() < 12 {
+                    diff_text(&d)
+                } else {
+                    String::new()
+                }
+            ));
+            assert!(d.is_empty(), "{base}: root page {root}: {}", diff_text(&d));
+        }
+        println!("  roots: {root_notes:#?}");
+        by_base.insert(base, o.page.clone());
+        compared += 1;
+    }
+    println!("{compared} bases compared");
+
+    // jet4x vs jet4: the same tdef layout, outside junk and page numbers.
+    if let (Some(a), Some(b)) = (by_base.get("jet4"), by_base.get("jet4x")) {
+        let norm = |page: &[u8], mask: &[usize]| {
+            let mut p = page.to_vec();
+            for &i in mask {
+                p[i] = 0;
+            }
+            // Pointers: the owned/free map rows, every real index's map row
+            // and root, the LVAL map rows.
+            let seg = Segments::split(page).unwrap();
+            for at in [55, 59] {
+                p[at..at + 4].fill(0);
+            }
+            let mut at = COUNT_BLOCKS
+                + 12 * seg.count_blocks.len()
+                + 25 * seg.columns.len()
+                + seg.col_names.iter().map(Vec::len).sum::<usize>();
+            for _ in &seg.real {
+                p[at + 34..at + 42].fill(0);
+                at += 52;
+            }
+            at += 28 * seg.logical.len() + seg.idx_names.iter().map(Vec::len).sum::<usize>();
+            let mut k = 0;
+            while u16_at(page, at) != 0xFFFF {
+                p[at + 2..at + 10].fill(0);
+                at += 10;
+                k += 1;
+            }
+            let _ = k;
+            p
+        };
+        let mut mask_a = masked(a);
+        mask_a.extend(var_column_junk(a));
+        let mut mask_b = masked(b);
+        mask_b.extend(var_column_junk(b));
+        // The map rows are compared (they are the same in both files).
+        let (na, nb) = (norm(a, &mask_a), norm(b, &mask_b));
+        let d = all_diffs(&na, &nb);
+        println!(
+            "jet4 vs jet4x p_all tdef: {} differing bytes outside junk and page numbers {}",
+            d.len(),
+            diff_text(&d)
+        );
+        assert!(
+            d.is_empty(),
+            "jet4x tdef layout differs from jet4: {}",
+            diff_text(&d)
+        );
+    }
+}
+
+/// The indexes `probe-p4.ps1` step (b) adds, per table, in creation order:
+/// `(name, columns, flags, distinct keys among the 300 rows)`.
+type B1Index = (
+    &'static str,
+    &'static [(&'static str, Order)],
+    &'static str,
+    u32,
+);
+type B1Table = (&'static str, &'static [B1Index]);
+const B1_TABLES: [B1Table; 3] = [
+    (
+        "tb_plain",
+        &[
+            ("ix_new", &[("c", Asc)], "", 37),
+            ("ux", &[("c2", Asc), ("c3", Desc)], "u", 300),
+        ],
+    ),
+    (
+        "tb_memo",
+        &[
+            ("ix_new2", &[("n", Asc)], "", 50),
+            ("ux2", &[("d", Desc), ("n", Asc)], "u", 300),
+        ],
+    ),
+    ("tb_child", &[("ix_rel", &[("v", Asc)], "", 300)]),
+];
+
+#[test]
+fn rewrite_add_index_matches_access() {
+    let mut compared = 0;
+    for (base, ext) in PROBE_BASES {
+        let (Some(b0), Some(b1)) = (probe_file(base, "b0", ext), probe_file(base, "b1", ext))
+        else {
+            continue;
+        };
+        let mut r0 = reader_of(b0);
+        let mut r1 = reader_of(b1);
+        let sort = {
+            let p = r1.read_page_copy(0).unwrap();
+            [p[0x6E], p[0x6F], p[0x70], p[0x71]]
+        };
+        let key = text_key(sort, r1.text_encoding());
+        let cat0 = read_catalog(&mut r0).unwrap();
+        println!("\n=== {base}: rewrite_add_index on the -b0 tdefs vs Access's -b1 ===");
+        for (table, new_indexes) in B1_TABLES {
+            let t = find_table(&cat0, table).unwrap().table_page;
+            let (p0, p1) = (r0.read_page_copy(t).unwrap(), r1.read_page_copy(t).unwrap());
+            let (s0, s1) = (Segments::split(&p0).unwrap(), Segments::split(&p1).unwrap());
+            let n0 = s0.real.len();
+            assert_eq!(s1.real.len(), n0 + new_indexes.len(), "{base} {table}");
+            // The columns by name.
+            let names: Vec<String> = s0
+                .col_names
+                .iter()
+                .map(|n| stored_name(n).unwrap())
+                .collect();
+            let num_of = |name: &str| {
+                let k = names.iter().position(|n| n == name).unwrap();
+                u16_at(&s0.columns[k], 5)
+            };
+            // Apply Access's own map rows and roots, in creation order.
+            let mut page = p0.clone();
+            for (j, (name, cols, flags, distinct)) in new_indexes.iter().enumerate() {
+                let spec = idx(name, cols, flags);
+                let col_nums: Vec<u16> = cols.iter().map(|(c, _)| num_of(c)).collect();
+                let sec = &s1.real[n0 + j];
+                let (map, root) = (u32_at(sec, 34), u32_at(sec, 38));
+                page = rewrite_add_index(
+                    &page,
+                    &spec,
+                    &col_nums,
+                    (map >> 8, (map & 0xFF) as u8),
+                    root,
+                    &key,
+                )
+                .unwrap_or_else(|e| panic!("{base} {table} {name}: {e}"));
+                // Access's count block of the new index: [rows][distinct keys][0].
+                let block = &s1.count_blocks[n0 + j];
+                assert_eq!(
+                    (u32_at(block, 0), u32_at(block, 4), u32_at(block, 8)),
+                    (300, *distinct, 0),
+                    "{base} {table} {name}: count block {}",
+                    hex(block)
+                );
+            }
+            let mut mask = masked(&p1);
+            mask.extend(var_column_junk(&p1));
+            // Access fills the count blocks of the new indexes; ours are zero.
+            for j in n0..s1.real.len() {
+                mask.extend(COUNT_BLOCKS + 12 * j..COUNT_BLOCKS + 12 * (j + 1));
+            }
+            let all = all_diffs(&page, &p1);
+            let outside: Vec<_> = all
+                .iter()
+                .filter(|d| !mask.contains(&d.0))
+                .copied()
+                .collect();
+            println!(
+                "  {table} (T={t}): {} indexes + {}; {} differing bytes, {} inside the junk mask (header 28..39, real-section junk, var-column +21..22, count blocks of the new indexes), OUTSIDE: {}",
+                n0,
+                new_indexes.len(),
+                all.len(),
+                all.len() - outside.len(),
+                diff_text(&outside)
+            );
+            assert!(
+                outside.is_empty(),
+                "{base} {table}: rewrite_add_index differs from Access outside the junk mask: {}",
+                diff_text(&outside)
+            );
+            compared += 1;
+        }
+    }
+    println!("{compared} tdef rewrites compared");
+}
