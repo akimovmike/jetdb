@@ -638,7 +638,16 @@ fn edit_where_null_token_matches_null_not_empty() {
 fn edit_refuses_system_table() {
     each_fixture!("system", |src, dir| {
         let out = dir.join("out.mdb");
-        for table in ["MSysObjects", "MSysACEs", "MSysRelationships"] {
+        for (table, col) in [
+            ("MSysObjects", "Name"),
+            ("MSysACEs", "ACM"),
+            ("MSysRelationships", "ccolumn"),
+        ] {
+            // P3b: the keys of MSysObjects encode now; the table stays closed.
+            let set = format!("{col}=1");
+            let o = edit(&src, &out, &["insert", "-t", table, "--set", &set]);
+            let err = failed(&o, 1);
+            assert!(err.contains(table) && err.contains("system"), "{err}");
             let o = edit(&src, &out, &["delete", "-t", table, "--where", "Id=1"]);
             let err = failed(&o, 1);
             assert!(err.contains(table) && err.contains("system"), "{err}");
