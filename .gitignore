@@ -52,3 +52,6 @@ Dockerfile.ci-test
 # P3b Access-built sweep fixtures (38 MB): kept local by decision 2026-12-12;
 # rebuild with scripts/vm/make-p3b-fixtures.ps1. Tests skip without them.
 crates/jetdb/tests/write-fixtures/p3b-*
+# P4 DDL probe outputs (scripts/vm/probe-p4.ps1): local, like p3b-*
+crates/jetdb/tests/write-fixtures/p4-probe/
+crates/jetdb/tests/write-fixtures/p4-smoke/
