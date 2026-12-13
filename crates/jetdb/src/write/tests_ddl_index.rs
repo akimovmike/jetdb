@@ -715,6 +715,28 @@ fn ddl_sequences_save() {
         has(&m, "DDL post-check: ");
         has(&m, "k_auto");
         println!("{file}: four sequences saved, the tampered descriptor refused: {m}");
+
+        // 5. Negative: the length field, the free space and an old count
+        // block of the definition after the create_index: the post-check
+        // refuses each (the first two are masked in the header compare, the
+        // third is not the index's own block).
+        for what in ["length", "free space", "count block of an old index"] {
+            let mut s = fixture(file).unwrap();
+            s.create_index("k_auto", &ix("ix_f", &[("f", Desc)]))
+                .unwrap();
+            let t = Table::load(&mut s, "k_auto").unwrap();
+            let mut page = s.reader.read_page_copy(t.page).unwrap();
+            match what {
+                "length" => page[8] = page[8].wrapping_add(1),
+                "free space" => page[2] = page[2].wrapping_sub(1),
+                _ => page[COUNT_BLOCKS + 5] ^= 0x01,
+            }
+            write_page(&mut s, t.page, page);
+            let m = save_refusal(&mut s);
+            has(&m, "DDL post-check: ");
+            has(&m, "k_auto");
+            println!("{file}: tampered {what} refused: {m}");
+        }
     });
 }
 
@@ -780,6 +802,11 @@ fn verify_output_source_arm() {
             (real_at + 46, "the flags of an old index"),
             (40, "header byte 40"),
             (12, "header byte 12"),
+            (COUNT_BLOCKS + 4, "a count block of an old index"),
+            (
+                COUNT_BLOCKS + 1,
+                "a count block of an old index (distinct keys)",
+            ),
         ] {
             let mut b = base.clone();
             b[at] ^= 0x01;
@@ -787,19 +814,14 @@ fn verify_output_source_arm() {
             d.get_mut("k_auto").unwrap().base = DdlBase::Source(b);
             refuses(&d, what);
         }
-        for (at, what) in [
-            (16usize, "the row count"),
-            (20, "the AutoNumber counter"),
-            (COUNT_BLOCKS + 4, "a count block"),
-            (COUNT_BLOCKS + 1, "a count block (distinct keys)"),
-        ] {
+        for (at, what) in [(16usize, "the row count"), (20, "the AutoNumber counter")] {
             let mut b = base.clone();
             b[at] ^= 0x01;
             let mut d = good.clone();
             d.get_mut("k_auto").unwrap().base = DdlBase::Source(b);
             verify_output(&bytes, &d).unwrap_or_else(|e| panic!("{file}: {what} refused: {e}"));
         }
-        println!("{file}: Source arm refuses 6 changes of `added`, 6 of the base, passes 4 masked");
+        println!("{file}: Source arm refuses 6 changes of `added`, 8 of the base, passes 2 masked");
     });
 }
 
@@ -1541,4 +1563,98 @@ fn emit_p4_smoke_index() {
         written += 1;
     }
     println!("{written} files written");
+}
+
+/// A calculated column cannot be indexed: the index could not be rebuilt at
+/// the save, so `plan_index` refuses it by name before anything changes
+/// (`key_column` refuses it too, as a second line). The only corpus table with calculated columns
+/// (calcFieldTestV2010 Table1) is refused earlier, for the findings the file
+/// already has, so the column check is reached by setting the calculated
+/// flag (extended flags 0xC0 of the descriptor) on an unindexed column of the
+/// P3 fixtures' `k_auto`.
+#[test]
+fn create_index_refuses_calculated_column() {
+    each_p3(|file, mut s| {
+        let t = Table::load(&mut s, "k_auto").unwrap();
+        let mut page = s.reader.read_page_copy(t.page).unwrap();
+        let desc0 = COUNT_BLOCKS + 12 * t.raw.real_idxs.len();
+        let at = t.def.columns.iter().position(|c| c.name == "f").unwrap();
+        assert!(
+            t.def.indexes.iter().all(|d| d
+                .columns
+                .iter()
+                .all(|c| c.col_num != t.def.columns[at].col_num)),
+            "f is indexed"
+        );
+        // The control: the same index on the column as it is.
+        let mut control = fixture(file).unwrap();
+        control
+            .create_index("k_auto", &ix("ix_f", &[("f", Asc)]))
+            .unwrap();
+        page[desc0 + 25 * at + 16] |= 0xC0;
+        write_page(&mut s, t.page, page);
+        assert!(s.table_def("k_auto").unwrap().columns[at].is_calculated);
+        let m = index_refusal(&mut s, "k_auto", &ix("ix_f", &[("f", Asc)]));
+        has(&m, "create index ix_f");
+        has(&m, "\"f\"");
+        has(&m, "is a calculated column");
+        println!("{file}: {m}");
+    });
+    if let Some(mut s) = corpus("V2010/calcFieldTestV2010.accdb") {
+        let calc = s
+            .table_def("Table1")
+            .unwrap()
+            .columns
+            .iter()
+            .find(|c| c.is_calculated)
+            .unwrap()
+            .name
+            .clone();
+        let m = index_refusal(&mut s, "Table1", &ix("ix_calc", &[(calc.as_str(), Asc)]));
+        println!("calcFieldTestV2010: {m}");
+    }
+}
+
+/// A logical index number of 0xFFFFFFFF in the file has no number after it:
+/// the rewrite refuses instead of overflowing.
+#[test]
+fn rewrite_add_index_refuses_a_number_overflow() {
+    each_p3(|file, mut s| {
+        let t = Table::load(&mut s, "k_auto").unwrap();
+        let page = s.reader.read_page_copy(t.page).unwrap();
+        let col_num = t
+            .def
+            .columns
+            .iter()
+            .find(|c| c.name == "f")
+            .unwrap()
+            .col_num;
+        let key = |n: &str| Some(n.to_ascii_lowercase().into_bytes());
+        let spec = ix("ix_f", &[("f", Asc)]);
+        let rewrite = |page: &[u8]| {
+            crate::write::tdef_new::rewrite_add_index(page, &spec, &[col_num], (21, 3), 40, &key)
+        };
+        // The control: the page as it is.
+        rewrite(&page).unwrap();
+        for top in [u32::MAX, u32::MAX - 1] {
+            let mut seg = Segments::split(&page).unwrap();
+            seg.logical[0][4..8].copy_from_slice(&top.to_le_bytes());
+            let r = rewrite(&seg.join());
+            if top == u32::MAX {
+                match r {
+                    Err(WriteError::Unsupported(m)) => {
+                        has(&m, "create index ix_f");
+                        has(&m, "0xffffffff");
+                        println!("{file}: {m}");
+                    }
+                    other => panic!("{file}: {other:?}"),
+                }
+            } else {
+                // One below the top still has a next number.
+                let out = rewrite(&seg.join()).unwrap();
+                let s = Segments::split(&out).unwrap();
+                assert!(s.logical.iter().any(|e| u32_at(e, 4) == u32::MAX));
+            }
+        }
+    });
 }

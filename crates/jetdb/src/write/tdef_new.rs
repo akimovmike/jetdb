@@ -112,9 +112,9 @@ const HEADER_24: u8 = 0x01;
 /// `[40]` of the header: a user table.
 const USER_TABLE: u8 = 0x4E;
 /// Where the length of the tdef sits.
-const LEN_AT: usize = 8;
+pub(super) const LEN_AT: usize = 8;
 /// Where the free space of the page sits.
-const FREE_AT: usize = 2;
+pub(super) const FREE_AT: usize = 2;
 /// The page header bytes in front of the tdef body are part of the page, so
 /// a tdef fits while `len + 8 <= PAGE_SIZE` (Y6).
 const MAX_LEN: usize = PAGE_SIZE - 8;
@@ -725,7 +725,7 @@ impl Segments {
 
     /// Bytes of the body up to the end of the tail (what the length field
     /// counts on a tdef Access wrote).
-    fn body_len(&self) -> usize {
+    pub(super) fn body_len(&self) -> usize {
         self.join().len() - self.rest.len()
     }
 }
@@ -808,12 +808,14 @@ pub(super) fn rewrite_add_index(
 
     // The new parts.
     let real_num = seg.real.len() as u32;
-    let num = seg
-        .logical
-        .iter()
-        .map(|e| u32_at(e, 4))
-        .max()
-        .map_or(0, |m| m + 1);
+    let num = match seg.logical.iter().map(|e| u32_at(e, 4)).max() {
+        None => 0,
+        Some(m) => m.checked_add(1).ok_or_else(|| {
+            ctx(format!(
+                "a logical index number is {m:#x}, so there is no number after it"
+            ))
+        })?,
+    };
     let mut section = Vec::with_capacity(REAL_IDX_LEN);
     put_u32(&mut section, MAGIC_REAL);
     for slot in 0..IDX_SLOTS {

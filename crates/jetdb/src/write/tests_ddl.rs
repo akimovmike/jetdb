@@ -2393,6 +2393,222 @@ mod probe {
         }
     }
 
+    /// What Access wrote for one `CREATE INDEX` on a big file (the VM probe
+    /// `scripts/vm/probe-p4-bigindex.ps1`).
+    struct BigIndex {
+        root: u32,
+        tree: BTreeSet<u32>,
+        marked: BTreeSet<u32>,
+        /// Page and row of the new index's map row, the page of the owned
+        /// map, and the rows that page held before.
+        host: u32,
+        row: u32,
+        owned_host: u32,
+        rows_before: usize,
+        start: u32,
+    }
+
+    fn open_big(name: &str, step: &str, ext: &str) -> Option<Img> {
+        let path = probe_dir()
+            .join("bigidx")
+            .join(format!("{name}-{step}.{ext}"));
+        let bytes = std::fs::read(&path).ok()?;
+        let mut reader = PageReader::open_reader(Cursor::new(bytes.clone())).ok()?;
+        let page0 = reader.read_page_copy(0).ok()?;
+        let objs = read_objects(&mut reader).ok()?;
+        Some(Img {
+            label: format!("{name}-{step}"),
+            bytes,
+            reader,
+            objs,
+            header_sort: [page0[0x6E], page0[0x6F], page0[0x70], page0[0x71]],
+        })
+    }
+
+    /// The real index of `table` in `after` that `before` does not have.
+    fn new_index(before: &mut Img, after: &mut Img, table: &str) -> Result<BigIndex, String> {
+        let tb = before.table_page(table).ok_or("no table before")?;
+        let ta = after.table_page(table).ok_or("no table after")?;
+        let rb =
+            tdef_raw::parse(&mut Pages::new(&mut before.reader), tb).map_err(|e| e.to_string())?;
+        let ra =
+            tdef_raw::parse(&mut Pages::new(&mut after.reader), ta).map_err(|e| e.to_string())?;
+        let old: Vec<_> = rb
+            .real_idxs
+            .iter()
+            .map(|r| (r.cols.clone(), r.usage_map, r.root))
+            .collect();
+        let fresh: Vec<_> = ra
+            .real_idxs
+            .iter()
+            .filter(|r| !old.contains(&(r.cols.clone(), r.usage_map, r.root)))
+            .collect();
+        let [new] = fresh[..] else {
+            return Err(format!("{} real indexes are new", fresh.len()));
+        };
+        let marked = super::super::umap::decode(&mut Pages::new(&mut after.reader), new.usage_map)
+            .map_err(|e| e.to_string())?
+            .pages;
+        let start = {
+            let mut pages = Pages::new(&mut after.reader);
+            let row = pages.row(new.usage_map).map_err(|e| e.to_string())?;
+            let b = row.bytes();
+            if (b[0], b.len()) != (0, 69) {
+                return Err(format!("the map row is kind {} of {} bytes", b[0], b.len()));
+            }
+            u32le(b, 1)
+        };
+        let tree = super::super::btree::walk(
+            &mut Pages::new(&mut after.reader),
+            &mut BTreeSet::new(),
+            new.root,
+        )
+        .pages;
+        let host = new.usage_map >> 8;
+        let rows_before = if host < before.pages() {
+            super::super::pages::parse_data_page(before.page(host))
+                .slots
+                .len()
+        } else {
+            0
+        };
+        Ok(BigIndex {
+            root: new.root,
+            tree,
+            marked,
+            host,
+            row: new.usage_map & 0xFF,
+            owned_host: ra.owned_map >> 8,
+            rows_before,
+            start,
+        })
+    }
+
+    /// The five VM `CREATE INDEX` runs on files of 512 pages or more
+    /// (`bigidx/`, local, gitignored): where Access puts the pages and the
+    /// map row of the new index, against the rule `ddl::map_start` implements
+    /// (G7: `start` = lowest page of the map `& !7` from page 512 on) and
+    /// against what `create_index` writes on the same file.
+    ///
+    /// Measured: the rule holds on all five. Access puts the map row at the
+    /// end of the page of the owned map (row = rows before), marks exactly
+    /// the pages of the tree, and takes the tree's pages from free pages
+    /// below the end of the file first (all five runs: three reuse every
+    /// page, two reuse some and append the rest), where `create_index` only
+    /// appends; the rule holds for the lowest page either way.
+    #[test]
+    fn p4_bigindex_census() {
+        use super::super::tdef_new::{IndexSpec, Order};
+        use super::super::WriteSession;
+        // (name, extension, table, index, column)
+        let runs = [
+            ("jet4-text", "mdb", "t_text", "ix_vm_n", "n"),
+            ("jet4-sweep", "mdb", "t_sweep", "ix_vm_fam", "fam"),
+            ("ace14-text", "accdb", "t_text", "ix_vm_n", "n"),
+            ("ace14-sweep", "accdb", "t_sweep", "ix_vm_fam", "fam"),
+            (
+                "sports",
+                "accdb",
+                "Points-House-Cumulative",
+                "ix_vm_pts",
+                "Points",
+            ),
+        ];
+        let mut done = 0;
+        let mut ours_done = 0;
+        for (name, ext, table, index, column) in runs {
+            let (Some(mut before), Some(mut after)) =
+                (open_big(name, "0", ext), open_big(name, "1", ext))
+            else {
+                eprintln!("SKIP: bigidx/{name}-0/1.{ext} not found");
+                continue;
+            };
+            let n_before = before.pages();
+            assert!(n_before >= 512, "{name}: not a big file");
+            let a =
+                new_index(&mut before, &mut after, table).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let lowest = *a.marked.first().expect("the map marks pages");
+            let highest = *a.marked.last().unwrap();
+            let appended = a.tree.iter().filter(|&&p| p >= n_before).count();
+            println!(
+                "CENSUS {name}: {n_before} -> {} pages; {index}: root {}, tree of {} pages ({appended} appended, {} reused), lowest {lowest}, highest {highest}",
+                after.pages(),
+                a.root,
+                a.tree.len(),
+                a.tree.len() - appended,
+            );
+            println!(
+                "CENSUS {name}:   map row on page {} row {} (owned map on page {}, {} rows there before), start {} vs lowest & !7 = {}: {}; window {} pages of 512; the map marks the tree: {}",
+                a.host,
+                a.row,
+                a.owned_host,
+                a.rows_before,
+                a.start,
+                lowest & !7,
+                if a.start == lowest & !7 { "RULE HOLDS" } else { "RULE DIFFERS" },
+                highest - a.start + 1,
+                a.tree == a.marked,
+            );
+            assert_eq!(a.start, lowest & !7, "{name}: the map-start rule");
+            assert!(u64::from(highest - a.start) < 512, "{name}: the window");
+            assert_eq!(a.tree, a.marked, "{name}: the map marks the tree");
+            assert_eq!(a.host, a.owned_host, "{name}: the map row's page");
+            assert_eq!(a.row as usize, a.rows_before, "{name}: the map row is last");
+            done += 1;
+
+            // What create_index writes on the same file.
+            let mut s = WriteSession::from_bytes(before.bytes.clone()).expect("open before");
+            let spec = IndexSpec {
+                name: index.to_string(),
+                cols: vec![(column.to_string(), Order::Asc)],
+                primary: false,
+                unique: false,
+                ignore_nulls: false,
+                required: false,
+            };
+            if let Err(e) = s.create_index(table, &spec) {
+                println!("CENSUS {name}:   create_index refuses this file: {e}");
+                continue;
+            }
+            let page = find_table(&s.catalog().unwrap(), table).unwrap().table_page;
+            let raw = tdef_raw::parse(&mut Pages::new(&mut s.reader), page).unwrap();
+            let ours = raw.real_idxs.last().unwrap();
+            let start = u32le(
+                Pages::new(&mut s.reader)
+                    .row(ours.usage_map)
+                    .unwrap()
+                    .bytes(),
+                1,
+            );
+            let marked = super::super::umap::decode(&mut Pages::new(&mut s.reader), ours.usage_map)
+                .unwrap()
+                .pages;
+            let lowest = *marked.first().unwrap();
+            println!(
+                "CENSUS {name}:   create_index: map row on page {} row {} ({}), start {start} vs lowest {lowest} & !7 = {}, {} pages appended from {} (file {n_before} -> {})",
+                ours.usage_map >> 8,
+                ours.usage_map & 0xFF,
+                if (ours.usage_map >> 8, ours.usage_map & 0xFF) == (a.host, a.row) {
+                    "as Access"
+                } else {
+                    "NOT AS ACCESS"
+                },
+                lowest & !7,
+                marked.len(),
+                ours.root,
+                s.reader.page_count(),
+            );
+            assert_eq!(
+                (ours.usage_map >> 8, ours.usage_map & 0xFF),
+                (a.host, a.row),
+                "{name}"
+            );
+            assert_eq!(start, lowest & !7, "{name}: create_index follows the rule");
+            ours_done += 1;
+        }
+        println!("CENSUS: {done} pairs, the rule holds on all; create_index agrees on map row and rule on {ours_done}");
+    }
+
     #[test]
     fn p4_probe_census() {
         if !probe_dir().join("jet4-0.mdb").exists() {

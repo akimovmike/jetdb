@@ -977,3 +977,56 @@ fn emit_p4_smoke() {
 
 #[path = "tests_ddl_index.rs"]
 mod index_tests;
+
+// ---------------------------------------------------------------------------
+// A new table may share its name with an object of another container
+// ---------------------------------------------------------------------------
+
+/// Names are unique per container: an object that is not under the Tables
+/// container (a relationship, the `AccessLayout` storage rows; a form or
+/// macro would do the same) does not clash with a new table. The post-check
+/// finds the table's catalog row by Type 1 and the Tables container, not by
+/// name alone, so the save succeeds.
+#[test]
+fn create_table_named_like_an_object_of_another_container() {
+    let mut tried = 0;
+    for file in ["p3-jet4.mdb", "p3-ace12.accdb", "p3-ace14.accdb"] {
+        let Some(mut s) = fixture(file) else { continue };
+        let pre = preflight(&mut s, &rows_spec("Probe")).unwrap();
+        let objs = read_objects(&mut s).unwrap();
+        let names: Vec<String> = objs
+            .iter()
+            .filter(|o| {
+                o.ty != TYPE_TABLE
+                    && o.parent != i64::from(pre.tables_container_id)
+                    && !o.name.starts_with("MSys")
+                    && check_table_name("t", &o.name).is_ok()
+                    && text_key(pre.collation, pre.enc, &o.name).is_ok()
+            })
+            .map(|o| o.name.clone())
+            .collect();
+        assert!(!names.is_empty(), "{file}: no object of another container");
+        for name in names {
+            let mut s = fixture(file).unwrap();
+            let source = s.source_report.findings.clone();
+            s.create_table(&rows_spec(&name))
+                .unwrap_or_else(|e| panic!("{file}: create_table({name}): {e}"));
+            for i in 0..3 {
+                s.insert(
+                    &name,
+                    &[("code", text(&format!("c{i}"))), ("n", Value::Long(i))],
+                )
+                .unwrap();
+            }
+            let want = values(s.rows(&name).unwrap());
+            let bytes = output(&mut s);
+            assert_eq!(report_of(&bytes).findings, source, "{file} {name}");
+            verify_output(&bytes, &s.ddl).unwrap();
+            let mut again = WriteSession::from_bytes(bytes).unwrap();
+            assert_eq!(values(again.rows(&name).unwrap()), want, "{file} {name}");
+            println!("{file}: a table named like the non-table object {name:?} saved");
+            tried += 1;
+        }
+    }
+    assert!(tried > 0 || fixture("p3-jet4.mdb").is_none());
+}

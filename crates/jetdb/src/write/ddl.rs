@@ -18,7 +18,7 @@ use super::pages::{add_row, empty_data_page, Pages};
 use super::rows;
 use super::session::WriteSession;
 use super::tdef_new::{self, IndexSpec, NewType, Order, Segments, TableSpec, TdefPages};
-use super::tdef_raw::{self, u32_at, RawRealIdx, COUNT_BLOCKS, COUNT_BLOCK_LEN, REAL_IDXS};
+use super::tdef_raw::{self, u16_at, u32_at, RawRealIdx, COUNT_BLOCKS, COUNT_BLOCK_LEN, REAL_IDXS};
 use super::umap;
 use super::WriteError;
 use crate::data::{self, Value};
@@ -61,8 +61,12 @@ pub(super) const CONTAINERS: i64 = 0x0F00_0000;
 /// variant, version.
 const HEADER_SORT: std::ops::Range<usize> = 0x6E..0x72;
 /// G7: below this page every inline map starts at 0; from it on a map
-/// starts at its own first page rounded down to 8 ([`map_start`]). A table
-/// whose new pages lie on both sides of it is not measured and refuses.
+/// starts at its lowest page rounded down to 8 ([`map_start`]). Measured for
+/// create table (probe section 8) and for create index from page 512 on
+/// (the VM `CREATE INDEX` runs on five big files, `p4_bigindex_census`:
+/// `start` = lowest marked page `& !7` on all five, the tree inside the
+/// window, the map row at the end of the page of the owned map). New pages
+/// that lie on both sides of it are not measured and refuse.
 const MAP_START_LIMIT: u64 = 512;
 /// Pages an inline map row (69 bytes, a 64-byte bitmap) can mark.
 const MAP_WINDOW: u64 = 512;
@@ -731,8 +735,9 @@ fn step() -> Result<(), WriteError> {
 /// Bytes of a map row: `[00][start u32][64-byte bitmap]` (F8).
 const MAP_ROW_LEN: usize = 69;
 
-/// G7, measured (probe section 8): the `start` of an inline map row whose
-/// first page is `first`: 0 below page 512, `first & !7` from there on.
+/// G7, measured (probe section 8 for create table, `p4_bigindex_census` for
+/// create index): the `start` of an inline map row whose first page is
+/// `first`: 0 below page 512, `first & !7` from there on.
 /// An empty map starts at 0 (the caller passes `None`).
 pub(super) fn map_start(first: Option<u32>) -> u32 {
     match first {
@@ -1010,6 +1015,15 @@ fn plan_index(
         };
         if cols.iter().any(|p| p.col_num == c.col_num) {
             return fail(what, format!("column {name:?} is listed twice"));
+        }
+        if c.is_calculated {
+            return fail(
+                what,
+                format!(
+                    "column {name:?} is a calculated column, which an index key cannot be \
+                     rebuilt from at the save"
+                ),
+            );
         }
         let order_byte = u8::from(*order == Order::Asc);
         let k = keys::raw_column(&t.raw, c.col_num)
@@ -1532,6 +1546,29 @@ fn verify_source_table(
             new.count_blocks.len()
         ));
     }
+    // The length and the free space of the definition are those of the bytes
+    // it has (Access writes `len` = the body up to the end of the long-value
+    // maps, `free` = what is left of the page after it and the 8 bytes of the
+    // page header), and the count blocks of the old indexes are untouched
+    // (create_index writes only its own).
+    let len = u32_at(&now, tdef_new::LEN_AT) as usize;
+    let free = usize::from(u16_at(&now, tdef_new::FREE_AT));
+    if len != new.body_len() || free != now.len().saturating_sub(len + 8) {
+        return post(format!(
+            "table {name}: its length field is {len} and its free space {free}, expected {} \
+             and {}",
+            new.body_len(),
+            now.len().saturating_sub(new.body_len() + 8)
+        ));
+    }
+    if new.count_blocks[..n_old] != old.count_blocks[..] {
+        let k = (0..n_old)
+            .find(|&k| new.count_blocks[k] != old.count_blocks[k])
+            .unwrap_or(0);
+        return post(format!(
+            "table {name}: the count block of the old index {k} changed"
+        ));
+    }
     if new.real[..n_old] != old.real[..] {
         let k = (0..n_old)
             .find(|&k| new.real[k] != old.real[k])
@@ -1703,16 +1740,22 @@ fn verify_spec_table(
     let name = &spec.name;
     let col = |n: &str| column_in(out.objects_def, "MSysObjects", n);
 
-    // The one live MSysObjects row of the name, every F9 field.
-    let at_name = col("Name")?;
+    // The one live table row of the name under the Tables container (as the
+    // preflight scopes the name check), every F9 field. Names are unique per
+    // container, so a form or macro of the same name elsewhere is no clash.
+    let (at_name, at_type, at_parent) = (col("Name")?, col("Type")?, col("ParentId")?);
     let rows: Vec<&Vec<Value>> = out
         .object_rows
         .iter()
-        .filter(|r| r[at_name] == Value::Text(name.clone()))
+        .filter(|r| {
+            r[at_name] == Value::Text(name.clone())
+                && int(&r[at_type]) == Some(TYPE_TABLE)
+                && int(&r[at_parent]) == Some(out.container)
+        })
         .collect();
     let [row] = rows[..] else {
         return post(format!(
-            "table {name}: {} MSysObjects rows have that name, expected one",
+            "table {name}: {} table rows of the Tables container have that name, expected one",
             rows.len()
         ));
     };

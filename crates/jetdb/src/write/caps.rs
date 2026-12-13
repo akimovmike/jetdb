@@ -31,7 +31,9 @@ pub(crate) fn cohort(v: JetVersion) -> Result<Cohort, WriteError> {
 /// The DDL rows (create_table, create_index): the cohort, the header sort
 /// order bytes (LCID, variant, version) and whether the new pages are from
 /// page 512 on (`big`: create_table `T..=T+1+R`, create_index the tree
-/// pages). Allowed exactly:
+/// pages). The map start from page 512 on is measured for both (create
+/// table: probe section 8; create index: `p4_bigindex_census`). Allowed
+/// exactly:
 ///
 /// - Jet4, `09 04 00 00` (1033/0/0), small and big;
 /// - ACE12, `09 04 00 00`, small only;
