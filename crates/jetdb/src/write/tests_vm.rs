@@ -2994,3 +2994,881 @@ fn check_p3b_vm_returns() {
         files.len()
     );
 }
+
+// -- P4 ----------------------------------------------------------------------
+//
+// `emit_p4_vm_outputs` writes `target/vm-p4/` for `scripts/vm/verify-p4.ps1`
+// (D7): per base file one copy written through `WriteSession` (tables made by
+// `create_table`, rows by `insert`, indexes by `create_table` and
+// `create_index`), `<out>.expect.tsv` and `sha256.txt`.
+//
+//   cargo test -p jetdb --features write --lib --release -- --ignored emit_p4_vm_outputs --nocapture
+//
+// Bases (a missing file is skipped): p3-jet4.mdb, p3-ace12.accdb, p3-ace14.accdb
+// (output `*-p3.*`, they hold `k_auto`), p4-probe/jet4x-0.mdb (`jet4x-fresh.mdb`:
+// Jet4 2002-03, no user table), calcFieldTestV2010.accdb (`ace14-calc.accdb`:
+// header sort 1033/0/0 General legacy), p3b-jet4.mdb / p3b-ace14.accdb /
+// Sports.accdb (`*-big.*`, `ace14-sports.accdb`: 512 pages or more, so the
+// new tdef sits above page 512, G7).
+//
+// Every output gets `n_all` (every NewType; PrimaryKey on the AutoNumber `id`,
+// `ux_t50` unique Text, `ix_desc` (c_double DESC), `ix_comp` (c_long, c_t50
+// DESC), `ix_ign` IgnoreNulls (c_int), `ix_req` Required (c_byte); 300 rows),
+// `n_empty` (id AutoNumber PK, label Text(30); no rows) and `n_lval` (id Long
+// PK, memo Memo, blob Ole; 50 rows of 4 KB to 40 KB). A base with `k_auto` gets
+// `create_index` on it: unique `ux_smoke (id DESC, n)` and plain `ix_smoke
+// (f DESC, d)`; every other base gets on `n_all`, after the inserts, unique
+// `ux_t255 (c_t255)` and plain `ix_late (c_date DESC, c_long)`.
+//
+// `<out>.expect.tsv`: UTF-8, one line per fact, tab-separated, the first
+// field the kind, text fields `escape`d (backslash, tab, LF, CR). Booleans
+// of an index line are 1 / 0.
+//   meta   <key> <value>
+//       base (source file name), file (output name), created (the Access
+//       date of the new tables' DateCreate), owner_ref (a pre-existing user
+//       table whose `Containers("Tables").Documents(t).Owner` the new tables
+//       must share, `-` when the base has none)
+//   pre_table <name> <user|system|linked>     every table the base has
+//       (catalog type Table 1, linked 4 / 6), the baseline census
+//   pre_query <name>                          every query (catalog type 5)
+//   table  <name> <new|old> <rows>            a table the checks name, the
+//       row count after our edits (`old`: k_auto, which only gets indexes)
+//   column <table> <pos> <name> <type> <DAO Type> <DAO Size> <DAO Attributes>
+//       a new table's fields in order. `type` is the name of the value
+//       rendering: Bool Byte Int Long Single Double Currency Date Guid Text
+//       MemoH OleH. Attributes: 1 fixed + 16 auto-increment for AutoLong, 1
+//       for the other fixed types, 2 for Text / Memo / Ole (the script masks
+//       with 19: dbUpdatableField and the like say nothing about the file).
+//   index  <table> <name> <primary> <unique> <ignorenulls> <required> <cols>
+//       `cols`: `name` or `name DESC`, joined by `,`
+//   value  <table> <keycol> <key> <col> <type> <expected>
+//       the cell of the row whose `keycol` is `key`. NULL is `\N`; Single and
+//       Double `~<number>` (relative tolerance 1e-6); Currency without
+//       trailing zeros; Date `yyyy-MM-dd[ HH:mm:ss]`; Guid `{..}` upper case.
+//       MemoH / OleH (Memo and Ole): `L<n>:<sha256 hex>`, n the UTF-16 units
+//       of the Memo text (SHA-256 of its UTF-8 bytes) or the bytes of the Ole
+//       value (SHA-256 of them).
+//   seek   <table> <keycol> <key> <index> <keytype> <Type:value|Type:value..>
+//       Seek on the index finds the row whose `keycol` is `key` (the index
+//       is unique; the row has no NULL key part).
+//   seekk  <table> <keycol> <key> <index> <keytype> <Type:value|...>
+//       the same for a plain index: Seek finds a row whose key columns equal
+//       the parts (not necessarily row `key`).
+//   order  <table> <idcol> - <index> - <cols>
+//       the `.Index` scan of the index lists the rows in the order Access's
+//       own ORDER BY of `cols` lists them (as `textorder` of P3b).
+// Every output also asserts: it reopens, our fsck has no finding the input
+// lacked and every real index of the new tables (and of `k_auto`) is checked.
+
+use super::super::ddl::check_collation;
+use super::super::{ColumnSpec, IndexSpec, NewType, Order, TableSpec};
+use crate::format::ObjectType;
+
+/// The DateCreate of every new table: 2025-12-14 12:00.
+const P4_CREATED: f64 = 46005.5;
+const P4_ALL_ROWS: usize = 300;
+const P4_LVAL_ROWS: usize = 50;
+
+fn p4_col(name: &str, ty: NewType) -> ColumnSpec {
+    ColumnSpec {
+        name: name.to_string(),
+        ty,
+    }
+}
+
+/// `(name, columns, primary, unique, ignore_nulls, required)`.
+fn p4_idx(name: &str, cols: &[(&str, Order)], flags: (bool, bool, bool, bool)) -> IndexSpec {
+    IndexSpec {
+        name: name.to_string(),
+        cols: cols.iter().map(|(c, o)| (c.to_string(), *o)).collect(),
+        primary: flags.0,
+        unique: flags.1,
+        ignore_nulls: flags.2,
+        required: flags.3,
+    }
+}
+
+const P4_PLAIN: (bool, bool, bool, bool) = (false, false, false, false);
+const P4_PRIMARY: (bool, bool, bool, bool) = (true, false, false, false);
+const P4_UNIQUE: (bool, bool, bool, bool) = (false, true, false, false);
+
+fn p4_all_spec() -> TableSpec {
+    use NewType::*;
+    TableSpec {
+        name: "n_all".into(),
+        columns: vec![
+            p4_col("id", AutoLong),
+            p4_col("c_bool", Bool),
+            p4_col("c_byte", Byte),
+            p4_col("c_int", Int),
+            p4_col("c_long", Long),
+            p4_col("c_single", Single),
+            p4_col("c_double", Double),
+            p4_col("c_cur", Currency),
+            p4_col("c_date", DateTime),
+            p4_col("c_guid", Guid),
+            p4_col("c_t50", Text(50)),
+            p4_col("c_t255", Text(255)),
+            p4_col("c_memo", Memo),
+            p4_col("c_ole", Ole),
+        ],
+        indexes: vec![
+            p4_idx("PrimaryKey", &[("id", Order::Asc)], P4_PRIMARY),
+            p4_idx("ux_t50", &[("c_t50", Order::Asc)], P4_UNIQUE),
+            p4_idx("ix_desc", &[("c_double", Order::Desc)], P4_PLAIN),
+            p4_idx(
+                "ix_comp",
+                &[("c_long", Order::Asc), ("c_t50", Order::Desc)],
+                P4_PLAIN,
+            ),
+            p4_idx(
+                "ix_ign",
+                &[("c_int", Order::Asc)],
+                (false, false, true, false),
+            ),
+            p4_idx(
+                "ix_req",
+                &[("c_byte", Order::Asc)],
+                (false, false, false, true),
+            ),
+        ],
+        created: P4_CREATED,
+    }
+}
+
+fn p4_empty_spec() -> TableSpec {
+    TableSpec {
+        name: "n_empty".into(),
+        columns: vec![
+            p4_col("id", NewType::AutoLong),
+            p4_col("label", NewType::Text(30)),
+        ],
+        indexes: vec![p4_idx("PrimaryKey", &[("id", Order::Asc)], P4_PRIMARY)],
+        created: P4_CREATED,
+    }
+}
+
+fn p4_lval_spec() -> TableSpec {
+    TableSpec {
+        name: "n_lval".into(),
+        columns: vec![
+            p4_col("id", NewType::Long),
+            p4_col("memo", NewType::Memo),
+            p4_col("blob", NewType::Ole),
+        ],
+        indexes: vec![p4_idx("PrimaryKey", &[("id", Order::Asc)], P4_PRIMARY)],
+        created: P4_CREATED,
+    }
+}
+
+/// `(value rendering, DAO Type, DAO Size, DAO Attributes)` of a new column.
+fn p4_dao(ty: NewType) -> (&'static str, u32, u32, u32) {
+    match ty {
+        NewType::Bool => ("Bool", 1, 1, 1),
+        NewType::Byte => ("Byte", 2, 1, 1),
+        NewType::Int => ("Int", 3, 2, 1),
+        NewType::Long => ("Long", 4, 4, 1),
+        NewType::AutoLong => ("Long", 4, 4, 17),
+        NewType::Currency => ("Currency", 5, 8, 1),
+        NewType::Single => ("Single", 6, 4, 1),
+        NewType::Double => ("Double", 7, 8, 1),
+        NewType::DateTime => ("Date", 8, 8, 1),
+        NewType::Text(n) => ("Text", 10, u32::from(n), 2),
+        NewType::Ole => ("OleH", 11, 0, 2),
+        NewType::Memo => ("MemoH", 12, 0, 2),
+        NewType::Guid => ("Guid", 15, 16, 1),
+    }
+}
+
+/// Words with mixed case, `_`, spaces and accented Latin letters; the
+/// generator keeps a candidate only if the encoder keys it in the file's
+/// collation.
+const P4_TOKENS: [&str; 18] = [
+    "Alpha",
+    "beta",
+    "GAMMA",
+    "delta_x",
+    "Omega 7",
+    "caf\u{e9}",
+    "NA\u{cf}VE",
+    "\u{fc}ber",
+    "Se\u{f1}or",
+    "\u{c5}ngstr\u{f6}m",
+    "r\u{e9}sum\u{e9}",
+    "MiXeD_CaSe",
+    "with space",
+    "under_score",
+    "\u{e0}\u{e8}\u{ec}\u{f2}\u{f9}",
+    "\u{c7}a va",
+    "\u{ff}ellow",
+    "x1y2",
+];
+
+struct P4Text {
+    coll: Collation,
+    rng: Lcg,
+    /// Candidates the encoder refused.
+    rejected: usize,
+}
+
+impl P4Text {
+    fn new(coll: Collation, seed: u64) -> Self {
+        Self {
+            coll,
+            rng: Lcg(seed),
+            rejected: 0,
+        }
+    }
+
+    fn tokens(&mut self, n: usize) -> String {
+        let mut s = String::new();
+        for j in 0..n {
+            if j > 0 {
+                s += ["_", " ", "", " "][self.rng.below(4)];
+            }
+            let t = P4_TOKENS[self.rng.below(P4_TOKENS.len())];
+            if self.rng.below(4) == 0 {
+                s += &swap_case(t);
+            } else {
+                s += t;
+            }
+        }
+        s
+    }
+
+    /// A keyable value of at most `max` units that ends in the digits of `k`
+    /// (different `k`, different value).
+    fn keyed(&mut self, k: usize, max: usize) -> String {
+        for _ in 0..500 {
+            let n = 1 + self.rng.below(3);
+            let mut s = self.tokens(n);
+            s += ["", " ", "_"][k % 3];
+            write!(s, "{k:04}").unwrap();
+            if units_len(&s) <= max && key_ok(self.coll, &s) {
+                assert!(!s.contains('|'));
+                return s;
+            }
+            self.rejected += 1;
+        }
+        panic!("no keyable candidate for k = {k}");
+    }
+
+    /// A text of about `units` units (not a key), ending in a digit.
+    fn long(&mut self, units: usize, k: usize) -> String {
+        let mut s = String::new();
+        while units_len(&s) < units {
+            s += &self.tokens(2);
+            s.push(' ');
+        }
+        write!(s, "{k}").unwrap();
+        s
+    }
+}
+
+/// The values of `n_all` row `i` (1-based), as `insert` takes them; `id` is
+/// the AutoNumber.
+fn p4_all_row(t: &mut P4Text, i: usize) -> Vec<(&'static str, Value)> {
+    let n = i as i64;
+    let nl = |m: usize, v: Value| if i.is_multiple_of(m) { Value::Null } else { v };
+    let long = match i {
+        1 => i32::MIN,
+        2 => i32::MAX,
+        _ => ((n * 7919) % 2001 - 1000) as i32,
+    };
+    let int = match i {
+        1 => i16::MIN,
+        2 => i16::MAX,
+        _ => ((n * 997) % 65536 - 32768) as i16,
+    };
+    let byte = match i {
+        1 => 0,
+        2 => 255,
+        _ => ((n * 37) % 256) as u8,
+    };
+    let memo = if i.is_multiple_of(25) {
+        // > 4 KB: an LVAL chain.
+        t.long(4300 + i * 20, i)
+    } else if i.is_multiple_of(5) {
+        t.long(600, i)
+    } else {
+        t.long(30, i)
+    };
+    let c_t50 = t.keyed(i, 50);
+    let c_t255 = t.keyed(10_000 + i, 100);
+    vec![
+        // A Boolean has no NULL (Jet stores No).
+        ("c_bool", Value::Bool(i.is_multiple_of(3))),
+        ("c_byte", Value::Byte(byte)),
+        ("c_int", nl(9, Value::Int(int))),
+        ("c_long", nl(10, Value::Long(long))),
+        ("c_single", nl(12, Value::Float(i as f32 * 0.25 - 10.0))),
+        ("c_double", nl(7, Value::Double(i as f64 * 1.5 - 100.25))),
+        ("c_cur", nl(8, money(i128::from(n) * 12_340 - 5_000_000))),
+        (
+            "c_date",
+            nl(
+                14,
+                date(
+                    2000 + n % 25,
+                    1 + n % 12,
+                    1 + n % 28,
+                    n % 24,
+                    (n * 7) % 60,
+                    (n * 13) % 60,
+                ),
+            ),
+        ),
+        (
+            "c_guid",
+            nl(
+                15,
+                guid(
+                    0x1000_0000 + i as u32,
+                    0x2000 + i as u16,
+                    0x3000 + (i % 7) as u16,
+                    [1, 2, 3, 4, 5, 6, 7, (i % 256) as u8],
+                ),
+            ),
+        ),
+        ("c_t50", text(&c_t50)),
+        ("c_t255", text(&c_t255)),
+        ("c_memo", nl(16, Value::Text(memo))),
+        (
+            "c_ole",
+            nl(13, Value::Binary(bytes(200 + (i * 13) % 300, i))),
+        ),
+    ]
+}
+
+/// The cell text of `v` in a `value` line of a column of `ty`.
+fn p4_cell(ty: &str, v: &Value) -> String {
+    match (ty, v) {
+        (_, Value::Null) => "\\N".into(),
+        ("MemoH", Value::Text(t)) => {
+            format!("L{}:{}", units_len(t), hex(&Sha256::digest(t.as_bytes())))
+        }
+        ("OleH", Value::Binary(b)) => format!("L{}:{}", b.len(), hex(&Sha256::digest(b))),
+        _ => render(v),
+    }
+}
+
+/// `a,b DESC`, as `order` and `index` lines list columns.
+fn p4_cols_text(cols: &[(String, Order)]) -> String {
+    cols.iter()
+        .map(|(c, o)| match o {
+            Order::Asc => c.clone(),
+            Order::Desc => format!("{c} DESC"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The expectation file being built.
+struct P4Expect {
+    tsv: String,
+}
+
+impl P4Expect {
+    fn line(&mut self, fields: &[&str]) {
+        self.tsv += &fields.join("\t");
+        self.tsv.push('\n');
+    }
+
+    fn table_header(&mut self, spec: &TableSpec, rows: usize) {
+        self.line(&["table", &spec.name, "new", &rows.to_string()]);
+        for (pos, c) in spec.columns.iter().enumerate() {
+            let (ty, dt, size, attr) = p4_dao(c.ty);
+            self.line(&[
+                "column",
+                &spec.name,
+                &pos.to_string(),
+                &c.name,
+                ty,
+                &dt.to_string(),
+                &size.to_string(),
+                &attr.to_string(),
+            ]);
+        }
+        for i in &spec.indexes {
+            self.index(&spec.name, i);
+        }
+    }
+
+    fn index(&mut self, table: &str, i: &IndexSpec) {
+        let b = |f: bool| if f { "1" } else { "0" };
+        self.line(&[
+            "index",
+            table,
+            &i.name,
+            b(i.primary),
+            b(i.primary || i.unique),
+            b(i.ignore_nulls),
+            b(i.primary || i.required),
+            &p4_cols_text(&i.cols),
+        ]);
+    }
+
+    fn order(&mut self, table: &str, idcol: &str, i: &IndexSpec) {
+        self.line(&[
+            "order",
+            table,
+            idcol,
+            "-",
+            &i.name,
+            "-",
+            &p4_cols_text(&i.cols),
+        ]);
+    }
+
+    /// `value` lines of every row of `spec`'s table: `rows` are in column
+    /// order, `key` is the position of the key column.
+    fn values(&mut self, spec: &TableSpec, key: usize, rows: &[Vec<Value>]) {
+        let kc = &spec.columns[key].name;
+        for r in rows {
+            let k = render(&r[key]);
+            for (pos, c) in spec.columns.iter().enumerate() {
+                if pos == key {
+                    continue;
+                }
+                let (ty, ..) = p4_dao(c.ty);
+                self.line(&[
+                    "value",
+                    &spec.name,
+                    kc,
+                    &k,
+                    &c.name,
+                    ty,
+                    &p4_cell(ty, &r[pos]),
+                ]);
+            }
+        }
+    }
+}
+
+/// `Type:value` of a key part, as `seek` lines list it.
+fn p4_part(ty: NewType, v: &Value) -> String {
+    let name = match ty {
+        NewType::Text(_) => "Text",
+        NewType::Long | NewType::AutoLong => "Long",
+        other => panic!("no seek key of {other:?}"),
+    };
+    format!("{name}:{}", render(v))
+}
+
+/// Seek lines of `index` over `rows` (a row with a NULL key part has none).
+fn p4_seeks(
+    e: &mut P4Expect,
+    spec: &TableSpec,
+    key: usize,
+    index: &IndexSpec,
+    rows: &[Vec<Value>],
+    kind: &str,
+) {
+    let pos = |name: &str| spec.columns.iter().position(|c| c.name == name).unwrap();
+    for r in rows {
+        let parts: Vec<_> = index
+            .cols
+            .iter()
+            .map(|(c, _)| (spec.columns[pos(c)].ty, &r[pos(c)]))
+            .collect();
+        if parts.iter().any(|(_, v)| matches!(v, Value::Null)) {
+            continue;
+        }
+        let keytype = p4_dao(spec.columns[key].ty).0;
+        let parts: Vec<_> = parts.iter().map(|(t, v)| p4_part(*t, v)).collect();
+        e.line(&[
+            kind,
+            &spec.name,
+            &spec.columns[key].name,
+            &render(&r[key]),
+            &index.name,
+            keytype,
+            &parts.join("|"),
+        ]);
+    }
+}
+
+/// The rows of `table` as `rows` lists them, values only.
+fn p4_rows(s: &mut WriteSession, table: &str) -> Vec<Vec<Value>> {
+    s.rows(table).unwrap().into_iter().map(|(_, v)| v).collect()
+}
+
+/// The cells `intent` names are what `rows` holds (the AutoNumber `id` is
+/// 1, 2, 3, ...), in column order.
+fn p4_check_rows(spec: &TableSpec, intent: &[Vec<(&'static str, Value)>], rows: &[Vec<Value>]) {
+    assert_eq!(intent.len(), rows.len(), "{}", spec.name);
+    for (n, (want, got)) in intent.iter().zip(rows).enumerate() {
+        for (pos, c) in spec.columns.iter().enumerate() {
+            let w = want.iter().find(|(name, _)| *name == c.name);
+            match w {
+                Some((_, v)) => assert_eq!(&got[pos], v, "{} row {n} {}", spec.name, c.name),
+                None if c.ty == NewType::AutoLong => {
+                    assert_eq!(got[pos], Value::Long(n as i32 + 1), "{} row {n}", spec.name);
+                }
+                None => assert_eq!(got[pos], Value::Null, "{} row {n} {}", spec.name, c.name),
+            }
+        }
+    }
+}
+
+/// Every real index of each of `tables` in `bytes` has a checked scope (and
+/// there are `n` of them).
+fn p4_assert_checked(bytes: &[u8], tables: &[(&str, Option<usize>)], what: &str) {
+    let mut reader = PageReader::open_reader(Cursor::new(bytes.to_vec())).unwrap();
+    let rep = super::super::fsck(&mut reader).unwrap();
+    for (table, n) in tables {
+        let scopes: Vec<_> = rep
+            .index_scopes
+            .iter()
+            .filter(|((t, _), _)| t == table)
+            .collect();
+        if let Some(n) = n {
+            assert_eq!(scopes.len(), *n, "{what}: {table} real indexes");
+        }
+        assert!(!scopes.is_empty(), "{what}: {table} has no index");
+        for ((t, i), scope) in scopes {
+            assert!(scope.checked, "{what}: {t} index {i} is not checked");
+            assert!(scope.digest.is_some(), "{what}: {t} index {i}: no digest");
+        }
+    }
+}
+
+fn p4_fsck(bytes: &[u8]) -> Vec<super::super::Finding> {
+    let mut reader = PageReader::open_reader(Cursor::new(bytes.to_vec())).unwrap();
+    super::super::fsck(&mut reader).unwrap().findings
+}
+
+/// One output: the file's bytes and its expectation text.
+fn p4_make(src: &Path, base: &str, out_name: &str, seed: u64) -> (Vec<u8>, String) {
+    let mut s = WriteSession::open(src).unwrap_or_else(|e| panic!("{out_name}: {e}"));
+    let source = s.source_report.findings.clone();
+    let (_, sort, coll) = check_collation(&mut s, "p4 vm outputs").unwrap();
+    let pages = s.reader.page_count();
+    let mut e = P4Expect { tsv: String::new() };
+    e.line(&["meta", "base", base]);
+    e.line(&["meta", "file", out_name]);
+    e.line(&["meta", "created", &P4_CREATED.to_string()]);
+
+    // The baseline census.
+    let mut pre = s.catalog().unwrap();
+    pre.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut owner_ref = "-".to_string();
+    for c in &pre {
+        match c.object_type {
+            ObjectType::Table | ObjectType::LinkedTable | ObjectType::LinkedOdbcTable => {
+                let linked = c.object_type != ObjectType::Table;
+                let system = c.is_system_or_hidden()
+                    || ["MSys", "USys", "~"].iter().any(|p| c.name.starts_with(p));
+                let kind = if linked {
+                    "linked"
+                } else if system {
+                    "system"
+                } else {
+                    "user"
+                };
+                if kind == "user" && owner_ref == "-" {
+                    owner_ref = c.name.clone();
+                }
+                e.line(&["pre_table", &escape(&c.name), kind]);
+            }
+            ObjectType::Query => e.line(&["pre_query", &escape(&c.name)]),
+            _ => {}
+        }
+    }
+    e.line(&["meta", "owner_ref", &escape(&owner_ref)]);
+
+    // Tables.
+    let all = p4_all_spec();
+    let empty = p4_empty_spec();
+    let lval = p4_lval_spec();
+    for spec in [&all, &empty, &lval] {
+        s.create_table(spec)
+            .unwrap_or_else(|e| panic!("{out_name}: create {}: {e}", spec.name));
+    }
+    let tdefs: Vec<String> = [&all, &empty, &lval]
+        .iter()
+        .map(|spec| {
+            let page = s
+                .catalog()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.name == spec.name)
+                .unwrap()
+                .table_page;
+            format!(
+                "{} tdef page {page} ({} 512)",
+                spec.name,
+                if page < 512 { "below" } else { "above" }
+            )
+        })
+        .collect();
+
+    let mut gen = P4Text::new(coll, seed);
+    let intent: Vec<_> = (1..=P4_ALL_ROWS).map(|i| p4_all_row(&mut gen, i)).collect();
+    for row in &intent {
+        s.insert("n_all", row)
+            .unwrap_or_else(|e| panic!("{out_name}: insert n_all: {e}"));
+    }
+    let lval_intent: Vec<Vec<(&'static str, Value)>> = (1..=P4_LVAL_ROWS)
+        .map(|i| {
+            vec![
+                ("id", Value::Long(i as i32)),
+                ("memo", Value::Text(gen.long(4200 + i * 700, i))),
+                (
+                    "blob",
+                    if i % 10 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Binary(bytes(3000 + i * 500, i))
+                    },
+                ),
+            ]
+        })
+        .collect();
+    for row in &lval_intent {
+        s.insert("n_lval", row)
+            .unwrap_or_else(|e| panic!("{out_name}: insert n_lval: {e}"));
+    }
+
+    // Indexes added later.
+    let mut all_indexes = all.indexes.clone();
+    let mut checked: Vec<(&str, Option<usize>)> = vec![("n_empty", Some(1)), ("n_lval", Some(1))];
+    let mut k_auto_lines: Vec<String> = Vec::new();
+    if s.table_def("k_auto").is_ok() {
+        let ux = p4_idx(
+            "ux_smoke",
+            &[("id", Order::Desc), ("n", Order::Asc)],
+            P4_UNIQUE,
+        );
+        let ix = p4_idx(
+            "ix_smoke",
+            &[("f", Order::Desc), ("d", Order::Asc)],
+            P4_PLAIN,
+        );
+        s.create_index("k_auto", &ux).unwrap();
+        s.create_index("k_auto", &ix).unwrap();
+        let def = s.table_def("k_auto").unwrap();
+        let rows = p4_rows(&mut s, "k_auto");
+        let pos = |n: &str| def.columns.iter().position(|c| c.name == n).unwrap();
+        let (idp, np) = (pos("id"), pos("n"));
+        let mut x = P4Expect { tsv: String::new() };
+        x.line(&["table", "k_auto", "old", &rows.len().to_string()]);
+        x.index("k_auto", &ux);
+        x.index("k_auto", &ix);
+        let mut seeks = 0;
+        for r in &rows {
+            if matches!(r[np], Value::Null) {
+                continue;
+            }
+            x.line(&[
+                "seek",
+                "k_auto",
+                "id",
+                &render(&r[idp]),
+                "ux_smoke",
+                "Long",
+                &format!("Long:{}|Long:{}", render(&r[idp]), render(&r[np])),
+            ]);
+            seeks += 1;
+        }
+        x.order("k_auto", "id", &ux);
+        x.order("k_auto", "id", &ix);
+        k_auto_lines.push(x.tsv);
+        println!(
+            "  {out_name}: k_auto {} rows, ux_smoke / ix_smoke, {seeks} seeks",
+            rows.len()
+        );
+        checked.push(("k_auto", None));
+    } else {
+        let ux = p4_idx("ux_t255", &[("c_t255", Order::Asc)], P4_UNIQUE);
+        let ix = p4_idx(
+            "ix_late",
+            &[("c_date", Order::Desc), ("c_long", Order::Asc)],
+            P4_PLAIN,
+        );
+        s.create_index("n_all", &ux).unwrap();
+        s.create_index("n_all", &ix).unwrap();
+        all_indexes.push(ux);
+        all_indexes.push(ix);
+    }
+    checked.push(("n_all", Some(all_indexes.len())));
+
+    // Read back, and write the expectation.
+    let all_rows = p4_rows(&mut s, "n_all");
+    p4_check_rows(&all, &intent, &all_rows);
+    let lval_rows = p4_rows(&mut s, "n_lval");
+    p4_check_rows(&lval, &lval_intent, &lval_rows);
+    assert!(p4_rows(&mut s, "n_empty").is_empty());
+
+    let mut all_spec = all.clone();
+    all_spec.indexes = all_indexes.clone();
+    e.table_header(&all_spec, all_rows.len());
+    e.values(&all, 0, &all_rows);
+    for i in &all_indexes {
+        e.order("n_all", "id", i);
+        let unique = i.primary || i.unique;
+        if unique {
+            p4_seeks(&mut e, &all, 0, i, &all_rows, "seek");
+        } else if i.name == "ix_comp" {
+            p4_seeks(&mut e, &all, 0, i, &all_rows, "seekk");
+        }
+    }
+    e.table_header(&empty, 0);
+    e.order("n_empty", "id", &empty.indexes[0]);
+    e.table_header(&lval, lval_rows.len());
+    e.values(&lval, 0, &lval_rows);
+    e.order("n_lval", "id", &lval.indexes[0]);
+    p4_seeks(&mut e, &lval, 0, &lval.indexes[0], &lval_rows, "seek");
+    for l in &k_auto_lines {
+        e.tsv += l;
+    }
+
+    // The save.
+    let mut out = Vec::new();
+    s.save_to(&mut out)
+        .unwrap_or_else(|er| panic!("{out_name}: the save refuses: {er}"));
+    assert_eq!(
+        p4_fsck(&out),
+        source,
+        "{out_name}: findings the input lacked"
+    );
+    p4_assert_checked(&out, &checked, out_name);
+    let mut again = WriteSession::from_bytes(out.clone())
+        .unwrap_or_else(|er| panic!("{out_name}: does not reopen: {er}"));
+    assert_eq!(p4_rows(&mut again, "n_all"), all_rows, "{out_name}");
+    assert_eq!(p4_rows(&mut again, "n_lval"), lval_rows, "{out_name}");
+    println!(
+        "{out_name}: from {base} ({pages} pages, sort {}/{}/{}, {coll:?}); {}; n_all {} rows, \
+         {} indexes; n_lval {} rows; n_empty 0 rows; {} candidates refused by the encoder",
+        u16::from_le_bytes([sort[0], sort[1]]),
+        sort[2],
+        sort[3],
+        tdefs.join(", "),
+        all_rows.len(),
+        all_indexes.len(),
+        lval_rows.len(),
+        gen.rejected
+    );
+    (out, e.tsv)
+}
+
+/// `(source file, output name, seed)` of every P4 output.
+fn p4_bases() -> Vec<(PathBuf, &'static str, u64)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let corpus = |rel: &str| root.join("../../testdata").join(rel);
+    vec![
+        (fixture_path("p3-jet4.mdb"), "jet4-p3.mdb", 41),
+        (fixture_path("p3-ace12.accdb"), "ace12-p3.accdb", 42),
+        (fixture_path("p3-ace14.accdb"), "ace14-p3.accdb", 43),
+        (fixture_path("p4-probe/jet4x-0.mdb"), "jet4x-fresh.mdb", 44),
+        (
+            corpus("V2010/calcFieldTestV2010.accdb"),
+            "ace14-calc.accdb",
+            45,
+        ),
+        (fixture_path("p3b-jet4.mdb"), "jet4-big.mdb", 46),
+        (fixture_path("p3b-ace14.accdb"), "ace14-big.accdb", 47),
+        (
+            corpus("saveastext/SportsAdmin/Sports.accdb"),
+            "ace14-sports.accdb",
+            48,
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "writes target/vm-p4/ for the VM check"]
+fn emit_p4_vm_outputs() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vm-p4");
+    if out.exists() {
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    let mut sums = String::new();
+    let mut written = 0;
+    for (src, name, seed) in p4_bases() {
+        if !src.exists() {
+            println!("skipping {name}: {} not found", src.display());
+            continue;
+        }
+        let base = src.file_name().unwrap().to_string_lossy().to_string();
+        let (bytes, tsv) = p4_make(&src, &base, name, seed);
+        let path = out.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(out.join(format!("{name}.expect.tsv")), tsv).unwrap();
+        writeln!(sums, "{}  {name}", sha256_hex(&path)).unwrap();
+        println!("wrote {}", path.display());
+        written += 1;
+    }
+    std::fs::write(out.join("sha256.txt"), sums).unwrap();
+    println!("{written} outputs under {}", out.display());
+}
+
+#[test]
+#[ignore = "reads target/vm-p4/ back from the VM"]
+fn check_p4_vm_returns() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/vm-p4");
+    let mut files = Vec::new();
+    for sub in ["mutated", "compacted"] {
+        let Ok(rd) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("mdb" | "accdb")
+            ) {
+                files.push((sub, p));
+            }
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        println!(
+            "skipped: no files under {}/mutated or {}/compacted (run scripts/vm/verify-p4.ps1 first)",
+            dir.display(),
+            dir.display()
+        );
+        return;
+    }
+    let key = |f: &super::super::Finding| (format!("{:?}", f.kind), f.object.clone(), f.index);
+    let mut errors = 0;
+    for (sub, path) in &files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let label = format!("{sub}/{name}");
+        let mut reader = PageReader::open(path).unwrap();
+        let rep = super::super::fsck(&mut reader).unwrap();
+        let errs: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == super::super::Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "{label}: {errs:#?}");
+        // Findings the input (our output) did not have.
+        let input = dir.join(&name);
+        let known: BTreeSet<_> = match std::fs::read(&input) {
+            Ok(b) => p4_fsck(&b).iter().map(key).collect(),
+            Err(_) => {
+                println!("{label}: no input {name} beside the returns, findings not compared");
+                rep.findings.iter().map(key).collect()
+            }
+        };
+        let new: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| !known.contains(&key(f)))
+            .collect();
+        assert!(
+            new.is_empty(),
+            "{label}: findings the input lacked: {new:#?}"
+        );
+        println!(
+            "{label}: errors 0, {} findings (all in the input), save_eligible {}",
+            rep.findings.len(),
+            rep.save_eligible
+        );
+        errors += errs.len();
+    }
+    println!("{} files, {errors} Error findings", files.len());
+}
